@@ -1,11 +1,13 @@
 //! TermiPlay: Spotify and YouTube in one small terminal player.
 mod audio;
+mod bring;
 mod browser;
 mod dsp;
 mod energy;
 mod engine;
 mod explore;
 mod history;
+mod hearing;
 mod karaoke;
 mod limiter;
 mod link;
@@ -270,6 +272,7 @@ fn run() -> Result<(), String> {
         words: None,
         stopped: Arc::default(),
         scan: Arc::default(),
+        flood: None,
     };
     main.engine.out.energy().load();
     if !youtube::has_tool() {
@@ -283,6 +286,8 @@ fn run() -> Result<(), String> {
     }
     std::thread::spawn(browser::sweep);
     main.app.dots = main.pictures.cell.0;
+    main.app.hear.desk = main.engine.out.desk();
+    main.command(Cmd::Hearing);
     let keys = Mutex::new(main.tx.clone());
     main.panel = media::Panel::new(move |p| {
         let _ = keys.lock().unwrap().send(Msg::Press(p));
@@ -338,7 +343,81 @@ fn next_frame(due: Instant, now: Instant, step: Duration) -> Instant {
 /// A mouse can report a thousand movements a second; the terminal needn't show more than this many pictures of them.
 const CLOSEST: Duration = Duration::from_millis(12);
 
+/// So much text at once is a long paste, which the terminal types in letter by letter.
+const FLOOD: usize = 1000;
+/// Text of a paste that is kept. What comes after it is still taken in, or it would act as keys or become a search.
+const MAX_PASTE: usize = 500_000;
+
+/// The text that one key types, as a paste has it.
+fn typed_text(m: &Msg) -> Option<char> {
+    let Msg::Input(Input::Key(k)) = m else { return None };
+    match key_of(*k)? {
+        Key::Char(c) => Some(c),
+        Key::Enter | Key::Tab => Some(' '),
+        _ => None,
+    }
+}
+
+/// Everything that is waiting, and the whole of a paste. Pasted text arrives as very fast typing, and in pieces its letters would act as keys.
+/// Hundreds of dropped files or thousands of links are one text too; cut in two, its rest would look like a search. A long one becomes one `Paste`, since single keys would take a hundred times the memory.
+fn gather(first: Option<Msg>, rx: &Receiver<Msg>) -> Vec<Msg> {
+    let (mut batch, mut text, mut letters, mut latest) = (Vec::new(), None::<(String, usize)>, 0, Instant::now());
+    let mut next = first;
+    loop {
+        // Letting a key go says nothing, and a long paste has as many of those as letters.
+        if let Some(m) = next.take().or_else(|| rx.try_recv().ok()) {
+            if matches!(&m, Msg::Input(Input::Key(k)) if k.kind == KeyEventKind::Release) {
+                continue;
+            }
+            let c = typed_text(&m);
+            if c.is_some_and(|c| c != ' ') || matches!(&m, Msg::Input(Input::Key(k)) if k.code == KeyCode::Char(' ')) {
+                (letters, latest) = (letters + 1, Instant::now());
+            }
+            match (c, &mut text) {
+                (Some(c), Some((t, n))) => {
+                    if *n < MAX_PASTE {
+                        t.push(c);
+                        *n += 1;
+                    }
+                }
+                _ => batch.push(m),
+            }
+            if letters >= FLOOD && text.is_none() {
+                let t: String = batch.iter().filter_map(typed_text).collect();
+                batch.retain(|m| typed_text(m).is_none());
+                let n = t.chars().count();
+                text = Some((t, n));
+            }
+            continue;
+        }
+        // A busy PC may pause in a long text; in a short one that would hold up typing.
+        let pause = Duration::from_millis(if text.is_some() { 300 } else if letters > 1 { 15 } else { 4 });
+        if letters == 0 || latest.elapsed() >= pause.max(Duration::from_millis(16)) {
+            break;
+        }
+        match rx.recv_timeout(pause) {
+            Ok(m) => next = Some(m),
+            Err(_) => break,
+        }
+    }
+    batch.extend(text.map(|(t, _)| Msg::Input(Input::Paste(t))));
+    batch
+}
+
+/// The rest of a long paste may still come after a longer pause. For a moment after it, text that comes in one go is neither keys nor a search.
+/// Somebody who types sends a letter or two at a time. That counts, and it doesn't make the moment longer.
+fn after_flood(flood: Option<Instant>, now: Instant, typed: &mut Vec<Key>) -> Option<Instant> {
+    let since = flood.filter(|f| now.saturating_duration_since(*f) < Duration::from_secs(1))?;
+    if typed.iter().filter(|k| matches!(k, Key::Char(_))).count() <= 3 {
+        return Some(since);
+    }
+    typed.retain(|k| !matches!(k, Key::Char(_) | Key::Enter | Key::Tab));
+    Some(now)
+}
+
 struct Main {
+    /// When the last long paste ended.
+    flood: Option<Instant>,
     app: App,
     engine: Engine,
     tx: Sender<Msg>,
@@ -448,29 +527,13 @@ impl Main {
         let mut drawn = Instant::now() - CLOSEST;
         loop {
             // Sleep until something happens or the next frame is due.
-            let mut batch = Vec::new();
-            match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                Ok(m) => batch.push(m),
-                Err(RecvTimeoutError::Timeout) => {}
+            let first = match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
-            }
+            };
             pace.from = due.max(pace.from).min(Instant::now());
-            batch.extend(rx.try_iter());
-            // Pasted text arrives as very fast typing; gather all of it, or its first letters would act as keys.
-            // Hundreds of dropped files are one text too; cut in two, its rest would look like a search.
-            let letter = |m: &Msg| matches!(m, Msg::Input(Input::Key(k)) if k.kind != KeyEventKind::Release && matches!(k.code, KeyCode::Char(_)));
-            let mut letters = batch.iter().filter(|m| letter(m)).count();
-            let mut latest = Instant::now();
-            while letters > 0 && batch.len() < 200_000 && latest.elapsed() < Duration::from_millis(16) {
-                let Ok(m) = rx.recv_timeout(Duration::from_millis(if letters > 1 { 15 } else { 4 })) else { break };
-                let was = batch.len();
-                batch.push(m);
-                batch.extend(rx.try_iter());
-                let n = batch[was..].iter().filter(|m| letter(m)).count();
-                if n > 0 {
-                    (letters, latest) = (letters + n, Instant::now());
-                }
-            }
+            let batch = gather(first, &rx);
             let urgent = !batch.is_empty();
 
             let now = Instant::now();
@@ -521,7 +584,14 @@ impl Main {
                     }
                     Msg::Input(Input::Key(k)) if k.kind != KeyEventKind::Release => typed.extend(key_of(k)),
                     Msg::Input(Input::Mouse(m)) => self.mouse(m),
-                    Msg::Input(Input::Paste(s)) => self.app.paste(&s),
+                    Msg::Input(Input::Paste(s)) => {
+                        // What comes this soon after a long paste is the rest of it.
+                        let rest = self.flood.is_some_and(|f| f.elapsed() < Duration::from_secs(1));
+                        self.flood = (rest || s.len() >= FLOOD).then(Instant::now);
+                        if !rest {
+                            self.app.paste(&s);
+                        }
+                    }
                     Msg::Input(_) => {}
                     Msg::App(e) => self.app.hear(e),
                     Msg::Work(n, e) if n == self.work_number => self.app.hear(e),
@@ -599,7 +669,7 @@ impl Main {
                     pace.step("terminal");
                     self.hits = Some(s);
                 }
-                win::fine(fps >= 15);
+                win::fine(fps > 15);
                 due = if fps > 0 {
                     next_frame(due, now, Duration::from_micros(1_000_000 / fps as u64))
                 } else {
@@ -612,7 +682,10 @@ impl Main {
     }
 
     /// Many different letters at once are a paste, not typing.
-    fn keys(&mut self, typed: Vec<Key>) {
+    fn keys(&mut self, mut typed: Vec<Key>) {
+        if !typed.is_empty() && self.flood.is_some() {
+            self.flood = after_flood(self.flood, Instant::now(), &mut typed);
+        }
         let letters: String = typed.iter().filter_map(|k| match k {
             Key::Char(c) => Some(*c),
             Key::Enter | Key::Tab => Some(' '),
@@ -636,6 +709,12 @@ impl Main {
 
     fn mouse(&mut self, m: event::MouseEvent) {
         let (x, y) = (m.column as usize, m.row as usize);
+        if matches!(m.kind, MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+            let on = self.hits.as_ref().filter(|_| m.kind == MouseEventKind::Down(MouseButton::Left)).and_then(|s| s.act_at(x, y)).map(|h| h.0);
+            if self.app.hear_mouse(on) {
+                return;
+            }
+        }
         match m.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.app.wheel(x, y, m.kind == MouseEventKind::ScrollDown),
             MouseEventKind::Down(MouseButton::Left) => {
@@ -724,16 +803,19 @@ impl Main {
             }),
             Cmd::Surround => self.engine.set_surround(&self.app.set.surround.clone()),
             Cmd::Karaoke => self.engine.out.set_karaoke(self.app.set.karaoke),
+            Cmd::Hearing => self.engine.out.set_hearing(self.app.set.hearing.curves(audio::RATE)),
+            Cmd::HearingTest => {
+                if let Err(e) = self.engine.test() {
+                    self.app.test_lost(e);
+                }
+            }
             Cmd::SaveLists => self.save_lists(),
             Cmd::Export(p, f) => match export(&p, f) {
                 Ok(to) => self.app.say(format!("Saved as {}", to.display())),
                 Err(e) => self.app.warn(e),
             },
-            Cmd::Import(path) => self.work(move |w| {
-                let i = read_list(&path)?;
-                let (tracks, missing) = w.find(i.songs, None, "Importing")?;
-                Ok(Some((i.name, tracks, missing + i.skipped)))
-            }),
+            Cmd::Import(path) => self.import(vec![path]),
+            Cmd::Links(songs, left) => self.work(move |w| w.bring(bring::from_links(songs, left), true)),
             Cmd::Carry(p, s) => self.work(move |w| {
                 let (tracks, missing) = w.find(wanted(&p), Some(s), "Finding")?;
                 Ok(Some((format!("{} ({})", p.name, s.name()), tracks, missing)))
@@ -991,13 +1073,14 @@ impl Main {
 
     /// Files and folders that were dropped on the window.
     fn dropped(&mut self, paths: Vec<std::path::PathBuf>) {
-        let list = |p: &std::path::PathBuf| p.extension().is_some_and(|e| ["json", "m3u8", "m3u", "csv", "txt"].iter().any(|k| e.eq_ignore_ascii_case(k)));
-        if let Some(p) = paths.iter().find(|p| list(p)) {
+        let list = |p: &std::path::PathBuf| p.extension().is_some_and(|e| ["zip", "json", "m3u8", "m3u", "csv", "txt"].iter().any(|k| e.eq_ignore_ascii_case(k)));
+        let lists: Vec<_> = paths.iter().filter(|p| list(p)).cloned().collect();
+        if !lists.is_empty() {
             if self.app.work.is_some() {
                 return self.app.say("Another playlist is still being worked on. Press O to stop it.");
             }
             self.app.work = Some("Reading the file...".into());
-            return self.command(Cmd::Import(p.clone()));
+            return self.import(lists);
         }
         let (stop, play) = (Arc::<AtomicBool>::default(), !self.app.means_to_play());
         self.aside(move |tx| {
@@ -1099,6 +1182,21 @@ impl Main {
         });
     }
 
+    /// Read playlists from files. Spotify's own files and Exportify's zip hold many.
+    fn import(&mut self, paths: Vec<std::path::PathBuf>) {
+        self.work(move |w| {
+            let mut all = bring::read_all(&paths, &w.stop, &read_list)?;
+            // Without Spotify, bare links in a file are looked up as pasted ones are.
+            let bare = |l: &bring::List| w.session.is_none() && l.songs.iter().any(|s| s.title.is_empty() && s.track.as_ref().is_some_and(|t| t.service == Service::Spotify));
+            if paths.len() == 1 && all.ordinary && !all.lists.iter().any(bare) {
+                let l = all.lists.remove(0);
+                let (tracks, missing) = w.find(l.songs, None, "Importing")?;
+                return Ok(Some((l.name, tracks, missing + all.skipped)));
+            }
+            w.bring(all, false)
+        });
+    }
+
     /// Connect to Spotify: with the kept login, or through the browser.
     fn spotify_in(&mut self) {
         self.spotify_try.1.store(true, Relaxed);
@@ -1161,7 +1259,7 @@ impl Main {
             let r: Result<List, String> = match &id {
                 ListId::YouTube(l) => youtube::playlist(l, login.as_deref()),
                 ListId::Spotify(l) if session.is_some() => spotify::list(session.as_ref().unwrap(), l),
-                _ => Err("Spotify only opens this with Premium. Without it: save the playlist as a file with Exportify, then choose Import a playlist.".into()),
+                _ => Err("Spotify only opens this with Premium. Without it: in the Spotify app, press ctrl+A and ctrl+C in the playlist, then ctrl+V here.".into()),
             };
             let _ = tx.send(Msg::App(Event::Loaded(id, r)));
         });
@@ -1224,9 +1322,9 @@ impl Main {
     fn save_settings(&mut self) {
         if self.app.set != self.kept.0 {
             // Another window may have signed in or out since; only a change made here counts.
-            if self.app.set.youtube == self.kept.0.youtube {
-                if let Some(s) = store::news("config.json", &self.kept.0) {
-                    self.app.set.youtube = s.youtube;
+            if let Some(s) = store::news("config.json", &self.kept.0) {
+                if self.app.set.theirs(&self.kept.0, s) {
+                    self.app.cmds.push(Cmd::Hearing);
                 }
             }
             match store::save("config.json", &self.app.set) {
@@ -1258,6 +1356,10 @@ impl Main {
                 if let (Some(b), Some(t)) = (base.get(m.id), l.get(m.id)) {
                     if t.tracks != b.tracks {
                         store::merge(&mut m.tracks, &b.tracks, t.tracks.clone(), |a, b| a == b, |_, _| true);
+                    }
+                    if let (Some(m), Some(t)) = (&mut m.from, &t.from) {
+                        let new: Vec<_> = t.gone.iter().filter(|g| !m.gone.contains(g)).cloned().collect();
+                        m.gone.extend(new);
                     }
                 }
             }
@@ -1336,6 +1438,19 @@ impl Work {
         }
     }
 
+    /// Look up what is still unknown about these playlists, and hand them over.
+    fn bring(&self, found: bring::Found, pasted: bool) -> Result<Option<(String, Vec<Track>, usize)>, String> {
+        let one = |v: Vec<Track>| v.into_iter().next().ok_or_else(|| "The service doesn't have this song.".to_string());
+        let title = |t: &Track| match (&self.session, t.service) {
+            (_, Service::YouTube) => youtube::one(&t.id).and_then(one),
+            (Some(s), _) => spotify::one(s, &t.id).and_then(one),
+            _ => bring::title(t),
+        };
+        let b = bring::find(found, pasted, &bring::Ask { stop: &self.stop, tell: &|s| self.tell(s), title: &title, search: &youtube::search, rest: Duration::from_millis(150) })?;
+        let _ = self.tx.send(Msg::App(Event::Brought(b)));
+        Ok(None)
+    }
+
     /// Turn what is wanted into songs, on `only` this service if given. Also says how many weren't found.
     fn find(&self, songs: Vec<playlist::Wanted>, only: Option<Service>, doing: &str) -> Result<(Vec<Track>, usize), String> {
         let (n, mut o, mut missing, mut broken) = (songs.len(), Vec::new(), 0, 0);
@@ -1386,6 +1501,77 @@ impl Work {
             std::thread::sleep(Duration::from_millis(120));
         }
         if o.is_empty() { Err("None of these songs could be found.".into()) } else { Ok((o, missing)) }
+    }
+}
+
+#[cfg(test)]
+mod pastes {
+    use super::*;
+
+    fn press(c: char, kind: KeyEventKind) -> Msg {
+        let code = if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) };
+        Msg::Input(Input::Key(event::KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind)))
+    }
+
+    /// Windows Terminal types a paste in, with a press and a release for every letter.
+    #[test]
+    fn a_long_paste_stays_in_one_piece() {
+        let link = |i: usize| format!("https://open.spotify.com/track/{i:022}\n");
+        let all: String = (0..6000).map(link).collect();
+        let (tx, rx) = channel();
+        let typing = std::thread::spawn(move || {
+            for (i, c) in all.chars().enumerate() {
+                // A pause in the middle, as on a busy PC.
+                if i == 150_000 {
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                let _ = (tx.send(press(c, KeyEventKind::Press)), tx.send(press(c, KeyEventKind::Release)));
+            }
+            tx
+        });
+        let batch = gather(None.or_else(|| rx.recv().ok()), &rx);
+        let _tx = typing.join().unwrap();
+        let [Msg::Input(Input::Paste(s))] = &batch[..] else { panic!("{} pieces", batch.len()) };
+        let (songs, left) = bring::links(s).unwrap();
+        assert_eq!((songs.len(), left), (5000, 1000));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn what_is_beyond_the_limit_is_taken_in_too() {
+        let (tx, rx) = channel();
+        (0..MAX_PASTE + 5000).for_each(|i| tx.send(press(if i % 7 == 0 { 'q' } else { 'a' }, KeyEventKind::Press)).unwrap());
+        let batch = gather(None, &rx);
+        assert!(matches!(&batch[..], [Msg::Input(Input::Paste(s))] if s.len() == MAX_PASTE) && rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn typing_stays_typing() {
+        let (tx, rx) = channel();
+        "ab".chars().for_each(|c| tx.send(press(c, KeyEventKind::Press)).unwrap());
+        assert_eq!(gather(None, &rx).len(), 2);
+        assert!(gather(None, &rx).is_empty());
+    }
+
+    #[test]
+    fn a_late_rest_is_neither_keys_nor_a_search() {
+        let now = Instant::now();
+        let soon = now + Duration::from_millis(900);
+        let rest = || "3Sk0".chars().map(Key::Char).chain([Key::Enter, Key::Esc]).collect::<Vec<_>>();
+        let mut v = rest();
+        assert_eq!((after_flood(Some(now), soon, &mut v), v), (Some(soon), vec![Key::Esc]), "the Enter in it is dropped too");
+        let mut v = rest();
+        assert!(after_flood(Some(now), now + Duration::from_secs(2), &mut v).is_none() && v == rest());
+    }
+
+    #[test]
+    fn somebody_who_types_on_after_a_paste_is_heard() {
+        let now = Instant::now();
+        for typed in [vec![Key::Char('q')], vec![Key::Enter], vec![Key::Tab], vec![Key::Char('a'), Key::Char('b'), Key::Enter]] {
+            let mut v = typed.clone();
+            // It is over when it would have been without these keys.
+            assert_eq!((after_flood(Some(now), now + Duration::from_millis(900), &mut v), v), (Some(now), typed));
+        }
     }
 }
 

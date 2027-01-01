@@ -99,7 +99,7 @@ impl App {
             o.push(head(if s == Service::YouTube { "YOUTUBE" } else { "SPOTIFY" }));
             o.push(Row::Do(Job::Press('i'), if s == Service::YouTube { "Sign in for your own mixes and suggestions" } else { "Connect Spotify (needs Premium)" }.into(), Some(s)));
             if s == Service::Spotify {
-                o.push(Row::Note("Then your liked songs, mixes and playlists are here. Without it, Spotify links play from YouTube.".into()));
+                o.push(Row::Note("Then your liked songs, mixes and playlists are here. Without it, paste the songs of a playlist here (ctrl+V): they play from YouTube.".into()));
             }
             o.push(Row::Blank);
         }
