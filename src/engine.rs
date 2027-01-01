@@ -65,7 +65,7 @@ pub static HELPER: Mutex<()> = Mutex::new(());
 
 /// The song itself is the trouble, so the queue goes on to the next one.
 fn hopeless(e: &str) -> bool {
-    ["private", "no longer", "isn't available in your country", "no audio", "sign-in for this song"].iter().any(|s| e.contains(s))
+    ["private", "no longer", "isn't available in your country", "no audio", "sign-in for this song", "paying members", "isn't out yet"].iter().any(|s| e.contains(s))
 }
 
 /// The same song on YouTube. Spotify plays only Premium accounts in other programs, so without one its songs come from there.
@@ -424,7 +424,7 @@ mod tests {
 
     #[test]
     fn the_queue_passes_songs_that_cannot_play_but_waits_for_the_connection() {
-        for e in ["Private video", "Video unavailable", "Please sign in. This helps protect our community.", "Sign in to confirm your age", "not available in your country"] {
+        for e in ["Private video", "Video unavailable", "Please sign in. This helps protect our community.", "Sign in to confirm your age", "not available in your country", "Join this channel to get access to members-only content like this video, and other exclusive perks.", "This live event will begin in 3 hours.", "Premieres in 5 hours"] {
             assert!(hopeless(&youtube::explain(e)), "{e}");
         }
         for e in ["getaddrinfo failed", "timed out", "Sign in to confirm you're not a bot", "HTTP Error 503: Service Unavailable", "something new"] {

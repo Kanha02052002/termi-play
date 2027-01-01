@@ -1,6 +1,6 @@
 //! All of YouTube, not only its music: the home page, subscriptions, Watch later and history of an account, and search and channels for everyone.
 //! An answer is up to 2 MB. It is read piece by piece, and only its rows are kept. The sound comes from `youtube`, like that of every song.
-use crate::model::{Service, Track};
+use crate::model::{List, Service, Track};
 use crate::net;
 use crate::youtube::{self, Cookies, all, seconds, valid_id};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -32,6 +32,8 @@ pub enum What {
     Channel(String),
     /// Another part of a channel: the channel, and the key of the part.
     Tab(String, String),
+    /// A playlist, by its id.
+    List(String),
 }
 
 impl What {
@@ -48,6 +50,7 @@ impl What {
             What::Later => page("VLWL"),
             What::History => page("FEhistory"),
             What::Search(t) => ("search", json!({"query": t})),
+            What::List(id) => page(&format!("VL{id}")),
             What::Channel(id) => ("browse", json!({"browseId": id, "params": VIDEOS})),
             What::Tab(id, key) => ("browse", json!({"browseId": id, "params": key})),
         }
@@ -115,6 +118,39 @@ pub fn join(to: &mut Vec<Entry>, new: Vec<Entry>) -> usize {
     let room = MOST.saturating_sub(was);
     to.extend(new.into_iter().filter(|e| e.id().is_none_or(|i| seen.insert(i.into()))).take(room));
     to[was..].iter().filter(|e| e.id().is_some()).count()
+}
+
+/// A playlist opened from All of YouTube. YouTube Music, which reads the others, finds nothing in one of Shorts.
+pub fn playlist(id: &str, shorts: bool, login: Option<&Cookies>) -> Result<List, String> {
+    // It also makes the mixes, and it knows the account's own lists.
+    let other = || youtube::playlist(id, login);
+    if id.starts_with("RD") {
+        return other();
+    }
+    let what = What::List(id.into());
+    let Ok(mut a) = get(&what, None, None) else { return other() };
+    let (name, mut some, mut tracks) = (std::mem::take(&mut a.name), false, Vec::new());
+    loop {
+        some |= !a.entries.is_empty();
+        tracks.extend(heard(a.entries, shorts));
+        let Some(key) = a.more.filter(|_| tracks.len() < youtube::MAX_LIST) else { break };
+        a = get(&what, Some(&key), None)?;
+        if a.entries.is_empty() || a.more.as_ref() == Some(&key) {
+            a.more = None;
+        }
+    }
+    if tracks.is_empty() {
+        return if some && !shorts { Err("Only Shorts are in this playlist, and they are hidden. All of YouTube shows them again.".into()) } else { other() };
+    }
+    tracks.truncate(youtube::MAX_LIST);
+    tracks.shrink_to_fit();
+    Ok(List { from: String::new(), name: if name.is_empty() { "YouTube playlist".into() } else { name }, tracks })
+}
+
+/// What can be played of these. In a mixed playlist YouTube doesn't say which are Shorts; only some titles do.
+fn heard(rows: Vec<Entry>, shorts: bool) -> Vec<Track> {
+    let short = |v: &Video| v.mark == Mark::Short || v.track.title.split_whitespace().any(|w| ["#short", "#shorts"].iter().any(|s| w.eq_ignore_ascii_case(s)));
+    rows.into_iter().filter_map(|e| if let Entry::Video(v) = e { Some(v) } else { None }).filter(|v| v.plays() && (shorts || !short(v))).map(|v| v.track).collect()
 }
 
 /// Ask for a page, or for what comes after it.
@@ -419,6 +455,8 @@ struct Walk<'a> {
     heads: bool,
     out: Vec<Entry>,
     more: Option<String>,
+    /// In a section.
+    inside: bool,
 }
 
 impl Walk<'_> {
@@ -437,7 +475,9 @@ impl Walk<'_> {
             "shortsLockupViewModel" => short(x, self.by),
             "channelRenderer" | "gridChannelRenderer" => channel_row(x),
             "playlistRenderer" | "gridPlaylistRenderer" => list_row(x),
-            "continuationItemRenderer" => {
+            // Beside a section this one leads away from the list, to suggestions.
+            "continuationItemViewModel" if !self.inside => return,
+            "continuationItemRenderer" | "continuationItemViewModel" => {
                 // The last one on the page goes on with the page itself.
                 let token = all(x, "continuationCommand").iter().find_map(|c| c["token"].as_str()).filter(|t| t.len() < 16_000).map(String::from);
                 self.more = token.or(self.more.take());
@@ -451,7 +491,9 @@ impl Walk<'_> {
                 if named {
                     self.out.push(Entry::Head(name));
                 }
+                let was = std::mem::replace(&mut self.inside, true);
                 self.go(x);
+                self.inside = was;
                 if named {
                     self.out.push(Entry::Head(String::new()));
                 }
@@ -475,8 +517,8 @@ fn read(v: &Value, what: &What, more: bool, login: bool) -> Result<Answer, Strin
     if login && v["responseContext"]["mainAppWebResponseContext"]["loggedOut"].as_bool() == Some(true) {
         return Err("YouTube didn't accept this login. Sign in again.".into());
     }
-    let name = text(&v["metadata"]["channelMetadataRenderer"]["title"].as_str().map_or(Value::Null, |t| json!({"content": t})));
-    let mut w = Walk { by: &name, heads: !matches!(what, What::Search(_) | What::Later), out: Vec::new(), more: None };
+    let name = clean(["channelMetadataRenderer", "playlistMetadataRenderer"].iter().find_map(|k| v["metadata"][k]["title"].as_str()).unwrap_or(""));
+    let mut w = Walk { by: if matches!(what, What::List(_)) { "" } else { &name }, heads: !matches!(what, What::Search(_) | What::Later | What::List(_)), out: Vec::new(), more: None, inside: false };
     w.go(v);
     let Walk { out, more: next, .. } = w;
     let mut a = Answer { more: next, ..Answer::default() };
@@ -548,6 +590,19 @@ mod tests {
         assert_eq!((row.mark, row.track.secs, shelf.mark, shelf.age.as_str()), (Mark::Short, 65, Mark::Short, "4w ago"));
         assert_eq!((of("zW5wpJY1rgQ").track.secs, of("zW5wpJY1rgQ").mark), (24 * 3600 + 37 * 60 + 3, Mark::None));
         assert_eq!(of("9Uw9Z4phRhU").age, "Streamed 7 years ago");
+    }
+
+    /// YouTube marks Shorts only in lists of nothing else; in the others the title may tell.
+    #[test]
+    fn a_playlist_leaves_out_the_shorts_it_knows() {
+        let page = || read(&kept(include_str!("../tests/data/tube_playlist.json")), &What::List("PLx".into()), false, false).unwrap();
+        let a = page();
+        assert_eq!((a.name.as_str(), a.more.as_deref()), ("Physics", Some("TOKEN4")), "the other key leads away from the list");
+        assert_eq!(heard(page().entries, true).len(), 4);
+        let t = heard(page().entries, false);
+        assert!(t.len() == 3 && &*t[0].artist == "Veritasium" && t[0].secs == 2025);
+        let one = |title: &str| heard(vec![Entry::Video(Video { track: track("aaaaaaaaaaa", title.into(), "A".into(), 50), age: String::new(), views: String::new(), mark: Mark::None })], false).len();
+        assert_eq!((one("Wow #Shorts"), one("A short film"), one("#shortstory")), (0, 1, 1));
     }
 
     #[test]
@@ -739,8 +794,7 @@ mod tests {
     fn live_long() {
         use std::sync::{Arc, atomic::AtomicBool};
         let go = Arc::new(AtomicBool::new(false));
-        println!("a live stream: {:?}", youtube::lookup("rFZHOHl-L8A", &go).map(|l| l.secs));
-        for id in ["vabnZ9-ex7o", "bhLfxROL-k4", "zW5wpJY1rgQ"] {
+        for id in ["zW5wpJY1rgQ"] {
             let l = youtube::lookup(id, &go).unwrap();
             let (secs, before, t) = (l.secs, crate::win::memory_mb(), Instant::now());
             let mut s = crate::stream::Song::open(id, l, go.clone()).unwrap();

@@ -1604,6 +1604,11 @@ impl App {
         (v, at)
     }
 
+    /// Lines that have to be seen of a selected row. Under a song in a roomy list is nothing but air.
+    fn tall(&self, r: &Row) -> usize {
+        if matches!(r, Row::Sur(SurRow::Map) | Row::Song(_, From::Tube(_)) | Row::Tube(_)) { self.height(r) } else { 1 }
+    }
+
     /// Move the selection to a row that can be selected, and the view to the selection.
     pub fn fix(&mut self, p: usize) {
         if p == 2 || (p == 1 && self.mode == Mode::Lyrics) {
@@ -1616,17 +1621,16 @@ impl App {
             let most = total.saturating_sub(v);
             let s = self.sel[p].min(rows.len().saturating_sub(1));
             let s = (s..rows.len()).chain((0..s).rev()).find(|&i| rows[i].can()).unwrap_or(0);
+            let s = if p == 1 { self.past_switch(&rows, s) } else { s };
             let mut off = self.off[p].min(most);
             if rows.get(s).is_some_and(Row::can) {
-                // The map has to be seen whole; for the others their first line is enough.
-                let tall = |r: &Row| if matches!(r, Row::Sur(SurRow::Map)) { self.height(r) } else { 1 };
                 let first = rows.iter().take(s).all(|r| !r.can());
                 if first && at[s] < v {
                     off = 0;
                 } else if at[s] < off {
                     off = at[s];
-                } else if at[s] + tall(&rows[s]) > off + v {
-                    off = (at[s] + tall(&rows[s])).saturating_sub(v).min(at[s]);
+                } else if at[s] + self.tall(&rows[s]) > off + v {
+                    off = (at[s] + self.tall(&rows[s])).saturating_sub(v).min(at[s]);
                 }
             }
             (s, off.min(most))
@@ -1664,6 +1668,7 @@ impl App {
                     self.leave(p);
                 }
                 self.sel[p] = to;
+                self.tube.switch |= p == 1 && to == 0;
                 self.fix(p);
                 if p == 1 {
                     self.try_out();
@@ -1683,7 +1688,7 @@ impl App {
             let (at, total) = self.offsets(&rows);
             let v = self.lines(p);
             let off = self.off[p].saturating_add_signed(d).min(total.saturating_sub(v));
-            let seen: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].can() && at[i] >= off && at[i] < off + v).collect();
+            let seen: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].can() && at[i] >= off && at[i] + self.tall(&rows[i]) <= off + v).collect();
             let s = self.sel[p];
             (off, if seen.is_empty() || seen.contains(&s) { s } else if s < seen[0] { seen[0] } else { seen[seen.len() - 1] })
         };
@@ -2167,6 +2172,7 @@ impl App {
 
     /// Show a page, with the cursor where it was.
     pub fn show_page(&mut self, p: Page) {
+        self.tube.switch = false;
         self.close_all();
         self.mind();
         self.turn();
@@ -2947,7 +2953,10 @@ impl App {
             }
         }
         if let (1, Key::Left | Key::Right | Key::Char('h' | 'l'), Some(Row::Tube(tube::TubeRow::Switch))) = (p, k, self.rows(1).get(self.sel[1])) {
-            return self.tube_switch(matches!(k, Key::Right | Key::Char('l')));
+            let all = matches!(k, Key::Right | Key::Char('l'));
+            if all != self.set.tube.all {
+                return self.tube_switch(all);
+            }
         }
         let eq_row = || match self.rows(1).get(self.sel[1]) {
             Some(Row::Eq(r)) if in_eq => Some(*r),

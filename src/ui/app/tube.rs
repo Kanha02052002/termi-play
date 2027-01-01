@@ -5,6 +5,8 @@ use crate::tube::{self, Answer, Entry, MOST, Mark, Video, What};
 /// Searches and channels that esc goes back through.
 const DEEP: usize = 8;
 const TOPICS: usize = 6;
+/// Where a list from the account's own pages says it is from.
+const MINE: &str = "tube mine";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum TubeJob {
@@ -55,11 +57,15 @@ pub struct Tube {
     /// The start comes first, the open one last.
     views: Vec<View>,
     asked: u64,
+    /// Somebody moved to the switch. Otherwise the cursor begins below it.
+    pub(super) switch: bool,
+    /// Playlists opened from here.
+    lists: Vec<String>,
 }
 
 impl Default for Tube {
     fn default() -> Tube {
-        Tube { views: vec![View::new(What::Home, "All of YouTube".into())], asked: 0 }
+        Tube { views: vec![View::new(What::Home, "All of YouTube".into())], asked: 0, switch: false, lists: Vec::new() }
     }
 }
 
@@ -81,6 +87,19 @@ impl App {
     /// The YouTube page is open and shows all of YouTube.
     pub fn tube_open(&self) -> bool {
         self.mode == Mode::Page(Page::YouTube) && self.set.tube.all
+    }
+
+    /// The row for the cursor: the switch only when it was meant, or when there is nothing else.
+    pub(super) fn past_switch(&self, rows: &[Row], s: usize) -> usize {
+        if self.tube.switch || !matches!(rows.get(s), Some(Row::Tube(TubeRow::Switch))) {
+            return s;
+        }
+        (s + 1..rows.len()).find(|&i| rows[i].can()).unwrap_or(s)
+    }
+
+    /// For a playlist opened from here: whether its Shorts are wanted.
+    pub fn tube_shorts(&self, id: &str) -> Option<bool> {
+        self.tube.lists.iter().any(|l| l == id).then_some(self.set.tube.shorts)
     }
 
     /// Esc goes back inside the page.
@@ -193,7 +212,7 @@ impl App {
                 What::Later => "Watch later is empty.",
                 What::History => "YouTube keeps no history for this account.",
                 What::Search(_) => "Nothing matches. Try fewer words.",
-                What::Channel(_) | What::Tab(..) => "This channel has nothing here.",
+                What::Channel(_) | What::Tab(..) | What::List(_) => "This channel has nothing here.",
             }.into()));
         }
         if v.entries.len() >= MOST {
@@ -228,6 +247,7 @@ impl App {
         if self.set.tube.all == all {
             return;
         }
+        self.tube.switch = true;
         self.set.tube.all = all;
         self.cmds.push(Cmd::Save);
         self.top();
@@ -241,6 +261,8 @@ impl App {
 
     pub(super) fn tube_enter(&mut self, r: TubeRow) {
         let i = match r {
+            // The page is still coming, and nobody chose the switch: this was meant for a song.
+            TubeRow::Switch if !self.tube.switch && self.homing[slot(Service::YouTube)] => return,
             TubeRow::Switch => return self.tube_switch(!self.set.tube.all),
             TubeRow::Item(i) | TubeRow::Video(i) => i,
         };
@@ -255,7 +277,13 @@ impl App {
                 self.say(why);
             }
             (Some(Entry::Channel { id, name, .. }), _) => self.tube_go(What::Channel(id.clone()), name.clone()),
-            (Some(Entry::List { id, name, .. }), _) => self.open_guest_list(Service::YouTube, ListId::YouTube(id.clone()), name.clone()),
+            (Some(Entry::List { id, name, .. }), _) => {
+                let (id, name) = (id.clone(), name.clone());
+                if !self.tube.lists.contains(&id) {
+                    self.tube.lists.push(id.clone());
+                }
+                self.open_guest_list(Service::YouTube, ListId::YouTube(id), name);
+            }
             (Some(Entry::Tab { key, name }), What::Channel(id)) => self.tube_go(What::Tab(id.clone(), key.clone()), format!("{name}: {}", v.name)),
             _ => {}
         }
@@ -321,6 +349,7 @@ impl App {
             self.tube.views.remove(1);
         }
         self.tube.views.push(View::new(what, name));
+        self.tube.switch = false;
         self.go(1);
         self.top();
         self.turn();
@@ -333,6 +362,7 @@ impl App {
             return false;
         }
         self.tube.views.pop();
+        self.tube.switch = false;
         (self.sel[1], self.off[1]) = self.tube.view().spot;
         self.turn();
         self.fix(1);
@@ -364,6 +394,7 @@ impl App {
     pub(super) fn tube_account(&mut self) {
         self.tube.views.retain(|v| !v.what.mine());
         self.tube.views.insert(0, View::new(What::Home, "All of YouTube".into()));
+        self.queue.forget(MINE);
         if self.tube_open() {
             self.fix(1);
             self.tube_show();
@@ -376,7 +407,7 @@ impl App {
         let more = self.tube.views[at].wait.take().is_some_and(|w| w.1);
         // The cursor goes to the first result, unless it was moved meanwhile.
         let seen = self.tube_open() && at + 1 == self.tube.views.len();
-        let first = seen && at > 0 && !self.tube.views[at].here && self.sel[1] == 0;
+        let first = seen && at > 0 && !self.tube.views[at].here && self.rows(1).iter().skip(1).position(Row::can).is_some_and(|i| self.sel[1] == i + 1);
         let mut say = None;
         self.held(1, |a| {
             let v = &mut a.tube.views[at];
@@ -422,8 +453,9 @@ impl App {
             self.cmds.push(Cmd::Save);
             self.say("You hear the video's sound. TermiPlay shows no picture.");
         }
-        // After a search result comes what fits to it, not the next result.
-        if matches!(self.tube.view().what, What::Search(_)) {
+        // After a search result comes what fits to it, not the next result. And what was watched is nobody's queue:
+        // it would be written down with the session.
+        if matches!(self.tube.view().what, What::Search(_) | What::History | What::Later) {
             return Some(self.queue.pick_single(t));
         }
         let (l, i) = self.tube_list(i)?;
@@ -435,7 +467,7 @@ impl App {
         let v = self.tube.view();
         let songs = |e: &[Entry]| e.iter().filter_map(video).filter(|x| x.plays() && (self.set.tube.shorts || x.mark != Mark::Short)).map(|x| x.track.clone()).collect::<Vec<_>>();
         let at = songs(v.entries.get(..i)?).len();
-        Some((Arc::new(List { from: "tube".into(), name: v.name.clone(), tracks: songs(&v.entries) }), at))
+        Some((Arc::new(List { from: if v.what.mine() { MINE } else { "tube" }.into(), name: v.name.clone(), tracks: songs(&v.entries) }), at))
     }
 }
 
@@ -473,6 +505,7 @@ mod tests {
     }
     fn all() -> App {
         let mut a = app();
+        a.key(Key::Up);
         a.key(Key::Right);
         a
     }
@@ -514,6 +547,7 @@ mod tests {
         assert!(a.typing == Typing::Search);
         a.key(Key::Esc);
         a.cmds.clear();
+        a.key(Key::Up);
         a.key(Key::Enter);
         assert!(a.set.tube.all && a.cmds.contains(&Cmd::Save) && asked(&a).is_empty(), "a guest has no home page to ask for");
         // The mouse chooses too.
@@ -526,6 +560,108 @@ mod tests {
         assert!(!old.tube.all && !old.tube.shorts);
         let old: Library = serde_json::from_str(r#"{"saved":[],"playlists":[["PLx","Mix"]]}"#).unwrap();
         assert!(old.channels.is_empty() && old.playlists.len() == 1);
+    }
+
+    #[test]
+    fn enter_on_the_music_page_does_what_it_always_did() {
+        // Nothing can be chosen yet but the switch, and then the songs come.
+        let mut a = App::new(Settings::default(), Library::default(), 7);
+        a.resize(160, 42);
+        a.hear(Event::Account(Service::YouTube, Account::In(String::new())));
+        a.show_page(Page::YouTube);
+        a.key(Key::Enter);
+        assert!(!a.set.tube.all);
+        let t = Track { service: Service::YouTube, id: "aaaaaaaaaaa".into(), title: "T".into(), artist: "A".into(), secs: 100, cover: None };
+        a.hear(Event::Front(Service::YouTube, Ok(vec![explore::Shelf { name: "Mixes".into(), items: vec![explore::Item::Song(t)] }])));
+        assert!(matches!(a.rows(1)[a.sel[1]], Row::Song(..)), "row {}", a.sel[1]);
+        a.key(Key::Enter);
+        assert!(!a.set.tube.all && a.cmds.iter().any(|c| matches!(c, Cmd::Start(..))));
+        // Left and right go to the other panes, unless the switch has something to change.
+        let mut a = app();
+        assert!(a.sel[1] > 1);
+        a.key(Key::Left);
+        assert_eq!(a.focus, 0);
+        a.key(Key::Right);
+        a.key(Key::Up);
+        assert!(a.focus == 1 && a.sel[1] == 0);
+        a.key(Key::Left);
+        assert!(a.focus == 0 && !a.set.tube.all);
+        a.key(Key::Right);
+        a.key(Key::Right);
+        assert!(a.focus == 1 && a.set.tube.all && a.sel[1] == 0);
+        a.key(Key::Right);
+        assert!(a.focus == 2 && a.set.tube.all);
+    }
+
+    #[test]
+    fn a_video_is_seen_whole() {
+        let mut a = all();
+        a.resize(120, 30);
+        search(&mut a, "x");
+        answer(&mut a);
+        let whole = |a: &App, how: &str| {
+            let rows = a.rows(1);
+            let (at, s) = (a.offsets(&rows).0, a.sel[1]);
+            assert!(at[s] >= a.off[1] && at[s] + a.height(&rows[s]) <= a.off[1] + a.lines(1), "{how}: row {s}");
+        };
+        for _ in 0..30 {
+            a.key(Key::Down);
+            whole(&a, "down");
+        }
+        for _ in 0..30 {
+            a.key(Key::Up);
+            whole(&a, "up");
+        }
+        for d in [1; 25].into_iter().chain([-1; 25]) {
+            a.scroll(1, d);
+            whole(&a, "wheel");
+        }
+    }
+
+    /// The names of what was watched stay out of the file that is written every few seconds.
+    #[test]
+    fn what_was_watched_is_not_written_down() {
+        let signed = || {
+            let mut a = all();
+            a.hear(Event::Account(Service::YouTube, Account::In(String::new())));
+            answer(&mut a);
+            a
+        };
+        for page in ["History", "Watch later"] {
+            let mut a = signed();
+            choose(&mut a, page);
+            answer(&mut a);
+            a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Song(..))).unwrap();
+            a.key(Key::Enter);
+            let Some(Cmd::Start(t, _)) = a.cmds.iter().rev().find(|c| matches!(c, Cmd::Start(..))).cloned() else { panic!() };
+            a.hear(Event::Started(t));
+            let s = serde_json::to_string(&a.session()).unwrap();
+            assert!(s.contains("v0000000000") && !s.contains("v0000000002"), "{page}: {s}");
+        }
+        // What the account's own pages brought goes with it, but not what was added by hand.
+        let mut a = signed();
+        a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Song(..))).unwrap();
+        a.key(Key::Enter);
+        let Some(Cmd::Start(t, _)) = a.cmds.iter().rev().find(|c| matches!(c, Cmd::Start(..))).cloned() else { panic!() };
+        a.hear(Event::Started(t));
+        assert!(a.queue.upcoming().count() > 5);
+        a.key(Key::Down);
+        a.key(Key::Char('a'));
+        a.hear(Event::Account(Service::YouTube, Account::Out));
+        let s = serde_json::to_string(&a.session()).unwrap();
+        assert!(a.queue.upcoming().count() == 0 && a.queue.added.len() == 1 && a.now().is_some() && !s.contains("v0000000004"), "{s}");
+        // A list from elsewhere stays.
+        let mut a = signed();
+        search(&mut a, "x");
+        answer(&mut a);
+        a.key(Key::Enter);
+        answer(&mut a);
+        a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Song(..))).unwrap();
+        a.key(Key::Enter);
+        let Some(Cmd::Start(t, _)) = a.cmds.iter().rev().find(|c| matches!(c, Cmd::Start(..))).cloned() else { panic!() };
+        a.hear(Event::Started(t));
+        a.hear(Event::Account(Service::YouTube, Account::Out));
+        assert!(a.queue.upcoming().count() > 5);
     }
 
     #[test]
@@ -607,6 +743,7 @@ mod tests {
         a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Tube(TubeRow::Item(_)))).unwrap();
         a.key(Key::Enter);
         assert!(a.mode == Mode::List && a.cmds.contains(&Cmd::Load(ListId::YouTube("PLabc".into()))));
+        assert!(a.tube_shorts("PLabc") == Some(false) && a.tube_shorts("PLother").is_none(), "only lists from here are asked about Shorts");
         a.key(Key::Esc);
         assert!(a.tube_open() && has(&a, "Stop following"));
         a.key(Key::Esc);

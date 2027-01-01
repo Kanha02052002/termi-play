@@ -312,6 +312,18 @@ impl Queue {
         n
     }
 
+    /// Let go of every list from there. The playing song and those added one by one stay.
+    pub fn forget(&mut self, from: &str) {
+        let of = |p: &Played| p.context.as_ref().is_some_and(|c| c.0.from == from);
+        if let Some(p) = self.now.as_mut().filter(|p| of(p)) {
+            p.context = None;
+        }
+        self.context.take_if(|c| c.list.from == from);
+        self.history.retain(|p| !of(p));
+        self.forward.retain(|p| !of(p));
+        self.undo.retain(|u| !matches!(u, Undo::Jump(b) if b.context.as_ref().is_some_and(|c| c.list.from == from) || b.now.iter().chain(&b.history).chain(&b.forward).any(of)));
+    }
+
     pub fn restore(&mut self, added: Vec<Entry>, context: Option<Context>, now: Option<Track>) {
         self.uid = added.iter().map(|e| e.uid).max().unwrap_or(0);
         self.added = added;

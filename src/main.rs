@@ -1159,8 +1159,10 @@ impl Main {
     fn load(&self, id: ListId) {
         let login = self.login.lock().unwrap().clone();
         let session = self.engine.spotify.as_ref().map(|s| s.session.clone());
+        let shorts = if let ListId::YouTube(l) = &id { self.app.tube_shorts(l) } else { None };
         self.aside(move |tx| {
             let r: Result<List, String> = match &id {
+                ListId::YouTube(l) if shorts.is_some() => tube::playlist(l, shorts == Some(true), login.as_deref()),
                 ListId::YouTube(l) => youtube::playlist(l, login.as_deref()),
                 ListId::Spotify(l) if session.is_some() => spotify::list(session.as_ref().unwrap(), l),
                 _ => Err("Spotify only opens this with Premium. Without it: save the playlist as a file with Exportify, then choose Import a playlist.".into()),
