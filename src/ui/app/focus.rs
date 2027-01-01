@@ -204,7 +204,7 @@ impl App {
     // ---- time passes ----
 
     pub(super) fn focus_tick(&mut self) {
-        // A break would pause the music and end the hearing test with it. The time goes on, and what is due comes after the test.
+        // No other queue and no message in the middle of a hearing test. The time goes on, and what is due comes after it.
         if self.testing() {
             self.rounds.looked = self.t;
             return;
