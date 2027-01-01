@@ -1,0 +1,115 @@
+# Builds, tests and publishes the Windows program when a version tag such as v0.1.0 is pushed.
+# A change to this file or its helpers only builds and tests; nothing is published then.
+name: Release
+on:
+  push:
+    tags: ['v*']
+    branches: [main]
+    paths: [.github/workflows/release.yml, .github/licences.ps1]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CHAIN: stable-x86_64-pc-windows-gnu
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: The tag and the program name the same version
+        if: github.ref_type == 'tag'
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "The tag is $env:GITHUB_REF_NAME, but Cargo.toml says $v." }
+          if (-not (Test-Path ".github/notes/$env:GITHUB_REF_NAME.md")) { throw 'This version has no notes.' }
+      - name: Get Rust and the same C toolchain as setup.ps1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kit = [regex]::Match((Get-Content setup.ps1 -Raw), "\`$kit = '(.+?)'").Groups[1].Value
+          $sum = [regex]::Match((Get-Content setup.ps1 -Raw), "\`$kitSum = '(.+?)'").Groups[1].Value
+          $file = Join-Path $env:RUNNER_TEMP 'kit.exe'
+          Invoke-WebRequest $kit -OutFile $file
+          if ((Get-FileHash $file).Hash -ne $sum) { throw "The toolchain doesn't match its checksum." }
+          & $file -y "-o$env:RUNNER_TEMP" | Out-Null
+          $lib = Get-ChildItem "$env:RUNNER_TEMP\w64devkit\lib\gcc" -Recurse -Filter libgcc.a | Where-Object { $_.Directory.Name -ne '32' } | Select-Object -First 1
+          [IO.File]::WriteAllText((Join-Path $lib.DirectoryName 'libgcc_eh.a'), "!<arch>`n")
+          "$env:RUNNER_TEMP\w64devkit\bin" >> $env:GITHUB_PATH
+          rustup toolchain install $env:CHAIN --profile minimal --no-self-update
+          if ($LASTEXITCODE) { throw 'rustup failed' }
+          "RUSTUP_TOOLCHAIN=$env:CHAIN" >> $env:GITHUB_ENV
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Install it here, start it, and remove it
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+          if ($LASTEXITCODE) { throw 'install.ps1 failed' }
+          $exe = "$env:LOCALAPPDATA\Programs\termi-play\termi-play.exe"
+          & $exe --version
+          if ($LASTEXITCODE) { throw "It doesn't start" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
+          if (Test-Path $exe) { throw 'It was not removed' }
+      - name: Gather the files
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item target\release\termi-play.exe out\termi-play-windows-x64.exe
+          Copy-Item install.ps1 out\
+          ./.github/licences.ps1 "$PWD\out\THIRD-PARTY-LICENCES.txt"
+          $sums = Get-ChildItem out -File | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_.FullName).Hash.ToLower())  $($_.Name)" }
+          [IO.File]::WriteAllText("$PWD\out\SHA256SUMS", ($sums -join "`n") + "`n")
+          Get-Content out\SHA256SUMS
+          Get-ChildItem out | Format-Table Name, Length
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: out
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: out
+      - run: cd out && sha256sum --check SHA256SUMS
+      - run: gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "TermiPlay ${TAG#v}" --notes-file ".github/notes/$TAG.md"
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+
+  # The line from the website, on a Windows that has never seen TermiPlay.
+  try:
+    needs: publish
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $from = Get-Date
+          irm https://raw.githubusercontent.com/${{ github.repository }}/main/setup.ps1 | iex
+          "It took $([int]((Get-Date) - $from).TotalSeconds) seconds."
+          $exe = "$env:LOCALAPPDATA\Programs\termi-play\termi-play.exe"
+          & $exe --version
+          if ($LASTEXITCODE) { throw "It doesn't start" }
+          $list = Invoke-RestMethod https://github.com/${{ github.repository }}/releases/latest/download/SHA256SUMS
+          if ($list -is [byte[]]) { $list = [Text.Encoding]::ASCII.GetString($list) }
+          if ($list -notmatch (Get-FileHash $exe).Hash) { throw 'This is not the released program' }
