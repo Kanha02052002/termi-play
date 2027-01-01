@@ -45,7 +45,16 @@ jobs:
           if ($LASTEXITCODE) { throw 'rustup failed' }
           "RUSTUP_TOOLCHAIN=$env:CHAIN" >> $env:GITHUB_ENV
       - name: Test
-        run: cargo test --locked
+        run: |
+          # Whatever fails is named on the page of the run, which can be read without signing in.
+          cargo test --locked 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\tests.txt"
+          $code = $LASTEXITCODE
+          if ($code) {
+            $said = Get-Content "$env:RUNNER_TEMP\tests.txt"
+            $said | Select-String '^test .+ FAILED$|^error' | Select-Object -First 5 | ForEach-Object { "::error::$($_.Line)" }
+            $said | Select-String 'panicked at' -Context 0, 2 | Select-Object -First 4 | ForEach-Object { "::error::$((@($_.Line) + $_.Context.PostContext) -join ' ')" }
+          }
+          exit $code
       - name: Build
         run: cargo build --release --locked
       - name: Install it here, start it, and remove it

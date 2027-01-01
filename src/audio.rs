@@ -29,6 +29,16 @@ struct Old {
     /// Frames of the fade that were played, and its whole length.
     at: u32,
     of: u32,
+    /// How loud it was when the fade began: less than 1 when it was still fading in itself.
+    gain: f32,
+}
+
+impl Old {
+    /// How loud the new song and this one are now. Equal power: two different songs together stay as loud as one.
+    fn levels(&self) -> (f32, f32) {
+        let (new, old) = ((self.at as f32 / self.of.max(1) as f32).min(1.0) * std::f32::consts::FRAC_PI_2).sin_cos();
+        (new, old * self.gain)
+    }
 }
 
 impl Ring {
@@ -174,7 +184,22 @@ impl Output {
     /// The same, while the song before fades out for so many seconds.
     pub fn start_over(&self, at_secs: f64, fade: f32) -> u64 {
         let mut r = self.shared.ring.lock().unwrap();
-        r.old = (fade > 0.0).then(|| Old { sound: std::mem::take(&mut r.sound), turn: r.turn, at: 0, of: (fade * RATE as f32) as u32 });
+        r.old = (fade > 0.0).then(|| {
+            let (mut sound, mut gain) = (std::mem::take(&mut r.sound), 1.0);
+            // Chosen again while two songs are heard: the newer goes on from its level, the older leaves within 20 ms.
+            if let Some(o) = r.old.take() {
+                let (new, old) = o.levels();
+                gain = new.max(0.05);
+                const OUT: usize = RATE as usize / 50 * 2;
+                if sound.len() < OUT {
+                    sound.resize(OUT, 0.0);
+                }
+                for (i, (to, x)) in sound.iter_mut().zip(&o.sound).take(OUT).enumerate() {
+                    *to += x * old * (1.0 - i as f32 / OUT as f32) / gain;
+                }
+            }
+            Old { sound, turn: r.turn, at: 0, of: (fade * RATE as f32) as u32, gain }
+        });
         r.sound.clear();
         r.ended = false;
         r.turn += 1;
@@ -229,6 +254,11 @@ impl Output {
         let r = self.shared.ring.lock().unwrap();
         r.ended && r.sound.is_empty()
     }
+    /// Seconds of sound that are left, when all of the song is here.
+    pub fn left(&self) -> Option<f32> {
+        let r = self.shared.ring.lock().unwrap();
+        r.ended.then(|| r.sound.len() as f32 / 2.0 / RATE as f32)
+    }
     /// Nothing left to play although the song isn't over.
     pub fn starved(&self) -> bool {
         let r = self.shared.ring.lock().unwrap();
@@ -266,9 +296,7 @@ fn fill(s: &Shared, dsp: &mut Dsp, out: &mut [f32]) {
         out[n..].fill(0.0);
         if let Some(o) = &mut r.old {
             for f in out.chunks_exact_mut(2) {
-                // Equal power: two different songs together stay as loud as one.
-                let k = (o.at as f32 / o.of as f32).min(1.0) * std::f32::consts::FRAC_PI_2;
-                let (new, old) = k.sin_cos();
+                let (new, old) = o.levels();
                 f[0] = f[0] * new + o.sound.pop_front().unwrap_or(0.0) * old;
                 f[1] = f[1] * new + o.sound.pop_front().unwrap_or(0.0) * old;
                 o.at += 1;
@@ -415,6 +443,26 @@ mod tests {
         o.start(0.0);
         o.start_short(0.0, 2.0);
         assert!(!o.fading());
+    }
+
+    #[test]
+    fn switching_again_during_a_fade_makes_no_jump() {
+        let o = Output::new();
+        let f = o.feed();
+        o.set_volume(100);
+        let a = o.start(0.0);
+        assert!(f.push(a, &[0.4; 40_000]));
+        let b = o.start_over(0.0, 0.2);
+        assert!(f.push(b, &[0.2; 40_000]));
+        let mut d = Dsp::new(RATE);
+        let (mut all, mut out) = (Vec::new(), [0.0; 200]);
+        let mut run = |n: usize, all: &mut Vec<f32>| (0..n).for_each(|_| { fill(&o.shared, &mut d, &mut out); all.extend(out); });
+        run(30, &mut all);
+        let c = o.start_over(0.0, 0.2);
+        assert!(f.push(c, &[-0.3; 40_000]));
+        run(60, &mut all);
+        let most = all.windows(3).skip(2000).map(|w| (w[2] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(most < 0.01, "a jump of {most}");
     }
 
     #[test]

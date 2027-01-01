@@ -208,6 +208,7 @@ impl Engine {
                 store::log(&format!("youtube song failed: {e}"));
                 if wanted {
                     self.wanted = None;
+                    self.fade = 0.0;
                 }
                 self.news.push(News::Failed(j.track, e, gone));
             }
@@ -233,7 +234,8 @@ impl Engine {
 
     /// Make room for the next song: at once, or while the one before fades out. Returns the next song's turn.
     fn change(&mut self, at: f64) -> u64 {
-        let fade = std::mem::take(&mut self.fade);
+        // What is left of a song that is nearly over can't fade for longer, and after its end there is nothing to fade.
+        let fade = std::mem::take(&mut self.fade).min(self.out.left().unwrap_or(f32::MAX));
         let over = fade > 0.0 && self.now.is_some() && !self.out.paused();
         let old = if over { self.now.take().map(|n| n.1) } else { None };
         self.quiet();
@@ -244,6 +246,7 @@ impl Engine {
     fn device(&mut self, t: &Track) -> bool {
         if let Err(e) = self.out.open(&self.eq, &self.around) {
             self.wanted = None;
+            self.fade = 0.0;
             self.news.push(News::Failed(t.clone(), e, false));
             return false;
         }

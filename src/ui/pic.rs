@@ -213,8 +213,8 @@ impl Pictures {
     /// The size of a cell on the screen. Windows Terminal says 10 x 20 whatever it is, and stretches pictures to fit.
     pub fn real(&mut self, cell: Option<(f32, f32)>) {
         let tall = cell.map_or(1.0, |(w, h)| (h / self.cell.1 as f32) / (w / self.cell.0 as f32));
-        // Anything else was measured wrong.
-        let tall = if (0.75..1.35).contains(&tall) { tall } else { 1.0 };
+        // Anything else was measured wrong, as in a window that is split.
+        let tall = if (0.9..1.2).contains(&tall) { tall } else { 1.0 };
         if (tall - self.tall).abs() > 0.005 {
             self.tall = tall;
             self.ready.clear();
@@ -340,8 +340,11 @@ struct Shrink {
 
 impl Shrink {
     fn new(w: usize, h: usize) -> Option<Shrink> {
-        // YouTube's 4:3 pictures are wide ones between two black bars.
-        let side = if w * 3 == h * 4 { w * 9 / 16 } else { w.min(h) };
+        Shrink::of(w, h, w.min(h))
+    }
+
+    /// The square in the middle with this side.
+    fn of(w: usize, h: usize, side: usize) -> Option<Shrink> {
         let to = side.min(SIDE);
         if side == 0 {
             return None;
@@ -380,7 +383,13 @@ fn jpeg(b: &[u8]) -> Option<Small> {
     let mut d = JpegDecoder::new_with_options(ZCursor::new(b), o);
     let p = d.decode().ok()?;
     let (w, h) = d.dimensions()?;
-    let mut s = Shrink::new(w, h).filter(|_| p.len() >= w * h * 3)?;
+    if p.len() < w * h * 3 {
+        return None;
+    }
+    // YouTube's 4:3 pictures are often wide ones between two black bars.
+    let dark = |y: usize| p[y * w * 3..][..w * 3].iter().all(|v| *v < 40);
+    let bars = w * 3 == h * 4 && [h / 50, h / 12, h - 1 - h / 12, h - 1 - h / 50].into_iter().all(dark);
+    let mut s = Shrink::of(w, h, if bars { w * 9 / 16 } else { w.min(h) })?;
     for y in 0..h {
         s.row(y, |x| p[(y * w + x) * 3..][..3].try_into().unwrap());
     }
@@ -560,7 +569,7 @@ mod tests {
     #[test]
     fn black_bars_are_cut_off() {
         // 480 x 360 with a bright picture of 480 x 270 in the middle.
-        let mut s = Shrink::new(480, 360).unwrap();
+        let mut s = Shrink::of(480, 360, 270).unwrap();
         (0..360).for_each(|y| s.row(y, |_| if (45..315).contains(&y) { [200; 3] } else { [0; 3] }));
         assert!(s.done().0.iter().all(|v| *v == 200));
         let mut s = Shrink::new(300, 200).unwrap();
