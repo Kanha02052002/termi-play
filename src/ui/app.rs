@@ -142,7 +142,8 @@ pub enum Cmd {
     /// Find these Spotify songs on YouTube, to save them.
     Versions(Vec<Track>, String),
     /// Find the songs of this playlist that no longer play.
-    Repair(Playlist),
+    /// The number comes back with the answer. With an earlier result, go on from there.
+    Repair(u64, Playlist, Option<crate::repair::Found>),
     /// Find the best copy of this song.
     Best(Track),
     /// Look through the music folders.
@@ -191,9 +192,9 @@ pub enum Event {
     Download(u64, save::State),
     /// YouTube's versions of Spotify songs, for which list, and how many weren't found.
     Versions(Vec<Track>, String, usize),
-    Repaired(crate::repair::Found),
+    Repaired(u64, crate::repair::Found),
     /// Copies of this song, best first.
-    Best(Track, Result<Vec<crate::repair::Copy>, String>),
+    Best(Track, Result<crate::repair::Copies, String>),
     /// Songs found so far in the music folders, then all of them.
     Scanned(usize),
     Music(Vec<local::Song>),
@@ -400,7 +401,9 @@ pub enum Job {
     DeleteList,
     Repair,
     ShowBroken,
+    GoOn,
     SwapAll,
+    SwapOne(usize),
     KeepAll,
     UseCopy(usize),
     StopWork,
@@ -512,7 +515,7 @@ enum Step {
     List(usize, Playlist),
     Song(u64, usize, Track),
     /// Songs that gave way to other copies.
-    Swap(mend::Home, Vec<(Track, Track)>),
+    Swap(mend::Home, Vec<crate::repair::Change>),
 }
 
 /// The list that is copied, where to, and the songs that go in with it.
@@ -2613,8 +2616,9 @@ impl App {
                 let p = self.as_playlist();
                 self.cmds.push(Cmd::Upload(p, s));
             }
-            Job::Repair | Job::ShowBroken | Job::SwapAll | Job::KeepAll | Job::UseCopy(_) => self.mend_job(j),
+            Job::Repair | Job::ShowBroken | Job::GoOn | Job::SwapAll | Job::SwapOne(_) | Job::KeepAll | Job::UseCopy(_) => self.mend_job(j),
             Job::StopWork => {
+                self.forget_check();
                 self.work = None;
                 self.cmds.push(Cmd::StopWork);
                 self.fix(1);
@@ -2941,6 +2945,7 @@ impl App {
             Key::Char('R') => self.renew(),
             Key::Char('{') => self.fold(0),
             Key::Char('}') => self.fold(2),
+            Key::Enter if p == 1 && self.settling() => {}
             Key::Enter => self.activate(p),
             Key::Esc => self.back(),
             Key::Char(c @ '1'..='3') => {
@@ -3184,6 +3189,8 @@ impl App {
             }
             Act::Volume => self.volume((along * MAX_VOLUME as f32 / 5.0).round() as i32 * 5),
             Act::Move(d) => self.swap(d),
+            // The second click of two, on a row that wasn't there for the first.
+            Act::Pick(1, _) | Act::Start(1, _) | Act::Button(1, _) if self.settling() => {}
             Act::Pick(p, i) | Act::Start(p, i) | Act::Button(p, i) => {
                 self.go(p);
                 if self.sel[p] != i {
@@ -3484,12 +3491,14 @@ impl App {
                     self.cover = (id, self.cover.0, self.t);
                 }
             }
+            // Progress of work that was stopped meanwhile.
+            Event::Work(Some(_)) if self.work.is_none() => {}
             Event::Work(w) => self.held(1, |a| a.work = w),
             Event::NewList(name, tracks, missing) => {
                 self.work = None;
                 self.make(&name, &tracks, missing);
             }
-            Event::Repaired(b) => self.broken_news(b),
+            Event::Repaired(n, b) => self.broken_news(n, b),
             Event::Best(t, r) => self.best_news(t, r),
             Event::LinkEnded(s) => {
                 self.linked[slot(s)] = false;

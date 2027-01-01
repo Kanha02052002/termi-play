@@ -6,7 +6,7 @@ use super::vis::{self, BANDS};
 use crate::explore;
 use crate::lyrics::{Line, Lyrics};
 use crate::queue::Repeat;
-use crate::repair::{Copy, Found, Swap};
+use crate::repair::{Copies, Copy, Found, Swap};
 use crate::save::State;
 use crate::skip::Part;
 use crate::model::{List, Service, Track};
@@ -76,10 +76,10 @@ fn answer(a: &mut App) {
                 }
             }
             Cmd::Versions(v, list) => a.hear(Event::Versions((0..v.len()).map(|i| t(Service::YouTube, 70 + i)).collect(), list, 1)),
-            Cmd::Repair(p) => a.hear(Event::Repaired(broken(&p))),
+            Cmd::Repair(n, p, _) => a.hear(Event::Repaired(n, broken(&p))),
             Cmd::Best(s) => {
                 let found = (40..44).map(|i| Copy { track: t(Service::YouTube, i), yours: false, why: "official audio, same length, AAC 128 kbps".into() }).chain([Copy { track: s.clone(), yours: true, why: "someone's upload, AAC 128 kbps".into() }]).collect();
-                a.hear(Event::Best(s, Ok(found)));
+                a.hear(Event::Best(s, Ok(Copies { all: found, note: None })));
             }
             Cmd::Scan => a.hear(Event::Music(vec![])),
             Cmd::Load(id) => a.hear(Event::Loaded(id, Ok(List { from: String::new(), name: "Mix".into(), tracks: (60..80).map(|i| t(Service::YouTube, i)).collect() }))),
@@ -90,8 +90,8 @@ fn answer(a: &mut App) {
 
 /// Every YouTube song of a playlist is gone; each second one has a copy.
 fn broken(p: &crate::playlist::Playlist) -> Found {
-    let swaps: Vec<Swap> = p.tracks.iter().filter(|t| t.service == Service::YouTube).enumerate().map(|(i, s)| Swap { was: s.clone(), why: "it is private now", now: (i % 2 == 0).then(|| t(Service::YouTube, 80 + i)) }).collect();
-    Found { id: p.id, checked: swaps.len() + 2, unsure: 1, swaps }
+    let swaps: Vec<Swap> = p.tracks.iter().filter(|t| t.service == Service::YouTube).enumerate().map(|(i, s)| Swap { was: s.clone(), why: "it is private now", now: (i % 2 == 0).then(|| t(Service::YouTube, 80 + i)), sure: i % 4 == 0 || i % 2 == 0 && p.name == "Road trip", searched: true }).collect();
+    Found { id: p.id, checked: swaps.len() + 2, unsure: 1, left: Vec::new(), end: None, swaps }
 }
 
 fn keys(a: &mut App, s: &str) {
@@ -193,8 +193,9 @@ fn many_actions(pics: bool, w: usize, h: usize) {
     }
 }
 
-/// Choose the row that does this, and press enter.
+/// Choose the row that does this, and press enter, as somebody who looks first.
 fn press(a: &mut App, j: Job) {
+    pass(a, 600.0);
     a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Do(k, ..) if *k == j)).unwrap_or_else(|| panic!("no row for {j:?}"));
     a.key(Key::Enter);
 }
@@ -220,12 +221,12 @@ fn a_playlist_is_repaired_after_a_yes_and_undone() {
     let was = a.own.get(id).unwrap().tracks.clone();
     a.key(Key::Char('O'));
     press(&mut a, Job::Repair);
-    assert!(a.work.is_some() && matches!(&a.cmds[..], [Cmd::Repair(p)] if p.id == id));
+    assert!(a.work.is_some() && matches!(&a.cmds[..], [Cmd::Repair(_, p, None)] if p.id == id));
     press(&mut a, Job::Repair);
     assert_eq!(a.cmds.len(), 1, "only one look at a time");
     answer(&mut a);
     assert!(a.mode == Mode::Broken && a.work.is_none());
-    assert!(says(&a, "4 of 6 YouTube songs no longer play. Nothing is changed yet.") && says(&a, "1 song couldn't be checked"));
+    assert!(says(&a, "4 of 6 YouTube songs no longer play. Nothing is changed without a yes.") && says(&a, "1 song couldn't be checked"));
     assert!(!matches!(a.rows(1)[a.sel[1]], Row::Do(Job::SwapAll, ..)), "an enter too many must not be a yes");
     assert_eq!(a.own.get(id).unwrap().tracks, was);
     // Closing changes nothing, and it can be opened again.
@@ -245,6 +246,182 @@ fn a_playlist_is_repaired_after_a_yes_and_undone() {
     a.key(Key::Char('u'));
     let back = a.own.get(id).unwrap().tracks.clone();
     assert!(back == was && back[4].title == was[4].title);
+}
+
+/// A playlist whose first two YouTube songs are gone, as a check would tell it.
+fn two_gone(a: &App, id: u64, sure: [bool; 2]) -> Found {
+    let p = a.own.get(id).unwrap();
+    let swaps = (0..2).map(|i| Swap { was: p.tracks[2 + i].clone(), why: "it is private now", now: Some(t(Service::YouTube, 80 + i)), sure: sure[i], searched: true }).collect();
+    Found { id, swaps, checked: 4, unsure: 0, left: Vec::new(), end: None }
+}
+
+/// Start a check by hand and give its number.
+fn check(a: &mut App) -> u64 {
+    if a.mode != Mode::Manage {
+        a.key(Key::Char('O'));
+    }
+    press(a, Job::Repair);
+    a.cmds.iter().rev().find_map(|c| if let Cmd::Repair(n, ..) = c { Some(*n) } else { None }).expect("no check")
+}
+
+fn row_is(a: &App, j: Job) -> bool {
+    matches!(a.rows(1)[a.sel[1]], Row::Do(k, ..) if k == j)
+}
+
+#[test]
+fn leaving_the_last_song_out_never_selects_the_yes() {
+    let (mut a, id) = mended();
+    let n = check(&mut a);
+    a.hear(Event::Repaired(n, two_gone(&a, id, [true; 2])));
+    let was = a.own.get(id).unwrap().tracks.clone();
+    // From the bottom up: what is left is above.
+    a.sel[1] = a.rows(1).iter().rposition(|r| matches!(r, Row::Song(..))).unwrap();
+    a.key(Key::Char('x'));
+    assert!(matches!(a.rows(1)[a.sel[1]], Row::Song(..)));
+    pass(&mut a, 600.0);
+    a.key(Key::Char('x'));
+    assert!(row_is(&a, Job::KeepAll));
+    pass(&mut a, 600.0);
+    a.key(Key::Enter);
+    assert!(a.own.get(id).unwrap().tracks == was && a.mode == Mode::Manage);
+}
+
+#[test]
+fn the_second_of_two_enters_hits_nothing() {
+    let (mut a, id) = mended();
+    a.key(Key::Char('O'));
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Do(Job::Repair, ..))).unwrap();
+    a.key(Key::Enter);
+    pass(&mut a, 100.0);
+    a.key(Key::Enter);
+    // The rows of the work came above, and the selection went along.
+    assert!(row_is(&a, Job::Repair) && a.cmds.len() == 1 && a.typing == Typing::No && a.work.is_some());
+    let Some(Cmd::Repair(n, ..)) = a.cmds.pop() else { panic!() };
+    // The view opens under an enter that was meant for the page before, even with the yes selected.
+    a.hear(Event::Repaired(n, two_gone(&a, id, [true; 2])));
+    let was = a.own.get(id).unwrap().tracks.clone();
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Do(Job::SwapAll, ..))).unwrap();
+    a.key(Key::Enter);
+    assert!(a.own.get(id).unwrap().tracks == was && a.mode == Mode::Broken);
+    pass(&mut a, 600.0);
+    a.key(Key::Enter);
+    let now = a.own.get(id).unwrap().tracks.clone();
+    assert!(now != was && a.mode == Mode::Manage && row_is(&a, Job::Repair));
+    a.cmds.clear();
+    a.key(Key::Enter);
+    assert!(a.cmds.is_empty() && a.own.get(id).unwrap().tracks == now, "the second enter of the yes");
+}
+
+/// Click where this row is, and once more on the same spot.
+fn click_twice(a: &mut App, j: Job) {
+    let i = a.rows(1).iter().position(|r| matches!(r, Row::Do(k, ..) if *k == j)).unwrap();
+    a.sel[1] = i;
+    a.fix(1);
+    // The list glides to its place.
+    (0..60).for_each(|_| pass(a, 30.0));
+    let s = draw(a, false);
+    let (x, y) = s.hits.iter().find(|h| matches!(h.act, Act::Pick(1, n) | Act::Start(1, n) if n == i)).map(|h| (h.x + 8, h.y)).expect("the row isn't on screen");
+    for _ in 0..2 {
+        let s = draw(a, false);
+        if let Some((act, dx, w)) = s.act_at(x, y) {
+            a.click(act, dx as f32 / w.max(1) as f32);
+        }
+        pass(a, 120.0);
+    }
+}
+
+#[test]
+fn the_second_of_two_clicks_hits_nothing() {
+    let (mut a, id) = mended();
+    a.resize(80, 24);
+    a.key(Key::Char('O'));
+    click_twice(&mut a, Job::Repair);
+    assert!(a.cmds.len() == 1 && a.mode == Mode::Manage && a.typing == Typing::No && a.own.get(id).is_some(), "{:?}", a.cmds);
+    let Some(Cmd::Repair(n, ..)) = a.cmds.pop() else { panic!() };
+    a.hear(Event::Repaired(n, two_gone(&a, id, [true; 2])));
+    pass(&mut a, 600.0);
+    a.cmds.clear();
+    click_twice(&mut a, Job::SwapAll);
+    assert!(a.cmds == [Cmd::SaveLists] && a.mode == Mode::Manage && a.own.get(id).is_some(), "{:?} {:?}", a.cmds, a.mode);
+    a.key(Key::Esc);
+    pass(&mut a, 600.0);
+    a.cmds.clear();
+    a.sel[1] = 2;
+    a.key(Key::Char('B'));
+    answer(&mut a);
+    pass(&mut a, 600.0);
+    a.cmds.clear();
+    click_twice(&mut a, Job::UseCopy(0));
+    assert!(a.cmds == [Cmd::SaveLists] && a.mode == Mode::List, "{:?}", a.cmds);
+}
+
+#[test]
+fn a_copy_of_unknown_length_is_only_replaced_by_itself() {
+    let (mut a, id) = mended();
+    let was = a.own.get(id).unwrap().tracks.clone();
+    let n = check(&mut a);
+    a.hear(Event::Repaired(n, two_gone(&a, id, [true, false])));
+    assert!(a.rows(1).iter().any(|r| matches!(r, Row::Head(h, _) if h == "LENGTH NOT KNOWN, LISTEN FIRST")));
+    press(&mut a, Job::SwapAll);
+    let now = a.own.get(id).unwrap().tracks.clone();
+    assert!(now[2] == t(Service::YouTube, 80) && now[3] == was[3]);
+    press(&mut a, Job::ShowBroken);
+    press(&mut a, Job::SwapOne(0));
+    assert!(a.own.get(id).unwrap().tracks[3] == t(Service::YouTube, 81) && a.mode == Mode::Manage);
+    a.key(Key::Char('u'));
+    a.key(Key::Char('u'));
+    assert_eq!(a.own.get(id).unwrap().tracks, was);
+}
+
+#[test]
+fn undo_after_a_song_was_put_back_by_hand_is_told_right() {
+    let (mut a, id) = mended();
+    a.sel[1] = 0;
+    a.key(Key::Char('x'));
+    let first = a.own.get(id).unwrap().tracks.clone();
+    a.sel[1] = 2;
+    a.key(Key::Char('B'));
+    answer(&mut a);
+    press(&mut a, Job::UseCopy(0));
+    a.own.add(id, &first[2]);
+    let now = a.own.get(id).unwrap().tracks.clone();
+    a.key(Key::Char('u'));
+    assert!(a.msg.contains("in the list again already") && a.own.get(id).unwrap().tracks == now, "{}", a.msg);
+    a.key(Key::Char('u'));
+    assert!(a.msg.contains("The song is back in the playlist") && a.own.get(id).unwrap().tracks.len() == now.len() + 1, "{}", a.msg);
+}
+
+#[test]
+fn a_refused_check_goes_on_later() {
+    let (mut a, id) = mended();
+    let n = check(&mut a);
+    let mut f = two_gone(&a, id, [true; 2]);
+    f.swaps.truncate(1);
+    (f.end, f.left) = (Some("YouTube doesn't want to answer."), vec![t(Service::YouTube, 5)]);
+    a.hear(Event::Repaired(n, f.clone()));
+    assert!(a.bad && a.msg.contains("doesn't want to answer") && a.mode == Mode::Broken && a.work.is_none());
+    // What was found can be used at once, and the rest is still there to go on with.
+    press(&mut a, Job::SwapAll);
+    a.cmds.clear();
+    press(&mut a, Job::GoOn);
+    assert!(matches!(&a.cmds[..], [Cmd::Repair(m, _, Some(b))] if *m != n && b.left == f.left && b.swaps.is_empty()), "{:?}", a.cmds);
+}
+
+#[test]
+fn an_answer_after_a_stop_changes_nothing() {
+    let (mut a, id) = mended();
+    let old = check(&mut a);
+    press(&mut a, Job::StopWork);
+    a.hear(Event::Work(Some("Checking songs: 3 of 4, 1 left".into())));
+    assert!(a.work.is_none(), "late progress");
+    let found = two_gone(&a, id, [true; 2]);
+    a.hear(Event::Repaired(old, found.clone()));
+    assert!(a.mode == Mode::Manage && !a.rows(1).iter().any(|r| matches!(r, Row::Do(Job::ShowBroken, ..))));
+    let new = check(&mut a);
+    a.hear(Event::Repaired(old, found.clone()));
+    assert!(a.work.is_some() && a.mode == Mode::Manage, "a newer check runs");
+    a.hear(Event::Repaired(new, found));
+    assert!(a.work.is_none() && a.mode == Mode::Broken);
 }
 
 #[test]
@@ -277,6 +454,10 @@ fn the_best_version_plays_or_takes_the_songs_place() {
     assert_eq!(a.cmds.len(), 1);
     answer(&mut a);
     a.key(Key::Enter);
+    assert!(a.cmds.is_empty(), "the rows have only just come");
+    pass(&mut a, 600.0);
+    a.cmds.clear();
+    a.key(Key::Enter);
     assert!(matches!(&a.cmds[..], [Cmd::Start(s, _)] if *s == t(Service::YouTube, 40)), "enter plays the best one");
     press(&mut a, Job::UseCopy(1));
     let now = a.own.get(id).unwrap().tracks.clone();
@@ -305,14 +486,14 @@ fn a_search_result_has_no_place_to_take_and_a_failure_can_be_tried_again() {
     a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Song(..))).unwrap();
     a.key(Key::Char('B'));
     let Some(Cmd::Best(s)) = a.cmds.pop() else { panic!("not asked") };
-    a.hear(Event::Best(t(Service::YouTube, 3), Ok(Vec::new())));
+    a.hear(Event::Best(t(Service::YouTube, 3), Ok(Copies { all: Vec::new(), note: None })));
     assert!(says(&a, "Looking for"), "an answer about another song is ignored");
     a.hear(Event::Best(s.clone(), Err("No connection.".into())));
     assert!(says(&a, "No connection."));
     press(&mut a, Job::Press('B'));
     assert_eq!(a.cmds.pop(), Some(Cmd::Best(s)));
     answer(&mut a);
-    a.hear(Event::Best(t(Service::YouTube, 50), Ok(Vec::new())));
+    a.hear(Event::Best(t(Service::YouTube, 50), Ok(Copies { all: Vec::new(), note: None })));
     assert!(!a.rows(1).iter().any(|r| matches!(r, Row::Do(Job::UseCopy(_), ..))));
 }
 

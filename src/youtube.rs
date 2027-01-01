@@ -167,21 +167,22 @@ pub(crate) fn missing(id: &str) -> Result<bool, String> {
         return Ok(false);
     }
     let r = net::agent().get(format!("https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v={id}")).call().map_err(|e| net::plain(&e))?;
-    match r.status().as_u16() {
-        // 403 may be about the song or about us.
-        200 | 403 => Ok(false),
-        400 | 401 | 404 => Ok(true),
+    no_page(r.status().as_u16())
+}
+
+/// Whether this answer means that there is no such video.
+fn no_page(status: u16) -> Result<bool, String> {
+    match status {
+        404 => Ok(true),
+        // 401 and 403 are also for songs that play, when their owner forbids showing them elsewhere.
+        200 | 400 | 401 | 403 => Ok(false),
         n => Err(format!("YouTube answered {n}.")),
     }
 }
 
-/// Songs and videos that match, each with YouTube's word for what it is.
-pub(crate) fn copies(words: &str) -> Result<Vec<(Track, String)>, String> {
-    let of = |kind: &str| Ok::<_, String>(kinds(&ask("search", json!({"query": words, "params": kind}), None)?));
-    let mut o = of(SONGS_ONLY)?;
-    // The songs are the better half; without the videos they still help.
-    o.extend(of(VIDEOS_ONLY).unwrap_or_default());
-    Ok(o)
+/// Songs, or videos, that match, each with YouTube's word for what it is.
+pub(crate) fn copies(words: &str, videos: bool) -> Result<Vec<(Track, String)>, String> {
+    Ok(kinds(&ask("search", json!({"query": words, "params": if videos { VIDEOS_ONLY } else { SONGS_ONLY }}), None)?))
 }
 
 fn kinds(v: &Value) -> Vec<(Track, String)> {
@@ -746,6 +747,15 @@ pub fn has_python() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_page_that_is_missing_means_a_missing_song() {
+        assert_eq!(no_page(404), Ok(true));
+        for status in [200, 400, 401, 403] {
+            assert_eq!(no_page(status), Ok(false), "{status}");
+        }
+        assert!(no_page(429).is_err() && no_page(503).is_err());
+    }
 
     #[test]
     fn a_song_and_its_video_are_one_song() {

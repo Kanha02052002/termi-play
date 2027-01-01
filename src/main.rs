@@ -46,6 +46,8 @@ use youtube::Login;
 pub enum Msg {
     Input(Input),
     App(Event),
+    /// News from the work with this number; from work that was stopped it is no news.
+    Work(u64, Event),
     Opened(u64, Opened),
     Broke(u64, String, bool),
     /// Spotify is connected, with the number of the sign-in it belongs to.
@@ -255,6 +257,7 @@ fn run() -> Result<(), String> {
         youtube_try: Arc::default(),
         drag: None,
         work: Arc::default(),
+        work_number: 0,
         link_try: Arc::default(),
         panel: None,
         hits: None,
@@ -343,6 +346,7 @@ struct Main {
     youtube_try: Arc<AtomicBool>,
     /// Stops the work on a playlist.
     work: Arc<AtomicBool>,
+    work_number: u64,
     link_try: Arc<AtomicBool>,
     panel: Option<media::Panel>,
     /// What a mouse drag started on.
@@ -508,6 +512,8 @@ impl Main {
                     Msg::Input(Input::Paste(s)) => self.app.paste(&s),
                     Msg::Input(_) => {}
                     Msg::App(e) => self.app.hear(e),
+                    Msg::Work(n, e) if n == self.work_number => self.app.hear(e),
+                    Msg::Work(..) => {}
                     Msg::Opened(n, r) => self.engine.opened(n, r),
                     Msg::Broke(turn, e, gone) => self.engine.broke(turn, e, gone),
                     Msg::Spotify(n, s, name) => self.spotify_ready(n, s, name),
@@ -732,7 +738,10 @@ impl Main {
                 let _ = w.tx.send(Msg::App(Event::Say(m, r.added == 0)));
                 Ok(None)
             }),
-            Cmd::StopWork => self.work.store(true, Relaxed),
+            Cmd::StopWork => {
+                self.work.store(true, Relaxed);
+                self.work_number += 1;
+            }
             Cmd::Link(s, app) => {
                 self.link_try.store(true, Relaxed);
                 self.link_try = Arc::default();
@@ -843,7 +852,7 @@ impl Main {
                 let _ = w.tx.send(Msg::App(Event::Versions(found, list, missing)));
                 Ok(None)
             }),
-            Cmd::Repair(p) => {
+            Cmd::Repair(n, p, before) => {
                 let here = self.engine.files.keys().cloned().collect();
                 self.work(move |w| {
                     let search = |words: &str, s: Service| match (s, &w.session) {
@@ -851,9 +860,9 @@ impl Main {
                         (Service::Spotify, None) => Ok(Vec::new()),
                         _ => youtube::search(words),
                     };
-                    let found = repair::repair(&p, &here, &repair::Web { check: &repair::check, search: &search, stop: &w.stop, tell: &|s| w.tell(s), rest: repair::REST })?;
+                    let found = repair::repair(&p, &here, before, &repair::Web { check: &repair::check, search: &search, stop: &w.stop, tell: &|s| w.tell(s), rest: repair::REST })?;
                     if !w.stop.load(Relaxed) {
-                        let _ = w.tx.send(Msg::App(Event::Repaired(found)));
+                        let _ = w.tx.send(Msg::Work(w.number, Event::Repaired(n, found)));
                     }
                     Ok(None)
                 })
@@ -1050,14 +1059,16 @@ impl Main {
     fn work(&mut self, f: impl FnOnce(&Work) -> Result<Option<(String, Vec<Track>, usize)>, String> + Send + 'static) {
         self.work.store(true, Relaxed);
         self.work = Arc::default();
+        self.work_number += 1;
+        let number = self.work_number;
         let (stop, session) = (self.work.clone(), self.engine.spotify.as_ref().map(|s| s.session.clone()));
         self.aside(move |tx| {
-            let w = Work { tx: tx.clone(), stop, session };
+            let w = Work { tx: tx.clone(), number, stop, session };
             let r = f(&w);
             // After a stop, newer work may be showing its own progress already.
             let stopped = w.stop.load(Relaxed);
             if !stopped {
-                let _ = tx.send(Msg::App(Event::Work(None)));
+                let _ = tx.send(Msg::Work(number, Event::Work(None)));
             }
             let _ = match r {
                 // What a stop left behind in an account is still worth knowing.
@@ -1288,6 +1299,7 @@ fn wanted(p: &playlist::Playlist) -> Vec<playlist::Wanted> {
 
 struct Work {
     tx: Sender<Msg>,
+    number: u64,
     stop: Arc<AtomicBool>,
     session: Option<librespot_core::Session>,
 }
@@ -1295,7 +1307,7 @@ struct Work {
 impl Work {
     fn tell(&self, s: String) {
         if !self.stop.load(Relaxed) {
-            let _ = self.tx.send(Msg::App(Event::Work(Some(s))));
+            let _ = self.tx.send(Msg::Work(self.number, Event::Work(Some(s))));
         }
     }
 
