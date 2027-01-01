@@ -948,6 +948,10 @@ impl App {
                     self.no_answer = r.is_err();
                     self.lyrics = Some(r.unwrap_or(Lyrics::None));
                     self.lit_was = None;
+                    if self.karaoke_opened && self.mode == Mode::Lyrics && matches!(self.lyrics, Some(Lyrics::None | Lyrics::Instrumental)) {
+                        self.close_overlay();
+                        self.say("There are no words for this song. Karaoke stays on.");
+                    }
                 }
             }
             Event::Parts(t, v) => {

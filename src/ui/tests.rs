@@ -1871,7 +1871,7 @@ fn karaoke_opens_the_words_and_says_when_it_cannot_work() {
         let was = a.mode;
         a.at = 45.5;
         a.karaoke_found(Found::Mono);
-        assert!(!a.msg.contains("mono"), "karaoke is off");
+        assert!(!a.msg.contains("No difference"), "karaoke is off");
         a.key(Key::Char('y'));
         assert!(a.set.karaoke.on && a.mode == Mode::Lyrics && a.cmds.contains(&Cmd::Karaoke));
         assert!(a.msg.contains("middle"), "{}", a.msg);
@@ -1882,7 +1882,7 @@ fn karaoke_opens_the_words_and_says_when_it_cannot_work() {
         a.karaoke_found(Found::Nothing);
         assert!(!a.msg.contains("can't work"));
         a.karaoke_found(Found::Mono);
-        assert!(a.msg.contains("mono"));
+        assert!(a.msg.contains("No difference"));
         a.say("something else");
         a.karaoke_found(Found::Mono);
         assert_eq!(a.msg, "something else", "said once");
@@ -1898,6 +1898,59 @@ fn karaoke_opens_the_words_and_says_when_it_cannot_work() {
         a.key(Key::Char('y'));
         assert!(a.set.karaoke.on && a.mode == was && a.msg.contains("without words"));
     }
+}
+
+#[test]
+fn the_player_shows_that_karaoke_is_on() {
+    for pics in [true, false] {
+        for (w, h) in SIZES.into_iter().chain([(80, 24), (119, 30), (150, 40)]) {
+            for artist in ["Kavinsky", "An artist with a name that goes on and on until the end of the line and then some more"] {
+                let mut a = app();
+                a.resize(w, h);
+                a.key(Key::Enter);
+                answer(&mut a);
+                a.queue.now.as_mut().unwrap().track.artist = artist.into();
+                let line = |a: &App| { let s = draw(a, pics); (a.player_top()..h - 2).map(|y| s.row(y)).find(|r| r.contains("karaoke")) };
+                let was = fixed(&draw(&a, pics));
+                assert!(line(&a).is_none(), "{w}x{h}");
+                a.set.karaoke.on = true;
+                let s = draw(&a, pics);
+                sound(&s);
+                assert!(line(&a).is_some(), "{w}x{h} {pics}");
+                assert!(s.hits.iter().any(|k| k.act == Act::Key(Key::Char('y')) && k.y >= a.player_top()), "{w}x{h}");
+                assert_eq!(fixed(&s), was, "{w}x{h}");
+            }
+        }
+    }
+}
+
+#[test]
+fn karaoke_closes_only_the_words_it_opened() {
+    let mut a = playing();
+    let now = a.now().cloned().unwrap();
+    a.lyrics = None;
+    let was = a.mode;
+    // Closed by the user and opened again: now they are the user's.
+    a.key(Key::Char('y'));
+    a.key(Key::Esc);
+    a.key(Key::Char('L'));
+    a.key(Key::Char('y'));
+    assert_eq!(a.mode, Mode::Lyrics);
+    // It turns out that there are none.
+    a.key(Key::Char('L'));
+    for r in [Ok(Lyrics::None), Ok(Lyrics::Instrumental), Err("No connection.".to_string())] {
+        a.lyrics = None;
+        a.key(Key::Char('y'));
+        assert_eq!(a.mode, Mode::Lyrics);
+        a.hear(Event::Lyrics(now.clone(), r));
+        assert!(a.mode == was && a.set.karaoke.on, "{:?}", a.mode);
+        a.key(Key::Char('y'));
+    }
+    a.lyrics = None;
+    a.key(Key::Char('L'));
+    a.key(Key::Char('y'));
+    a.hear(Event::Lyrics(now, Ok(Lyrics::None)));
+    assert_eq!(a.mode, Mode::Lyrics, "opened by the user");
 }
 
 #[test]

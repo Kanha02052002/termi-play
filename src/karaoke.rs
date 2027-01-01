@@ -32,18 +32,21 @@ pub enum Found {
     Mono,
     /// Hardly anything is in the middle.
     Wide,
+    /// Nearly everything is, as in an old mono recording with a little hiss of its own on each side.
+    Middle,
 }
 
 impl Found {
     pub fn of(n: u64) -> Found {
-        [Found::Nothing, Found::Good, Found::Mono, Found::Wide][(n & 3) as usize]
+        [Found::Nothing, Found::Good, Found::Mono, Found::Wide, Found::Middle][(n & 7).min(4) as usize]
     }
 
     /// What the user should know.
     pub fn say(self) -> Option<&'static str> {
         match self {
-            Found::Mono => Some("Karaoke can't work here: this song is mono, so it plays unchanged."),
-            Found::Wide => Some("Karaoke hardly works here: this song has little in the middle, where the voice should be."),
+            Found::Mono => Some("No difference between left and right so far, so karaoke changes nothing."),
+            Found::Wide => Some("Karaoke hardly works here: so far little of this song is in the middle."),
+            Found::Middle => Some("Nearly everything is in the middle here, so the instruments get quieter too."),
             _ => None,
         }
     }
@@ -57,11 +60,14 @@ const OVER: usize = 4;
 const VOICE: [f32; 4] = [110.0, 190.0, 7000.0, 11000.0];
 /// Sides weaker than this beside the middle (-40 dB) are only traces that compression leaves in a mono song.
 const SIDES: f32 = 1e-4;
-/// Seconds of sound before a song is called mono, or wide. An intro is often played by instruments at the sides, so that takes longer.
-const MONO: f32 = 6.0;
-const WIDE: f32 = 20.0;
-/// The part of the sound that must be in the middle.
-const MIDDLE: f32 = 0.2;
+/// Seconds of sound before a song is called mono or nearly so, or wide. An intro is often played by instruments at the sides, so that takes longer.
+const MONO: f32 = 20.0;
+const WIDE: f32 = 50.0;
+/// A song is judged by its latest seconds.
+const LATEST: usize = 20;
+/// The part of the sound that must be in the middle, and the part that is too much.
+const MIDDLE: f64 = 0.2;
+const NEARLY: f64 = 0.95;
 
 /// From 0 at `a` to 1 at `b`, without corners.
 fn ramp(x: f32, a: f32, b: f32) -> f32 {
@@ -108,11 +114,13 @@ pub struct Karaoke {
     song: u64,
     /// Pieces that still hold sound of the song before.
     mixed: usize,
-    /// Since this song began: seconds with sound, all of its strength, and the part of it that is in the middle.
+    /// Seconds of this song with sound, and whether its two sides ever differed.
     heard: f32,
     differs: bool,
-    all: f64,
-    middle: f64,
+    /// Seconds in which they did. Only these tell where the voice is.
+    judged: f32,
+    /// For each of the latest of them: all of the strength, and the part of it that is in the middle.
+    past: [[f64; 2]; LATEST],
     found: Found,
 }
 
@@ -156,8 +164,8 @@ cos: turns.iter().map(|t| t.cos()).collect(),
             mixed: 0,
             heard: 0.0,
             differs: false,
-            all: 0.0,
-            middle: 0.0,
+            judged: 0.0,
+            past: [[0.0; 2]; LATEST],
             found: Found::Nothing,
         }
     }
@@ -167,12 +175,12 @@ cos: turns.iter().map(|t| t.cos()).collect(),
         self.strength = s.strength.min(100) as f32 / 100.0;
     }
 
-    /// Which song this is, and whether the one before is still heard: then nothing is learned about the new one.
+    /// Which song this is (a jump stays in the same one), and whether the one before is still heard: then nothing is learned about the new one.
     pub fn song(&mut self, id: u64, mixed: bool) {
         if id != self.song {
             self.song = id;
             self.mixed = OVER + 1;
-            (self.heard, self.same, self.differs, self.all, self.middle, self.found) = (0.0, 0.0, false, 0.0, 0.0, Found::Nothing);
+            (self.heard, self.same, self.differs, self.judged, self.past, self.found) = (0.0, 0.0, false, 0.0, [[0.0; 2]; LATEST], Found::Nothing);
         }
         if mixed {
             self.mixed = OVER + 1;
@@ -182,7 +190,7 @@ cos: turns.iter().map(|t| t.cos()).collect(),
     pub fn found(&self) -> Found {
         self.found
     }
-    pub fn turn(&self) -> u64 {
+    pub fn number(&self) -> u64 {
         self.song
     }
 
@@ -247,12 +255,14 @@ cos: turns.iter().map(|t| t.cos()).collect(),
             let (l, r) = self.sides_of(k);
             let (ll, rr, lr) = (l.0 * l.0 + l.1 * l.1, r.0 * r.0 + r.1 * r.1, l.0 * r.0 + l.1 * r.1);
             let both = ll + rr;
-            let middle = ramp(2.0 * lr / (both + 1e-12), 0.6, 0.92);
-            self.mask[i] += (middle - self.mask[i]) * 0.6;
+            let alike = 2.0 * lr / (both + 1e-12);
+            // Slowly, or what is left would flicker.
+            self.mask[i] += (ramp(alike, 0.3, 0.8) - self.mask[i]) * 0.35;
             mid += both + 2.0 * lr;
             side += both - 2.0 * lr;
             all += both * self.share[i];
-            inside += both * self.share[i] * middle;
+            // Stricter than what is taken away: this is about what surely is in the middle.
+            inside += both * self.share[i] * ramp(alike, 0.6, 0.92);
             let now = (both + 2.0 * lr).max(0.0).sqrt();
             let rise = (now - self.usual[i]).max(0.0);
             self.usual[i] += (now - self.usual[i]) * 0.25;
@@ -349,15 +359,28 @@ cos: turns.iter().map(|t| t.cos()).collect(),
             if self.same > if self.differs { 8.0 } else { 1.5 } {
                 self.stereo = false;
             }
-        }
-        (self.all, self.middle) = (self.all + all as f64, self.middle + inside as f64);
-        if self.heard > MONO && !self.differs {
-            self.found = Found::Mono;
-        } else if self.heard > WIDE {
-            self.found = if self.middle < self.all * MIDDLE as f64 { Found::Wide } else { Found::Good };
         } else {
-            self.found = Found::Nothing;
+            let was = self.judged as usize;
+            self.judged += self.hop;
+            let second = self.judged as usize;
+            if second != was {
+                self.past[second % LATEST] = [0.0; 2];
+            }
+            let p = &mut self.past[second % LATEST];
+            *p = [p[0] + all as f64, p[1] + inside as f64];
         }
+        let [all, middle] = self.past.iter().fold([0.0; 2], |s, p| [s[0] + p[0], s[1] + p[1]]);
+        self.found = if !self.differs {
+            if self.heard > MONO { Found::Mono } else { Found::Nothing }
+        } else if self.judged > MONO && middle > all * NEARLY {
+            Found::Middle
+        } else if self.judged <= WIDE {
+            Found::Nothing
+        } else if middle < all * MIDDLE {
+            Found::Wide
+        } else {
+            Found::Good
+        };
     }
 }
 
@@ -532,12 +555,12 @@ mod tests {
 
     #[test]
     fn mono_stays_as_it_is_and_is_told() {
-        let a: Vec<f32> = song(RATE, 8.0).chunks_exact(2).flat_map(|f| [(f[0] + f[1]) * 0.5; 2]).collect();
+        let a: Vec<f32> = song(RATE, 22.0).chunks_exact(2).flat_map(|f| [(f[0] + f[1]) * 0.5; 2]).collect();
         let (mut k, mut b) = (Karaoke::new(RATE as f32), Vec::new());
         k.set(on(100));
         for (i, f) in a.chunks_exact(2).enumerate() {
             b.extend(<[f32; 2]>::from(k.run(f[0], f[1])));
-            assert!(i > RATE as usize * 5 || k.found() == Found::Nothing);
+            assert!(i > RATE as usize * 19 || k.found() == Found::Nothing);
         }
         let late = k.delay() * 2;
         assert!(b[late * 4..] == a[late * 3..a.len() - late], "changed");
@@ -559,22 +582,83 @@ mod tests {
             let mut k = Karaoke::new(RATE as f32);
             k.set(on(0));
             a.chunks_exact(2).for_each(|f| { k.run(f[0], f[1]); });
-            (k.found(), k.middle / k.all)
+            k.found()
         };
-        let (found, v) = judge(song(RATE, 22.0));
-        println!("with a voice {v:.2}");
+        let found = judge(song(RATE, 52.0));
         assert_eq!(found, Found::Good);
         // Two instruments, each on its own side.
-        let apart = song(RATE, 22.0).chunks_exact(2).enumerate().flat_map(|(i, f)| { let v = (f[0] - f[1]) * 0.5; [v + 0.1 * tone(3000.0, i, RATE), v * 0.3 - 0.1 * tone(900.0, i, RATE)] }).collect();
-        let (found, v) = judge(apart);
-        println!("apart {v:.2}");
+        let apart = song(RATE, 52.0).chunks_exact(2).enumerate().flat_map(|(i, f)| { let v = (f[0] - f[1]) * 0.5; [v + 0.1 * tone(3000.0, i, RATE), v * 0.3 - 0.1 * tone(900.0, i, RATE)] }).collect();
+        let found = judge(apart);
         assert_eq!(found, Found::Wide);
         // Two rooms full of noise that have nothing in common.
         let mut seed = 8;
-        let (found, v) = judge((0..RATE * 22 * 2).map(|_| noise(&mut seed) * 0.3).collect());
-        println!("unlike {v:.2}");
+        let found = judge((0..RATE * 52 * 2).map(|_| noise(&mut seed) * 0.3).collect());
         assert_eq!(found, Found::Wide);
-        assert_eq!(judge(vec![0.0; RATE as usize * 50]).0, Found::Nothing, "silence tells nothing");
+        assert_eq!(judge(vec![0.0; RATE as usize * 104]), Found::Nothing, "silence tells nothing");
+    }
+
+    fn both_the_same(a: &[f32]) -> Vec<f32> {
+        a.chunks_exact(2).flat_map(|f| [(f[0] + f[1]) * 0.5; 2]).collect()
+    }
+    /// Plays it, and gives every answer in turn.
+    fn answers(k: &mut Karaoke, a: &[f32]) -> Vec<Found> {
+        let mut v = vec![k.found()];
+        for f in a.chunks_exact(2) {
+            k.run(f[0], f[1]);
+            if v.last() != Some(&k.found()) {
+                v.push(k.found());
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn a_mono_beginning_or_passage_is_no_mono_song() {
+        let mut k = Karaoke::new(RATE as f32);
+        k.set(on(90));
+        k.song(3, false);
+        let mono = both_the_same(&song(RATE, 15.0));
+        assert_eq!(answers(&mut k, &mono), [Found::Nothing]);
+        assert!(!answers(&mut k, &song(RATE, 10.0)).contains(&Found::Mono));
+        // A jump into a passage without any difference, however long it stays there.
+        k.song(3, false);
+        assert!(!answers(&mut k, &[mono.clone(), mono.clone()].concat()).contains(&Found::Mono), "it was stereo once");
+        // Another song knows nothing of it.
+        k.song(4, false);
+        assert_eq!(*answers(&mut k, &[mono.clone(), mono].concat()).last().unwrap(), Found::Mono);
+    }
+
+    #[test]
+    fn a_long_wide_intro_is_not_the_whole_song() {
+        let mut k = Karaoke::new(RATE as f32);
+        k.set(on(90));
+        let wide: Vec<f32> = (0..RATE as usize * 40).flat_map(|i| [0.2 * tone(440.0, i, RATE), 0.15 * tone(555.0, i, RATE)]).collect();
+        assert_eq!(answers(&mut k, &wide), [Found::Nothing]);
+        assert!(!answers(&mut k, &song(RATE, 25.0)).contains(&Found::Wide));
+        assert_eq!(k.found(), Found::Good);
+        // Only the latest 20 seconds count.
+        assert_eq!(*answers(&mut k, &wide[..RATE as usize * 2 * 25]).last().unwrap(), Found::Wide);
+    }
+
+    #[test]
+    fn nearly_mono_is_told_too() {
+        let mut seed = 6;
+        for hiss in [0.006, 0.02] {
+            let a: Vec<f32> = both_the_same(&song(RATE, 22.0)).iter().map(|x| x + noise(&mut seed) * hiss).collect();
+            let mut k = Karaoke::new(RATE as f32);
+            k.set(on(90));
+            assert_eq!(answers(&mut k, &a), [Found::Nothing, Found::Middle], "{hiss}");
+        }
+    }
+
+    #[test]
+    fn what_it_says_fits_in_a_narrow_window() {
+        let all = [Found::Mono, Found::Wide, Found::Middle].map(|f| f.say().unwrap());
+        assert!(all.iter().all(|m| m.chars().count() <= 76), "{all:?}");
+        assert!(all[0].contains("so far") && all[1].contains("so far") && all[2].contains("instruments"));
+        for f in [Found::Nothing, Found::Good, Found::Mono, Found::Wide, Found::Middle] {
+            assert_eq!(Found::of(f as u64), f);
+        }
     }
 
     #[test]

@@ -2101,6 +2101,9 @@ impl App {
         if self.mode == Mode::AddTo {
             self.adding.clear();
         }
+        if self.mode == Mode::Lyrics {
+            self.karaoke_opened = false;
+        }
         self.untry();
         self.turn();
         self.typing = Typing::No;
