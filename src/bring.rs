@@ -783,21 +783,19 @@ fn same(own: &Playlists, b: &Brought) -> Vec<Option<u64>> {
     for (l, (name, tracks)) in b.lists.iter().enumerate() {
         let name = if b.pasted { String::new() } else { name.to_lowercase() };
         let ids: HashSet<&str> = tracks.iter().map(|t| &*t.id).collect();
-        let mut common: HashMap<usize, usize> = HashMap::new();
+        let mut common = vec![0; own.all.len()];
         for id in &ids {
-            holds.get(&(name.clone(), *id)).into_iter().flatten().for_each(|i| *common.entry(*i).or_default() += 1);
+            holds.get(&(name.clone(), *id)).into_iter().flatten().for_each(|i| common[*i] += 1);
         }
-        for (i, n) in common {
-            let (p, m) = (&own.all[i], own.all[i].from.as_ref());
-            // Links have no name. It is the same paste when both are mostly the same songs, or when it goes on with what was stopped.
-            let all: HashSet<&str> = ids.iter().copied().chain(b.open.iter().map(String::as_str)).collect();
-            let open = m.map_or(&[][..], |m| &m.open);
+        let all: HashSet<&str> = if b.pasted { ids.iter().copied().chain(b.open.iter().map(String::as_str)).collect() } else { HashSet::new() };
+        // Links have no name. It is the same paste when both are mostly the same songs, or when it goes on with what was stopped.
+        let most = |i: usize, n: usize| {
+            let p = &own.all[i];
+            let open = p.from.as_ref().map_or(&[][..], |m| &m.open);
             let goes_on = !open.is_empty() && open.iter().filter(|o| all.contains(o.as_str())).count() * 2 > open.len();
-            let most = n * 2 > p.tracks.len() && (n * 2 > ids.len() || goes_on);
-            if !b.pasted || most {
-                pairs.push((n, Reverse(l), Reverse(i)));
-            }
-        }
+            n * 2 > p.tracks.len() && (n * 2 > ids.len() || goes_on)
+        };
+        pairs.extend(common.into_iter().enumerate().filter(|&(i, n)| n > 0 && (!b.pasted || most(i, n))).map(|(i, n)| (n, Reverse(l), Reverse(i))));
     }
     pairs.sort_unstable_by(|a, b| b.cmp(a));
     let mut taken = HashSet::new();
@@ -1379,6 +1377,19 @@ mod tests {
         // What is known is never written over, and nothing known isn't news.
         assert_eq!(keep(&mut own, bring(vec![("Zip".into(), vec![bare(1)])], false)), Kept::default());
         assert_eq!(&*own.all[0].tracks[0].artist, "Band");
+    }
+
+    #[test]
+    fn many_playlists_with_the_same_songs_are_quick() {
+        let all = || bring((0..MAX_LISTS).map(|_| songs("Mix", 0..60)).collect(), false);
+        let took = (0..3).map(|_| {
+            let (mut own, t) = (Playlists::default(), std::time::Instant::now());
+            assert_eq!(keep(&mut own, all()).made.len(), MAX_LISTS);
+            assert_eq!(keep(&mut own, all()), Kept::default());
+            t.elapsed()
+        }).min().unwrap();
+        println!("{took:?}");
+        assert!(took < Duration::from_millis(700), "{took:?}");
     }
 
     #[test]

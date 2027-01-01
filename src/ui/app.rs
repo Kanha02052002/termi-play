@@ -3190,8 +3190,23 @@ impl App {
             }
             Key::Char('q') => {
                 let saving = self.items.iter().filter(|i| busy(&i.state)).count();
-                if asked || (self.paused && saving == 0) {
+                let work = self.work.as_deref().map(|w| match w.split(' ').next() {
+                    Some("Saving") => "",
+                    Some("Checking") => "check",
+                    Some("Reading" | "Bringing") => "import",
+                    _ if w.starts_with("Looking up") => "import",
+                    _ if w.starts_with("Looking for") => "check",
+                    _ => "search",
+                });
+                if asked || (self.paused && saving == 0 && work.is_none()) {
                     self.quit = true;
+                } else if let Some(w) = work {
+                    self.say(match w {
+                        _ if saving > 0 => "Songs are still being saved, and other work runs. Press q again to quit.".into(),
+                        "" => "Only part is saved so far. It can be started again. Press q again to quit.".into(),
+                        w => format!("The running {w} is lost, but can start again. Press q again to quit."),
+                    });
+                    self.ask = Some(k);
                 } else if saving > 0 {
                     self.say(format!("{} still being saved. Press q again to quit anyway.", if saving == 1 { "A song is".into() } else { format!("{saving} songs are") }));
                     self.ask = Some(k);

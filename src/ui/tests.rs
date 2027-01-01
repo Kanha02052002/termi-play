@@ -1460,6 +1460,27 @@ fn a_song_taken_out_of_an_import_stays_out_until_undo() {
     assert!(a.own.all[0].tracks.len() == 3 && a.own.all[0].from.as_ref().unwrap().gone.is_empty());
 }
 
+#[test]
+fn quitting_asks_while_a_lookup_runs() {
+    for (work, says) in [("Looking up songs: 3 of 90", "running import is lost, but can start again"), ("Checking songs...", "running check is lost, but can start again"), ("Finding songs: 1 of 2", "running search is lost, but can start again"), ("Saving to YouTube: 3 of 9", "Only part is saved so far. It can be started again")] {
+        let mut a = app();
+        // Nothing plays, so only the work is in the way.
+        a.paused = true;
+        a.work = Some(work.into());
+        keys(&mut a, "q");
+        assert!(!a.quit && a.msg.contains(says) && a.msg.contains("Press q again") && a.msg.chars().count() <= 76, "{}", a.msg);
+        // Another key takes the question back.
+        keys(&mut a, "jq");
+        assert!(!a.quit);
+        keys(&mut a, "q");
+        assert!(a.quit);
+    }
+    let mut a = app();
+    a.paused = true;
+    keys(&mut a, "q");
+    assert!(a.quit);
+}
+
 /// The repair and the best version put another copy in; the next import must not bring the old one back beside it.
 #[test]
 fn a_replaced_song_of_an_import_does_not_come_back() {

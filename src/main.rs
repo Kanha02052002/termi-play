@@ -399,12 +399,15 @@ fn gather(first: Option<Msg>, rx: &Receiver<Msg>) -> Vec<Msg> {
     batch
 }
 
-/// The rest of a long paste may still come after a longer pause. For a moment after it, text is neither keys nor a search.
+/// The rest of a long paste may still come after a longer pause. For a moment after it, text that comes in one go is neither keys nor a search.
+/// Somebody who types sends a letter or two at a time. That counts, and it doesn't make the moment longer.
 fn after_flood(flood: Option<Instant>, now: Instant, typed: &mut Vec<Key>) -> Option<Instant> {
     let since = flood.filter(|f| now.saturating_duration_since(*f) < Duration::from_secs(1))?;
-    let n = typed.len();
+    if typed.iter().filter(|k| matches!(k, Key::Char(_))).count() <= 3 {
+        return Some(since);
+    }
     typed.retain(|k| !matches!(k, Key::Char(_) | Key::Enter | Key::Tab));
-    Some(if typed.len() < n { now } else { since })
+    Some(now)
 }
 
 struct Main {
@@ -1533,12 +1536,22 @@ mod pastes {
     #[test]
     fn a_late_rest_is_neither_keys_nor_a_search() {
         let now = Instant::now();
-        let rest = || vec![Key::Char('q'), Key::Enter, Key::Esc];
+        let soon = now + Duration::from_millis(900);
+        let rest = || "3Sk0".chars().map(Key::Char).chain([Key::Enter, Key::Esc]).collect::<Vec<_>>();
         let mut v = rest();
-        let f = after_flood(Some(now), now + Duration::from_millis(900), &mut v);
-        assert_eq!((v, f), (vec![Key::Esc], Some(now + Duration::from_millis(900))));
+        assert_eq!((after_flood(Some(now), soon, &mut v), v), (Some(soon), vec![Key::Esc]), "the Enter in it is dropped too");
         let mut v = rest();
         assert!(after_flood(Some(now), now + Duration::from_secs(2), &mut v).is_none() && v == rest());
+    }
+
+    #[test]
+    fn somebody_who_types_on_after_a_paste_is_heard() {
+        let now = Instant::now();
+        for typed in [vec![Key::Char('q')], vec![Key::Enter], vec![Key::Tab], vec![Key::Char('a'), Key::Char('b'), Key::Enter]] {
+            let mut v = typed.clone();
+            // It is over when it would have been without these keys.
+            assert_eq!((after_flood(Some(now), now + Duration::from_millis(900), &mut v), v), (Some(now), typed));
+        }
     }
 }
 
