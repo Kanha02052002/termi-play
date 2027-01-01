@@ -220,6 +220,9 @@ pub enum Event {
     Bring(String, Vec<Track>, bool),
     /// The colours of a song's cover.
     Tones(Track, super::ambient::Tones),
+    /// Whether a login for Apple Music lies on this PC.
+    AppleKept(bool),
+    AppleForgot(Result<(), String>),
 }
 
 /// The pages of the middle pane.
@@ -1081,7 +1084,7 @@ impl App {
 
     fn linked(t: &str) -> bool {
         let t = t.trim();
-        !t.contains(' ') && (t.starts_with("https://") || t.starts_with("http://") || youtube::is_address(t) || crate::spotify::address(t).is_some() || t.starts_with("open.spotify.com/") || t.starts_with("music.apple.com/"))
+        crate::apple::asked(t).is_some() || !t.contains(' ') && (t.starts_with("https://") || t.starts_with("http://") || youtube::is_address(t) || crate::spotify::address(t).is_some() || t.starts_with("open.spotify.com/") || t.starts_with("music.apple.com/"))
     }
 
     /// The playlist or album in the pasted address.
@@ -1230,6 +1233,9 @@ impl App {
     fn search_rows(&self) -> Vec<Row<'_>> {
         if self.text.trim().is_empty() {
             return ["", "Type a song or artist, or paste a link from YouTube, Spotify or Apple Music."].iter().map(|s| Row::Note(s.to_string())).collect();
+        }
+        if let Some(Err(e)) = crate::apple::asked(&self.text) {
+            return vec![Row::Warn(e.into())];
         }
         if self.is_link() {
             let (song, list) = (self.link_song(), self.link());
@@ -3636,6 +3642,8 @@ impl App {
                 Err(e) => self.warn(e),
             },
             Event::Account(Service::Apple, a) => self.apple_news(a),
+            Event::AppleKept(yes) => self.held(1, |a| a.apple.kept = yes),
+            Event::AppleForgot(r) => self.apple_forgot(r),
             Event::Account(s, a) => {
                 match &a {
                     Account::Failed(e) => self.warn(format!("{}: {e}", s.name())),

@@ -50,6 +50,8 @@ fn links_name_a_song_or_a_list_or_nothing() {
         ("https://music.apple.com@evil.example/us/album/x/1", None),
         ("https://evil.example/music.apple.com/us/album/x/1", None),
         ("ftp://music.apple.com/us/album/x/1", None),
+        ("https://embed.music.apple.com/de/album/nevermind/1440783617", list("apple:de/album/1440783617")),
+        ("https://music.apple.com/us/album/x/1 https://music.apple.com/us/album/y/2", None),
         ("nirvana", None),
         ("é/é/é", None),
         ("", None),
@@ -58,18 +60,68 @@ fn links_name_a_song_or_a_list_or_nothing() {
     }
 }
 
+/// What is a link for one place is a link for all of them, and a text with more than a link never starts a question that nobody answers.
+#[test]
+fn only_one_link_is_taken_at_a_time() {
+    for more in ["https://music.apple.com/us/album/x/1 https://music.apple.com/us/album/y/2", "music.apple.com/us/album/x/1 please", "listen: https://music.apple.com/us/song/x/1", "geo.music.apple.com/us/album/x/1\titunes.apple.com/us/album/y/id2", "a\nhttps://embed.music.apple.com/us/album/x/1"] {
+        assert_eq!(asked(more), Some(Err(ONE_LINK)), "{more}");
+    }
+    for one in ["geo.music.apple.com/us/album/x/1", " itunes.apple.com/us/album/y/id1 ", "embed.music.apple.com/album/1"] {
+        assert_eq!(asked(one), Some(Ok(Link { song: None, list: Some("apple:us/album/1".into()) })), "{one}");
+    }
+    for none in ["", "nirvana", "music apple com", "nirvana music.apple.com", "https://open.spotify.com/track/x https://youtu.be/y"] {
+        assert_eq!(asked(none), None, "{none}");
+    }
+}
+
+#[test]
+fn a_song_keeps_the_country_of_its_link() {
+    let p = read_page(ALBUM, "de").unwrap();
+    let t = p.songs[0].track.clone().unwrap();
+    assert!(&*t.id == "apple:de.1440783625" && valid_id(&t.id));
+    assert_eq!(page(&t), "https://music.apple.com/de/song/1440783625");
+    let t = read_page(ALBUM, "us").unwrap().songs[0].track.clone().unwrap();
+    assert_eq!((&*t.id, page(&t).as_str()), ("apple:1440783625", "https://music.apple.com/us/song/1440783625"));
+    for id in ["apple:p0000000000000001", "apple:i.a1", "apple:i.123", "apple:x1.123"] {
+        assert!(page(&Track { id: id.into(), ..t.clone() }).contains("/us/search?term="), "{id}");
+    }
+}
+
+#[test]
+fn covers_only_come_from_apples_picture_servers() {
+    let want = Some("https://is1-ssl.mzstatic.com/image/thumb/a.jpg/300x300bb.jpg".into());
+    assert_eq!(cover("https://is1-ssl.mzstatic.com/image/thumb/a.jpg/{w}x{h}bb.{f}"), want);
+    assert_eq!(cover("https://is1-ssl.mzstatic.com/image/thumb/a.jpg/{w}x{h}{c}.{f}"), want);
+    assert_eq!(cover("https://is1-ssl.mzstatic.com/image/thumb/a.jpg/100x100bb.jpg"), want);
+    for bad in ["", "http://is1-ssl.mzstatic.com/a", "https://mzstatic.com/a", "https://evilmzstatic.com/a", "https://evil.example/?.mzstatic.com", "https://evil.example#.mzstatic.com", "https://a@evil.example/.mzstatic.com", "https://x:1.mzstatic.com/a", "https://evil.example\\.mzstatic.com", "https://is1.mzstatic.com/{other}", "https://i.ytimg.com/a.jpg", "file:///c:/a.mzstatic.com"] {
+        assert_eq!(cover(bad), None, "{bad}");
+    }
+    let of = |h: &str, i: usize| read_page(h, "us").unwrap().songs[i].track.as_ref().unwrap().cover.clone().unwrap_or_default();
+    assert!(of(PLAYLIST, 0).ends_with("song.rgb.jpg/300x300bb.jpg") && of(PLAYLIST, 1).ends_with("list.png/300x300bb.jpg"), "its own, else the list's");
+    assert!(of(ALBUM, 2).ends_with("album.png/300x300bb.jpg"));
+    assert_eq!(&*of(&ALBUM.replace("is1-ssl.mzstatic.com", "evil.example"), 2), "");
+}
+
 #[test]
 fn a_saved_playlist_and_album_are_read() {
-    let p = read_page(PLAYLIST).unwrap();
+    let p = read_page(PLAYLIST, "us").unwrap();
     assert_eq!((p.name.as_str(), p.songs.len(), p.total), ("Today’s Hits", 3, 50));
     let t = p.songs[0].track.as_ref().unwrap();
     assert_eq!((&*t.id, &*t.title, &*t.artist, t.secs, t.service), ("apple:6796864754", "BbY WOW", "KAROL G, Judeline, rusowsky", 226, Service::Apple));
     assert!(p.songs.iter().all(|w| valid_id(&w.track.as_ref().unwrap().id)));
-    let a = read_page(ALBUM).unwrap();
+    let a = read_page(ALBUM, "us").unwrap();
     assert_eq!((a.name.as_str(), a.songs.len(), a.total), ("Nevermind", 3, 3));
     assert_eq!((a.songs[2].title.as_str(), a.songs[2].artist.as_str(), a.songs[2].secs), ("Come As You Are", "Nirvana", 219));
     // Without an artist beside the song, the album's counts.
-    assert_eq!(read_page(&ALBUM.replace("artistName", "other")).unwrap().songs[0].artist, "Nirvana");
+    assert_eq!(read_page(&ALBUM.replace("artistName", "other"), "us").unwrap().songs[0].artist, "Nirvana");
+}
+
+/// A page that was saved whole, if one is given: TP_APPLE_PAGE=page.html cargo test -- --ignored live_saved_page --nocapture
+#[test]
+#[ignore]
+fn live_saved_page() {
+    let p = read_page(&std::fs::read_to_string(std::env::var("TP_APPLE_PAGE").unwrap()).unwrap(), "us").unwrap();
+    println!("{}: {} of {} songs, {} with a cover, {} without an artist, {} without a length", p.name, p.songs.len(), p.total, p.songs.iter().filter(|w| w.track.as_ref().unwrap().cover.is_some()).count(), p.songs.iter().filter(|w| w.artist.is_empty()).count(), p.songs.iter().filter(|w| w.secs == 0).count());
 }
 
 fn data(s: &str) -> String {
@@ -78,7 +130,7 @@ fn data(s: &str) -> String {
 
 #[test]
 fn a_changed_page_says_so_and_a_hostile_one_does_no_harm() {
-    let why = |h: &str| read_page(h).err().unwrap_or_else(|| panic!("read: {}", first_chars(h, 200)));
+    let why = |h: &str| read_page(h, "us").err().unwrap_or_else(|| panic!("read: {}", first_chars(h, 200)));
     for h in ["", "<html></html>", &data(""), &data("[]"), &data("{\"data\":[]}"), &data("{\"data\":"), "id=\"serialized-server-data\"", "id=\"serialized-server-data\">{}"] {
         assert_eq!(why(h), FORM, "{h}");
     }
@@ -87,10 +139,10 @@ fn a_changed_page_says_so_and_a_hostile_one_does_no_harm() {
     assert_eq!(why(&PLAYLIST.replace("trackLockup", "trackRow").replace("\"trackCount\": 50", "\"trackCount\": 0")), EMPTY);
     // Other kinds of values where a text or a list was.
     let odd = PLAYLIST.replacen("\"title\": \"Today’s Hits\"", "\"title\": {\"a\": [1, null, true]}", 1).replacen("\"duration\": 225835", "\"duration\": \"3:45\"", 1).replacen("\"duration\": 208810", "\"duration\": -1e300", 1);
-    let p = read_page(&odd).unwrap();
+    let p = read_page(&odd, "us").unwrap();
     assert_eq!((p.name.as_str(), p.songs[0].secs, p.songs[1].secs, p.songs.len()), ("Apple Music list", 0, 0, 3));
     // Steering signs and very long names.
-    let p = read_page(&PLAYLIST.replace("BbY WOW", &format!("\\u001b[2J\\u0007{}", "x".repeat(5000)))).unwrap();
+    let p = read_page(&PLAYLIST.replace("BbY WOW", &format!("\\u001b[2J\\u0007{}", "x".repeat(5000))), "us").unwrap();
     assert!(!p.songs[0].title.contains(char::is_control) && p.songs[0].title.len() <= 200);
     // Nested deeply, and far too many objects.
     let now = Instant::now();
@@ -101,7 +153,7 @@ fn a_changed_page_says_so_and_a_hostile_one_does_no_harm() {
     // More songs than a list may have.
     let one = r#"{"title":"T","artistName":"A","duration":1000,"contentDescriptor":{"identifiers":{"storeAdamID":"1"}}},"#;
     let many = format!(r#"{{"data":[{{"data":{{"sections":[{{"itemKind":"containerDetailHeaderLockup","items":[{{"title":"L"}}]}},{{"itemKind":"trackLockup","items":[{}{{}}]}}]}}}}]}}"#, one.repeat(MAX_SONGS + 50));
-    let p = read_page(&data(&many)).unwrap();
+    let p = read_page(&data(&many), "us").unwrap();
     assert!(p.songs.len() == MAX_SONGS && p.total > MAX_SONGS);
 }
 
@@ -145,20 +197,40 @@ fn missing_artists_and_lengths_are_asked_for_sparingly() {
     assert!(w.song("us", "5").unwrap_err().contains("doesn't have"));
     seen.lock().unwrap().clear();
     let songs = vec![wanted("1440783625", "Smells Like Teen Spirit", "", 0), wanted("p1", "Smells Like Teen Spirit", "Nirvana", 0), wanted("p2", "Smells Like Teen Spirit", "Nirvana", 0), wanted("p3", "Unknown", "", 0), wanted("p4", "Lithium", "Nirvana", 257)];
-    let mut all = bring::Found { lists: vec![bring::List { name: "L".into(), songs }], ..Default::default() };
-    w.complete(&mut all, "us", 5, &GO, &|_| ());
+    let found = |songs| bring::Found { lists: vec![bring::List { name: "L".into(), songs }], ..Default::default() };
+    let (mut all, mut old, said) = (found(songs.clone()), Asked::default(), Mutex::new(Vec::new()));
+    let tell = |s: String| said.lock().unwrap().push(s);
+    w.complete(&mut all, "us", 5, &mut old, &GO, &tell);
     let s = &all.lists[0].songs;
     assert_eq!((s[0].artist.as_str(), s[0].secs, s[1].secs, s[2].secs, s[3].secs), ("Nirvana", 301, 301, 301, 0));
     assert_eq!(s[0].track.as_ref().map(|t| (t.artist.to_string(), t.secs)), Some(("Nirvana".into(), 301)));
     assert_eq!(seen.lock().unwrap().len(), 2, "one question for the numbers, one for the same name twice");
-    // No more than allowed, and none when stopped.
-    let songs: Vec<_> = (0..9).map(|i| wanted(&format!("p{i}"), &format!("Song {i}"), "A", 0)).collect();
-    let mut all = bring::Found { lists: vec![bring::List { name: "L".into(), songs }], ..Default::default() };
+    assert_eq!(*said.lock().unwrap(), ["Looking up artists and lengths: 1 of 2", "Looking up artists and lengths: 2 of 2"]);
+    // The same library once more: everything is known, and nothing is asked.
     seen.lock().unwrap().clear();
-    w.complete(&mut all, "us", 3, &AtomicBool::new(true), &|_| ());
+    let mut old: Asked = serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+    let mut all = found(songs);
+    w.complete(&mut all, "us", 5, &mut old, &GO, &tell);
+    assert!(seen.lock().unwrap().is_empty() && all.lists[0].songs[1].secs == 301);
+    // No more than allowed, and none when stopped. What nobody knows isn't asked for again, the rest is.
+    let mut all = found((0..9).map(|i| wanted(&format!("p{i}"), &format!("Song {i}"), "A", 0)).collect());
+    w.complete(&mut all, "us", 3, &mut old, &AtomicBool::new(true), &tell);
     assert_eq!(seen.lock().unwrap().len(), 0);
-    w.complete(&mut all, "us", 3, &GO, &|_| ());
-    assert_eq!(seen.lock().unwrap().len(), 3);
+    for n in [3, 6, 9, 9] {
+        w.complete(&mut all, "us", 3, &mut old, &GO, &tell);
+        assert_eq!(seen.lock().unwrap().len(), n);
+    }
+}
+
+#[test]
+fn a_question_without_an_answer_is_asked_again() {
+    let (at, seen) = server(|_| (503, String::new(), String::new()));
+    let mut old = Asked::default();
+    let mut all = bring::Found { lists: vec![bring::List { name: "L".into(), songs: vec![wanted("1", "A", "", 0), wanted("p1", "B", "C", 0), wanted("p2", "D", "E", 0)] }], ..Default::default() };
+    for n in [1, 2] {
+        web(&at).complete(&mut all, "us", 5, &mut old, &GO, &|_| ());
+        assert!(seen.lock().unwrap().len() == n && old.songs.is_empty(), "after a failure it stops");
+    }
 }
 
 // ---- the library file ----
@@ -246,6 +318,72 @@ fn a_huge_library_keeps_within_its_limits() {
     assert!(v.iter().all(|(_, s, left)| (s.len(), *left) == (MAX_SONGS, 7000 - MAX_SONGS)), "{:?}", v.iter().map(|l| (l.1.len(), l.2)).collect::<Vec<_>>());
 }
 
+/// A made-up library of so many bytes, written while it is read. Every song is in the first list, and every tenth in one of 200 others.
+struct Big {
+    now: std::io::Cursor<Vec<u8>>,
+    n: u32,
+    songs: u32,
+    lists: u32,
+}
+
+impl Read for Big {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        if self.now.position() as usize == self.now.get_ref().len() {
+            let n = self.n;
+            self.n += 1;
+            let text = match n {
+                0 => format!("{HEAD}<key>Tracks</key>\n<dict>\n"),
+                n if n <= self.songs => entry(n, &format!("A song with an ordinary name, number {n}"), &format!("<key>Album</key><string>An album {}</string><key>Genre</key><string>Rock</string><key>Kind</key><string>Apple Music AAC audio file</string><key>Size</key><integer>9182736</integer><key>Bit Rate</key><integer>256</integer><key>Sample Rate</key><integer>44100</integer><key>Play Count</key><integer>12</integer><key>Play Date UTC</key><date>2024-05-05T10:10:10Z</date><key>Artwork Count</key><integer>1</integer><key>Track Type</key><string>Remote</string><key>Sort Name</key><string>song with an ordinary name, number {n}</string><key>Location</key><string>file://localhost/C:/Users/somebody/Music/iTunes/iTunes%20Media/Music/Band/Album/{n}.m4a</string>\n{}", n / 12, if n % 20 == 0 { "<key>Loved</key><true/>\n" } else { "" })),
+                n if n == self.songs + 1 => "</dict>\n<key>Playlists</key>\n<array>\n".into(),
+                n if n <= self.songs + 1 + self.lists => {
+                    let i = n - self.songs - 2;
+                    let all: Vec<u32> = if i == 0 { (1..=self.songs).collect() } else { (1..=self.songs).skip(i as usize).step_by(self.songs as usize / 500).collect() };
+                    group(&format!("List {i}"), if i == 0 { "<key>Master</key><true/>\n" } else { "" }, &all)
+                }
+                n if n == self.songs + 2 + self.lists => "</array>\n</dict>\n</plist>\n".into(),
+                _ => return Ok(0),
+            };
+            self.now = std::io::Cursor::new(text.into_bytes());
+        }
+        self.now.read(b)
+    }
+}
+
+/// Time and memory of a large library, from the file to the finished playlists: cargo test -- --ignored live_library_size --nocapture
+#[test]
+#[ignore]
+fn live_library_size() {
+    let dir = std::env::temp_dir().join(format!("tp-apple-big-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("Library.xml");
+    for songs in [44_000, 132_000] {
+        std::io::copy(&mut Big { now: Default::default(), n: 0, songs, lists: 200 }, &mut std::fs::File::create(&p).unwrap()).unwrap();
+        let before = win::memory_mb();
+        let done = Arc::new(AtomicBool::new(false));
+        let (d, top) = (done.clone(), Arc::new(AtomicUsize::new(0)));
+        let t2 = top.clone();
+        let t = std::thread::spawn(move || {
+            while !d.load(Relaxed) {
+                t2.fetch_max(win::memory_mb() as usize, Relaxed);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let now = Instant::now();
+        let other = |_: &Path| -> Result<playlist::Import, String> { Err("no".into()) };
+        let f = bring::read_all(std::slice::from_ref(&p), &GO, &other).unwrap();
+        let read = now.elapsed();
+        let (lists, n) = (f.lists.len(), f.lists.iter().map(|l| l.songs.len()).sum::<usize>());
+        let ask = bring::Ask { stop: &GO, tell: &|_| (), title: &|_| Err(String::new()), search: &|_| Err(String::new()), rest: Duration::ZERO };
+        let b = bring::find(f, false, &ask).unwrap();
+        let mut own = playlist::Playlists::default();
+        bring::keep(&mut own, b);
+        done.store(true, Relaxed);
+        t.join().unwrap();
+        println!("{} MB, {songs} songs in the library: read in {read:?}, all in {:?}; {lists} lists with {n} songs; memory {before} MB before, {} MB at most, {} MB after", std::fs::metadata(&p).unwrap().len() >> 20, now.elapsed(), top.load(Relaxed), win::memory_mb());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 // ---- signing in, with a made-up Apple ----
 
 const USER: &str = "AbC0123456789+/=user.token_for-tests==";
@@ -322,7 +460,10 @@ fn a_sign_in_brings_back_only_the_users_token() {
     for h in ["cache-control: no-store", "x-content-type-options: nosniff", "x-frame-options: DENY", "referrer-policy: origin", "cross-origin-resource-policy: same-origin"] {
         assert!(page.contains(h), "{h}");
     }
-    assert!(!page.contains('{') || !["{NONCE}", "{STATE}", "{OURS}", "{SCRIPT}"].iter().any(|s| page.contains(s)));
+    assert!(!["{NONCE}", "{STATE}", "{OURS}", "{SCRIPT}", "{LEFT}"].iter().any(|s| page.contains(s)));
+    // The page gives up before TermiPlay does.
+    let left: u64 = page.split_once("const until = Date.now() + ").unwrap().1.split(';').next().unwrap().parse().unwrap();
+    assert!((15_000..=18_000).contains(&left), "{left}");
     assert!(page.contains("untested"), "the page says that it is untested");
 }
 
@@ -371,11 +512,18 @@ fn a_sign_in_that_fails_says_why_without_the_token() {
         let (host, _, state) = open_page(u);
         post(&host, &format!("http://{host}"), &format!("{{\"state\":\"{state}\",{error}}}"));
     });
-    for (e, why) in [("\"error\":\"refused\"", REFUSED), ("\"error\":\"script\"", NO_SCRIPT), ("\"error\":\"start\"", NO_START), ("\"error\":\"leaving\"", CLOSED), ("\"token\":\"bad \\r\\nx: y token that is long\"", NO_START), ("\"token\":\"short\"", NO_START), ("\"token\":7", NO_START)] {
+    for (e, why) in [("\"error\":\"refused\"", REFUSED), ("\"error\":\"script\"", NO_SCRIPT), ("\"error\":\"start\"", NO_START), ("\"error\":\"leaving\"", NO_START), ("\"token\":\"bad \\r\\nx: y token that is long\"", NO_START), ("\"token\":\"short\"", NO_START), ("\"token\":7", NO_START)] {
         let p = with(e);
         assert_eq!(p.sign_in(&GO).unwrap_err(), why, "{e}");
         assert!(p.kept().is_none());
     }
+    // The page was closed. It had no time to ask who listens, so it doesn't send the state.
+    let p = place("", |u| {
+        let (host, _, state) = open_page(u);
+        assert!(post(&host, &format!("http://{host}"), "{\"leaving\":\"x\"}").contains(" 403 "));
+        post(&host, &format!("http://{host}"), &format!("{{\"leaving\":\"{}\"}}", proof(&state, "leaving")));
+    });
+    assert_eq!(p.sign_in(&GO).unwrap_err(), CLOSED);
     // Nobody finishes it, and TermiPlay stops it.
     let mut p = place("", |_| ());
     p.wait = Duration::from_millis(200);
@@ -383,10 +531,76 @@ fn a_sign_in_that_fails_says_why_without_the_token() {
     assert_eq!(p.sign_in(&AtomicBool::new(true)).unwrap_err(), STOPPED);
 }
 
+/// The page only hands something over to who knows the state, and nobody else can use that question.
+#[test]
+fn termiplay_proves_itself_to_the_page() {
+    // From RFC 4231, and a key longer than a block.
+    let hex = |s: &str| unbase64(s).unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(hex(&proof("Jefe", "what do ya want for nothing?")), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    assert_eq!(hex(&proof(&"k".repeat(65), "x")).len(), 64);
+    let seen: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
+    let all = seen.clone();
+    let p = place("", move |u| {
+        let (host, _, state) = open_page(u);
+        let here = format!("http://{host}");
+        let n = "0123456789-abcdefghi_";
+        let ask = |path: &str, method: &str, h: &str, origin: &str, kind: &str, body: &str| send(&host, &format!("{method} {path} HTTP/1.1\r\nHost: {h}\r\n{origin}Content-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+        let (body, from, json) = (format!("{{\"n\":\"{n}\"}}"), format!("Origin: {here}\r\n"), "application/json");
+        let hello = "/apple/hello";
+        let v = vec![
+            ("right", ask(hello, "POST", &host, &from, json, &body)),
+            ("other site", ask(hello, "POST", &host, "Origin: https://evil.example\r\n", json, &body)),
+            ("no origin", ask(hello, "POST", &host, "", json, &body)),
+            ("other host", ask(hello, "POST", "evil.example", &from, json, &body)),
+            ("a form", ask(hello, "POST", &host, &from, "text/plain", &body)),
+            ("other method", ask(hello, "GET", &host, &from, json, &body)),
+            ("before asking", ask(hello, "OPTIONS", &host, "Origin: https://evil.example\r\n", json, "")),
+            ("short", ask(hello, "POST", &host, &from, json, "{\"n\":\"1\"}")),
+            ("odd", ask(hello, "POST", &host, &from, json, "{\"n\":\"leaving leaving leaving\"}")),
+            ("nothing", ask(hello, "POST", &host, &from, json, "{}")),
+        ];
+        let want = proof(&state, &format!("hello:{n}"));
+        *all.lock().unwrap() = v.into_iter().map(|(k, a)| (k.to_string(), a, want.clone())).collect();
+        post(&host, &here, &format!("{{\"state\":\"{state}\",\"error\":\"refused\"}}"));
+    });
+    assert_eq!(p.sign_in(&GO).unwrap_err(), REFUSED);
+    let v = seen.lock().unwrap();
+    assert_eq!(v.len(), 10);
+    for (name, a, want) in v.iter() {
+        assert_eq!(a.contains(" 200 OK") && a.ends_with(want.as_str()), name == "right", "{name}: {a}");
+        assert!(!a.to_lowercase().contains("access-control"), "{name}");
+    }
+}
+
+#[test]
+fn a_login_that_is_in_use_is_deleted_a_moment_later_or_it_is_said() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let p = place("", |_| ());
+    assert!(delete(&p.file).is_ok(), "nothing there");
+    p.keep(USER).unwrap();
+    let hold = || std::fs::OpenOptions::new().read(true).share_mode(1).open(&p.file).unwrap();
+    let held = hold();
+    assert!(delete(&p.file).unwrap_err().contains("couldn't be deleted") && p.file.exists());
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        drop(held);
+    });
+    assert!(delete(&p.file).is_ok() && !p.file.exists());
+    t.join().unwrap();
+}
+
+#[test]
+fn a_private_key_is_no_token() {
+    for t in ["", ".", "..", "a.b", "a..c", ".b.c", "a.b.", "a.b.c.d", "a.b.c ", "a.b.c\n", "a.b.c=", "a.b+.c", "ä.b.c", "MIGTAgEAMBMGByqGSM49AgEGCCqGSM49", concat!("-----BEGIN ", "PRIVATE ", "KEY-----\nMIGT\n-----END ", "PRIVATE ", "KEY-----"), &"a".repeat(1998), &format!("a.b.{}", "c".repeat(1997))] {
+        assert!(!token_form(t), "{}", first_chars(t, 40));
+    }
+    assert!(token_form("a-_.B9.c") && token_form(&format!("a.b.{}", "c".repeat(1996))) && token_form(&developer(1)));
+}
+
 #[test]
 fn only_a_real_developer_token_counts() {
     assert_eq!(good_until(&developer(1234)), Some(1234));
-    for t in ["", "a.b", "a.b.c", "-----BEGIN PRIVATE KEY-----", "a.b.c.d", &format!("{}\"x", developer(1)), &developer(1).replace('.', " ")] {
+    for t in ["", "a.b", "a.b.c", concat!("-----BEGIN ", "PRIVATE ", "KEY-----"), "a.b.c.d", &format!("{}\"x", developer(1)), &developer(1).replace('.', " ")] {
         assert_eq!(good_until(t), None, "{t}");
     }
     assert_eq!(unbase64(&base64(b"any bytes\xff\x00")).unwrap(), b"any bytes\xff\x00");

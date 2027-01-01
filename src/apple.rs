@@ -10,15 +10,16 @@ use crate::model::{self, Service, Track};
 use crate::playlist::{self, MAX_SONGS, Wanted, first_chars, tidy_name};
 use crate::ui::app::ListId;
 use crate::{bring, net, store, win};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde::de::{Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -31,10 +32,13 @@ const SCRIPT: &str = "https://js-cdn.music.apple.com/musickit/v3/musickit.js";
 /// A page with 50 songs has 450 KB.
 const MAX_PAGE: u64 = 12 << 20;
 const MAX_ANSWER: u64 = 2 << 20;
-/// Objects that are taken from one page; a song needs about seven.
-const MAX_OBJECTS: usize = 60_000;
+/// Objects that are taken from one page; a song needs about nine.
+const MAX_OBJECTS: usize = 80_000;
 /// Addresses a page may send on to. Apple adds the list's name this way.
 const MAX_HOPS: usize = 4;
+
+/// Said when a link came with something else.
+pub const ONE_LINK: &str = "Paste one link at a time.";
 
 const FORM: &str = "Apple Music's page looks different now, so TermiPlay can't read it. An update of TermiPlay may help.";
 const GONE: &str = "Apple Music doesn't show this list. It is private, was deleted, or isn't offered in that country.";
@@ -58,12 +62,23 @@ fn digits(s: &str) -> bool {
     (1..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// What to do with this text, for every place that takes links. None: it has nothing to do with Apple Music. An error: a link, but not alone.
+pub fn asked(text: &str) -> Option<Result<Link, &'static str>> {
+    if text.trim().contains(char::is_whitespace) {
+        return text.split_whitespace().any(|w| address(w).is_some()).then_some(Err(ONE_LINK));
+    }
+    address(text).map(Ok)
+}
+
 /// Only the country, the kind and the id are kept, so nothing else in a link is ever opened.
-pub fn address(text: &str) -> Option<Link> {
+fn address(text: &str) -> Option<Link> {
     let t = text.trim();
+    if t.contains(char::is_whitespace) {
+        return None;
+    }
     let t = t.strip_prefix("https://").or_else(|| t.strip_prefix("http://")).unwrap_or(t);
     let (host, rest) = t.split_once('/')?;
-    if !["music.apple.com", "geo.music.apple.com", "itunes.apple.com"].iter().any(|h| host.eq_ignore_ascii_case(h)) {
+    if !["music.apple.com", "geo.music.apple.com", "embed.music.apple.com", "itunes.apple.com"].iter().any(|h| host.eq_ignore_ascii_case(h)) {
         return None;
     }
     let (path, query) = rest.split_once(['?', '#']).unwrap_or((rest, ""));
@@ -90,10 +105,32 @@ pub fn valid_id(id: &str) -> bool {
     id.strip_prefix("apple:").is_some_and(|i| (1..=60).contains(&i.len()) && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'))
 }
 
+/// The number of a song with its country, which is only written when it isn't "us": a song is often not offered elsewhere.
+fn tagged(country: &str, number: &str) -> String {
+    if country == "us" { number.into() } else { format!("{country}.{number}") }
+}
+
+/// The country and the number of a song that has one.
+fn number(id: &str) -> Option<(&str, &str)> {
+    let i = id.strip_prefix("apple:")?;
+    let (c, n) = i.split_once('.').unwrap_or(("us", i));
+    (c.len() == 2 && c.bytes().all(|b| b.is_ascii_lowercase()) && digits(n)).then_some((c, n))
+}
+
+/// A cover of the size that the other services give. Only Apple's own picture servers are ever asked.
+fn cover(url: &str) -> Option<Arc<str>> {
+    let u = match url.strip_suffix("/100x100bb.jpg") {
+        Some(u) => format!("{u}/300x300bb.jpg"),
+        None => url.replace("{w}", "300").replace("{h}", "300").replace("{c}", "bb").replace("{f}", "jpg"),
+    };
+    let host = u.strip_prefix("https://")?.split(['/', '?', '#', '\\']).next()?;
+    (host.ends_with(".mzstatic.com") && playlist::cover_host(&u) && !u.contains(['{', '}', ' '])).then(|| u.into())
+}
+
 /// A page for this song: its own, or a search for it when only the user's library knows its number.
 pub fn page(t: &Track) -> String {
-    match t.id.strip_prefix("apple:").filter(|i| digits(i)) {
-        Some(i) => format!("{PAGE}/us/song/{i}"),
+    match number(&t.id) {
+        Some((c, n)) => format!("{PAGE}/{c}/song/{n}"),
         None => format!("{PAGE}/us/search?term={}", escape(&format!("{} {}", t.title, t.artist))),
     }
 }
@@ -169,10 +206,11 @@ impl Web {
         if path == "private" {
             return Err(PRIVATE.into());
         }
-        let p = read_page(&self.fetch(path)?)?;
+        let country = path.split('/').next().unwrap_or("us");
+        let p = read_page(&self.fetch(path)?, country)?;
         let mut all = bring::Found { lists: vec![bring::List { name: p.name, songs: p.songs }], ..Default::default() };
         // The page nearly always says everything. If not, one question is enough for what it left out.
-        self.complete(&mut all, path.split('/').next().unwrap_or("us"), 0, &AtomicBool::new(false), &|_| ());
+        self.complete(&mut all, country, 0, &mut Asked::default(), &AtomicBool::new(false), &|_| ());
         let l = all.lists.remove(0);
         let n = l.songs.len();
         let note = (p.total > n).then(|| format!("Apple's page only gives {n} of the {} songs in this list.", p.total));
@@ -185,10 +223,10 @@ impl Web {
 
     /// Songs by their numbers, all with one question.
     fn lookup(&self, ids: &[&str], country: &str) -> Result<Vec<Track>, String> {
-        self.songs(&format!("lookup?id={}&country={country}", ids.join(",")))
+        self.songs(&format!("lookup?id={}&country={country}", ids.join(",")), country)
     }
 
-    fn songs(&self, ask: &str) -> Result<Vec<Track>, String> {
+    fn songs(&self, ask: &str, country: &str) -> Result<Vec<Track>, String> {
         let a = get(&format!("{}/{ask}", self.search), None, MAX_ANSWER)?;
         if a.status != 200 {
             return Err(trouble(a.status));
@@ -196,56 +234,79 @@ impl Web {
         let v: Value = serde_json::from_slice(&a.body).map_err(|_| ODD)?;
         Ok(v["results"].as_array().ok_or(ODD)?.iter().filter_map(|r| {
             let id = r["trackId"].as_u64()?;
-            song(&id.to_string(), r["trackName"].as_str()?, r["artistName"].as_str().unwrap_or(""), r["trackTimeMillis"].as_f64().unwrap_or(0.0))?.track
+            let t = song(&tagged(country, &id.to_string()), r["trackName"].as_str()?, r["artistName"].as_str().unwrap_or(""), r["trackTimeMillis"].as_f64().unwrap_or(0.0))?.track?;
+            Some(Track { cover: r["artworkUrl100"].as_str().and_then(cover), ..t })
         }).collect())
     }
 
     /// Fill in artists and lengths that are missing. Songs with a number need one question for a hundred of them; of the others at most `most` are searched for.
-    /// Without an answer they stay as they are: they can still be played.
-    fn complete(&self, all: &mut bring::Found, country: &str, most: usize, stop: &AtomicBool, tell: &dyn Fn(String)) {
-        let number = |w: &Wanted| w.track.as_ref().and_then(|t| t.id.strip_prefix("apple:")).filter(|i| digits(i)).map(String::from);
+    /// Without an answer they stay as they are: they can still be played. Every answer is kept in `old`, also that there is none.
+    fn complete(&self, all: &mut bring::Found, country: &str, most: usize, old: &mut Asked, stop: &AtomicBool, tell: &dyn Fn(String)) {
         let ours = |w: &Wanted| w.track.as_ref().is_some_and(|t| t.service == Service::Apple) && (w.artist.trim().is_empty() || w.secs == 0);
         let mut open: Vec<&mut Wanted> = all.lists.iter_mut().flat_map(|l| &mut l.songs).filter(|w| ours(w)).collect();
-        let mut ids: Vec<String> = open.iter().filter_map(|w| number(w)).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let mut known: HashMap<String, Track> = HashMap::new();
-        for some in ids.chunks(100).take(10) {
-            let some: Vec<&str> = some.iter().map(String::as_str).collect();
-            let Ok(v) = (if stop.load(Relaxed) { return } else { self.lookup(&some, country) }) else { break };
-            known.extend(v.into_iter().map(|t| (t.id.to_string(), t)));
+        // By its number, or by its words. With neither artist nor length it could be any song of that name.
+        let key = |w: &Wanted| match w.track.as_ref().filter(|t| number(&t.id).is_some()) {
+            Some(t) => Some(t.id.to_string()),
+            None => (w.artist.trim().is_empty() != (w.secs == 0)).then(|| playlist::words(w)),
+        };
+        let (mut numbers, mut words, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
+        for w in &open {
+            let Some(k) = key(w).filter(|k| !old.songs.contains_key(k) && seen.insert(k.clone())) else { continue };
+            if number(&k).is_some() { numbers.push(k) } else { words.push((k, (*w).clone())) }
         }
-        let (mut asked, mut same): (usize, HashMap<String, Option<Track>>) = (0, HashMap::new());
-        for w in &mut open {
-            let found = match number(w) {
-                Some(n) => known.get(&format!("apple:{n}")).cloned(),
-                // With neither of the two it could be any song of that name.
-                None if w.artist.trim().is_empty() == (w.secs == 0) => None,
-                None => {
-                    let words = playlist::words(w);
-                    if !same.contains_key(&words) {
-                        if asked == most || pause(stop, self.rest) {
-                            continue;
-                        }
-                        asked += 1;
-                        tell("Asking Apple for missing artists and lengths...".into());
-                        let Ok(v) = self.songs(&format!("search?term={}&entity=song&limit=10&country={country}", escape(&words))) else { return };
-                        same.insert(words.clone(), playlist::best(w, &v).map(|i| v[i].clone()));
-                    }
-                    same.get(&words).cloned().flatten()
+        numbers.truncate(1000);
+        words.truncate(most);
+        let (mut done, n) = (0, numbers.len() + words.len());
+        for some in numbers.chunks(100) {
+            tell(format!("Looking up artists and lengths: {} of {n}", done + some.len()));
+            let ids: Vec<&str> = some.iter().filter_map(|k| Some(number(k)?.1)).collect();
+            let Ok(v) = (if stop.load(Relaxed) { break } else { self.lookup(&ids, country) }) else { break };
+            done += some.len();
+            for k in some {
+                let found = v.iter().find(|t| *t.id == **k);
+                old.keep(k, found);
+            }
+        }
+        // After a failure the next question would fail as well.
+        if done == numbers.len() {
+            for (k, w) in &words {
+                if pause(stop, self.rest) {
+                    break;
                 }
-            };
-            let Some(f) = found else { continue };
+                done += 1;
+                tell(format!("Looking up artists and lengths: {done} of {n}"));
+                let Ok(v) = self.songs(&format!("search?term={}&entity=song&limit=10&country={country}", escape(k)), country) else { break };
+                old.keep(k, playlist::best(w, &v).map(|i| &v[i]));
+            }
+        }
+        for w in &mut open {
+            let Some((artist, secs)) = key(w).and_then(|k| old.songs.get(&k)) else { continue };
             if w.artist.trim().is_empty() {
-                w.artist = f.artist.to_string();
+                w.artist = artist.clone();
             }
             if w.secs == 0 {
-                w.secs = f.secs;
+                w.secs = *secs;
             }
             if let Some(t) = &mut w.track {
                 (t.artist, t.secs) = (w.artist.as_str().into(), w.secs);
             }
         }
+    }
+}
+
+/// What Apple was asked already, so that bringing in the same library again asks nothing twice. The songs by number or words, with artist and length as far as Apple knows them.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Asked {
+    songs: HashMap<String, (String, u32)>,
+}
+
+impl Asked {
+    fn keep(&mut self, key: &str, t: Option<&Track>) {
+        if self.songs.len() >= 20_000 {
+            self.songs.clear();
+        }
+        self.songs.insert(key.into(), t.map_or_else(Default::default, |t| (t.artist.to_string(), t.secs)));
     }
 }
 
@@ -271,9 +332,16 @@ pub fn one(song: &(String, String)) -> Result<Track, String> {
     Web::real().song(&song.0, &song.1)
 }
 
+const ASKED: &str = "apple-asked.json";
+
 /// Fill in what a library file leaves out.
 pub fn complete(all: &mut bring::Found, stop: &AtomicBool, tell: &dyn Fn(String)) {
-    Web::real().complete(all, "us", 20, stop, tell);
+    let mut old: Asked = store::load(ASKED);
+    let n = old.songs.len();
+    Web::real().complete(all, "us", 20, &mut old, stop, tell);
+    if old.songs.len() != n {
+        let _ = store::save(ASKED, &old);
+    }
 }
 
 /// A song as Apple describes it; its length is in milliseconds.
@@ -317,6 +385,9 @@ struct Item {
     track_count: Any,
     subtitle_links: Any,
     content_descriptor: Any,
+    artwork: Any,
+    dictionary: Any,
+    url: Any,
     identifiers: Any,
     #[serde(rename = "storeAdamID")]
     id: Any,
@@ -399,7 +470,7 @@ impl<'de> Visitor<'de> for AnyVisitor {
 }
 
 /// The songs from the data that Apple puts into its pages for its own player.
-fn read_page(html: &str) -> Result<Page, String> {
+fn read_page(html: &str, country: &str) -> Result<Page, String> {
     let data = html.split_once("id=\"serialized-server-data\"").and_then(|(_, r)| r.split_once('>')).and_then(|(_, r)| r.split_once("</script>")).ok_or(FORM)?.0;
     LEFT.with(|l| l.set(MAX_OBJECTS));
     let all: Any = serde_json::from_str(data).map_err(|_| FORM)?;
@@ -407,6 +478,7 @@ fn read_page(html: &str) -> Result<Page, String> {
     let of = |kind: &'static str| sections().filter(move |s| s.at(|i| &i.item_kind).text() == kind).flat_map(|s| s.at(|i| &i.items).list());
     let head = of("containerDetailHeaderLockup").next().ok_or(FORM)?;
     let names = |a: &Any| a.at(|i| &i.subtitle_links).list().iter().map(|l| l.at(|i| &i.title).text()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ");
+    let picture = |a: &Any| cover(a.at(|i| &i.artwork).at(|i| &i.dictionary).at(|i| &i.url).text());
     let (mut songs, mut n) = (Vec::new(), 0);
     for t in of("trackLockup") {
         n += 1;
@@ -414,7 +486,12 @@ fn read_page(html: &str) -> Result<Page, String> {
         let artist = [names(t), t.at(|i| &i.artist_name).text().into(), names(head)].into_iter().find(|a: &String| !a.trim().is_empty()).unwrap_or_default();
         let id = t.at(|i| &i.content_descriptor).at(|i| &i.identifiers).at(|i| &i.id).text();
         if songs.len() < MAX_SONGS {
-            songs.extend(song(id, t.at(|i| &i.title).text(), &artist, t.at(|i| &i.duration).number()));
+            let mut w = song(&tagged(country, id), t.at(|i| &i.title).text(), &artist, t.at(|i| &i.duration).number());
+            // The songs of an album have no picture of their own.
+            if let Some(t2) = w.as_mut().and_then(|w| w.track.as_mut()) {
+                t2.cover = picture(t).or_else(|| picture(head));
+            }
+            songs.extend(w);
         }
     }
     let count = head.at(|i| &i.track_count).number();
@@ -653,7 +730,6 @@ struct Known {
 
 impl Known {
     fn wanted(&self) -> Option<Wanted> {
-        use sha1::Digest;
         // Without that number, the name has to do.
         let id = self.id.map_or_else(|| sha1::Sha1::digest(format!("{}\n{}", self.title, self.artist)).iter().take(8).fold("n".to_string(), |s, b| format!("{s}{b:02x}")), |n| format!("p{n:016x}"));
         song(&id, &self.title, &self.artist, self.ms.into())
@@ -788,9 +864,19 @@ const NO_SCRIPT: &str = "Apple's sign-in couldn't be loaded in the browser. Chec
 const NO_START: &str = "Apple's sign-in didn't start in this browser. Choose another default browser and try again.";
 const ENDED: &str = "Apple Music ended the login. Sign in again.";
 
-/// TermiPlay's own developer token, put in when the program is built. It names the maker and isn't secret; the key it is made with never comes near the program.
+include!("token_form.rs");
+
+/// TermiPlay's own developer token, put in when the program is built.
+///
+/// It isn't the private key, which must never be in a build. But everybody who has the program can read the token and use up its limits at Apple in
+/// TermiPlay's name. So: give it a short life (weeks, not Apple's longest of six months), make a new one for each release, and never commit or print it.
+const TOKEN: Option<&str> = option_env!("TERMI_PLAY_APPLE_TOKEN");
+
+// build.rs asks the same before anything is compiled; this also holds where it didn't run.
+const _: () = assert!(match TOKEN { Some(t) => t.is_empty() || token_form(t), None => true }, "TERMI_PLAY_APPLE_TOKEN isn't a developer token. Its value isn't shown here.");
+
 fn token() -> Option<&'static str> {
-    option_env!("TERMI_PLAY_APPLE_TOKEN").map(str::trim).filter(|t| good_until(t).is_some_and(|end| end > seconds()))
+    TOKEN.filter(|t| good_until(t).is_some_and(|end| end > seconds()))
 }
 
 fn seconds() -> u64 {
@@ -799,12 +885,8 @@ fn seconds() -> u64 {
 
 /// When this token ends, in seconds since 1970. None when it isn't a token.
 fn good_until(t: &str) -> Option<u64> {
-    let parts: Vec<&str> = t.split('.').collect();
-    let plain = |p: &&str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if t.len() > 2000 || parts.len() != 3 || !parts.iter().all(plain) {
-        return None;
-    }
-    serde_json::from_slice::<Value>(&unbase64(parts[1])?).ok()?["exp"].as_u64()
+    let middle = t.split('.').nth(1).filter(|_| token_form(t))?;
+    serde_json::from_slice::<Value>(&unbase64(middle)?).ok()?["exp"].as_u64()
 }
 
 fn base64(b: &[u8]) -> String {
@@ -851,14 +933,38 @@ pub fn remembered() -> bool {
     Place::real().is_some_and(|p| p.kept().is_some())
 }
 
-pub fn forget() {
-    let _ = std::fs::remove_file(kept_file());
+/// Whether a login lies on this PC, also one that this build can't use.
+pub fn has_login() -> bool {
+    kept_file().exists()
+}
+
+/// One at a time: a login that is being deleted must not be taken for a good one.
+static LOGIN: Mutex<()> = Mutex::new(());
+
+pub fn forget() -> Result<(), String> {
+    let _one = LOGIN.lock().unwrap_or_else(|e| e.into_inner());
+    delete(&kept_file())
+}
+
+/// Another program may hold the file for a moment, so it is tried for a second.
+fn delete(file: &Path) -> Result<(), String> {
+    for _ in 0..10 {
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(100)),
+            _ => return Ok(()),
+        }
+    }
+    Err("The Apple Music login couldn't be deleted, because another program uses the file. Try again in a moment.".into())
 }
 
 /// Sign in through the browser, unless there is a login already.
 pub fn sign_in(stop: &AtomicBool) -> Result<(), String> {
     let p = Place::real().ok_or("This TermiPlay can't sign in to Apple Music.")?;
-    if p.kept().is_some() { Ok(()) } else { p.sign_in(stop) }
+    let there = {
+        let _one = LOGIN.lock().unwrap_or_else(|e| e.into_inner());
+        p.kept().is_some()
+    };
+    if there { Ok(()) } else { p.sign_in(stop) }
 }
 
 /// The playlists in the user's library.
@@ -947,7 +1053,7 @@ impl Place {
         self.keep(&token)?;
         if stop.load(Relaxed) {
             // Signed out in the same moment.
-            let _ = std::fs::remove_file(&self.file);
+            delete(&self.file)?;
             return Err(STOPPED.into());
         }
         Ok(())
@@ -970,12 +1076,19 @@ impl Place {
             let here = format!("127.0.0.1:{port}");
             // Another site that made its name point here would show that name.
             let ours = r.head("host") == Some(&here);
+            let from_page = |r: &Request| ours && r.head("origin") == Some(&format!("http://{here}")) && r.head("content-type") == Some("application/json");
             match (r.method.as_str(), r.path.as_str()) {
                 ("GET", p) if ours && p.strip_prefix("/apple?") == Some(key) => {
                     let nonce = random()?;
-                    answer(&mut s, "200 OK", &policy(&nonce), &html(&nonce, state, &self.ours));
+                    // The page gives up first, so a late answer never meets somebody else on this port.
+                    let left = end.saturating_duration_since(Instant::now()).as_millis() as u64 * 9 / 10;
+                    answer(&mut s, "200 OK", &policy(&nonce), &html(&nonce, state, &self.ours, left));
                 }
-                ("POST", "/apple/answer") if ours && r.head("origin") == Some(&format!("http://{here}")) && r.head("content-type") == Some("application/json") => match said(&r.body, state) {
+                ("POST", "/apple/hello") if from_page(&r) => match hello(&r.body, state) {
+                    Some(p) => answer(&mut s, "200 OK", NO_PAGE, &p),
+                    None => answer(&mut s, "403 Forbidden", NO_PAGE, ""),
+                },
+                ("POST", "/apple/answer") if from_page(&r) => match said(&r.body, state) {
                     Some(w) => {
                         answer(&mut s, "200 OK", NO_PAGE, "");
                         match w {
@@ -1007,7 +1120,7 @@ impl Place {
             403 => {
                 // A newer login stays.
                 if self.kept().as_ref() == Some(&user) {
-                    let _ = std::fs::remove_file(&self.file);
+                    delete(&self.file)?;
                 }
                 Err(ENDED.into())
             }
@@ -1085,7 +1198,8 @@ fn library_id(s: &str) -> bool {
 fn theirs(v: &Value) -> Option<Track> {
     let a = &v["attributes"];
     let id = a["playParams"]["catalogId"].as_str().filter(|i| digits(i)).or_else(|| v["id"].as_str())?;
-    song(id, a["name"].as_str()?, a["artistName"].as_str().unwrap_or(""), a["durationInMillis"].as_f64().unwrap_or(0.0))?.track
+    let t = song(id, a["name"].as_str()?, a["artistName"].as_str().unwrap_or(""), a["durationInMillis"].as_f64().unwrap_or(0.0))?.track?;
+    Some(Track { cover: a["artwork"]["url"].as_str().and_then(cover), ..t })
 }
 
 /// Could this be a user's token? It later goes into a header, so nothing else may be in it.
@@ -1096,17 +1210,34 @@ fn fits(t: &str) -> bool {
 /// The page's answer, if it belongs to this sign-in.
 fn said(body: &[u8], state: &str) -> Option<Said> {
     let v: Value = serde_json::from_slice(body).ok()?;
+    // A page that is closing has no time to ask who listens, so it sends nothing that is worth anything.
+    if v["leaving"].as_str() == Some(&proof(state, "leaving")) {
+        return Some(Said::Failed(CLOSED));
+    }
     if v["state"].as_str() != Some(state) {
         return None;
     }
     match (v["token"].as_str(), v["error"].as_str()) {
         (Some(t), None) if fits(t) => Some(Said::Token(t.into())),
-        // Its address no longer opens it, so loading it again is the same as closing it.
-        (None, Some("leaving")) => Some(Said::Failed(CLOSED)),
         (None, Some("refused")) => Some(Said::Failed(REFUSED)),
         (None, Some("script")) => Some(Said::Failed(NO_SCRIPT)),
         _ => Some(Said::Failed(NO_START)),
     }
+}
+
+/// A keyed hash (HMAC with SHA-256): only who knows `key` can make it, and it doesn't tell the key.
+fn proof(key: &str, text: &str) -> String {
+    let mut k = [0u8; 64];
+    if key.len() > 64 { k[..32].copy_from_slice(&Sha256::digest(key)) } else { k[..key.len()].copy_from_slice(key.as_bytes()) }
+    let inner = Sha256::new().chain_update(k.map(|b| b ^ 0x36)).chain_update(text).finalize();
+    base64(&Sha256::new().chain_update(k.map(|b| b ^ 0x5c)).chain_update(inner).finalize())
+}
+
+/// The page asks who listens before it hands anything over: by then it could be another program.
+fn hello(body: &[u8], state: &str) -> Option<String> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let n = v["n"].as_str().filter(|n| (20..=64).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))?;
+    Some(proof(state, &format!("hello:{n}")))
 }
 
 /// All of a request, with limits on its size and time.
@@ -1165,8 +1296,8 @@ fn answer(s: &mut TcpStream, head: &str, policy: &str, say: &str) {
     let _ = s.flush();
 }
 
-/// The page. `state` and `ours` are only letters, digits, "-", "_" and ".", so they can't end their quotes.
-fn html(nonce: &str, state: &str, ours: &str) -> String {
+/// The page, which gives up after `left` milliseconds. `state` and `ours` are only letters, digits, "-", "_" and ".", so they can't end their quotes.
+fn html(nonce: &str, state: &str, ours: &str, left: u64) -> String {
     const PAGE: &str = r#"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>TermiPlay: Apple Music</title><meta name="viewport" content="width=device-width">
 <style nonce="{NONCE}">body{background:#10131c;color:#e8e9ee;font:17px/1.5 system-ui,sans-serif;max-width:34em;margin:12vh auto;padding:0 1.5em}button{font:inherit;font-weight:600;color:#10131c;background:#ffc145;border:0;border-radius:6px;padding:.6em 1.2em;cursor:pointer}button:disabled{opacity:.5;cursor:default}small{color:#a5a9b8}</style></head>
@@ -1178,11 +1309,24 @@ fn html(nonce: &str, state: &str, ours: &str) -> String {
 <script nonce="{NONCE}">(() => {
 "use strict";
 const state = "{STATE}", ours = "{OURS}", go = document.getElementById("go"), out = document.getElementById("say");
-let over = false;
+const until = Date.now() + {LEFT};
+let over = false, bye = "";
 // Apple's window is told this page's address, so what opened it goes away first.
 history.replaceState(null, "", "/apple");
 const say = t => { out.textContent = t; };
-const tell = o => fetch("/apple/answer", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ state, ...o }), keepalive: true });
+const post = (to, o) => fetch("/apple/" + to, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(o), keepalive: true, redirect: "error" });
+const text64 = b => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const bytes = t => new TextEncoder().encode(t);
+const proof = async t => {
+  const k = await crypto.subtle.importKey("raw", bytes(state), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return text64(new Uint8Array(await crypto.subtle.sign("HMAC", k, bytes(t))));
+};
+// Is it still TermiPlay that listens there? Only it can answer this, and until then nothing is handed over.
+const genuine = async () => {
+  const n = text64(crypto.getRandomValues(new Uint8Array(32)));
+  const r = await post("hello", { n });
+  return r.ok && await r.text() === await proof("hello:" + n);
+};
 // Apple's script keeps the login in the browser too; TermiPlay's copy is enough.
 const clean = () => {
   try { localStorage.clear(); sessionStorage.clear(); } catch {}
@@ -1191,12 +1335,23 @@ const clean = () => {
     if (/media-user-token|^(music\.|itre$|itua$|pldfltcid$|pltvcid$)/.test(n)) for (const d of ["", "; domain=127.0.0.1"]) document.cookie = n + "=; max-age=0; path=/" + d;
   }
 };
+const close = () => { over = true; go.disabled = true; clean(); };
+const late = () => { close(); say("This took too long, so nothing was signed in. Start again in TermiPlay; this page can be closed."); };
 const end = async (o, t) => {
-  if (over) return;
-  over = true; go.disabled = true; clean();
-  try { const r = await tell(o); say(r.ok ? t : "TermiPlay didn't accept this. Start again there."); } catch { say("TermiPlay doesn't answer any more. Start again there."); }
+  // What comes too late is forgotten.
+  if (over) return clean();
+  if (Date.now() >= until) return late();
+  close();
+  try {
+    if (!await genuine()) return say("TermiPlay doesn't listen any more. Nothing was handed over. Start again there.");
+    if (Date.now() >= until) return late();
+    const r = await post("answer", { state, ...o });
+    say(r.ok ? t : "TermiPlay didn't accept this. Start again there.");
+  } catch { say("TermiPlay doesn't answer any more. Start again there."); }
 };
-addEventListener("pagehide", () => { if (!over) { clean(); tell({ error: "leaving" }).catch(() => {}); } });
+setTimeout(() => { if (!over) late(); }, {LEFT});
+proof("leaving").then(p => { bye = p; }, () => {});
+addEventListener("pagehide", () => { clean(); if (!over && bye) post("answer", { leaving: bye }).catch(() => {}); });
 clean();
 const s = document.createElement("script");
 s.src = "{SCRIPT}";
@@ -1204,6 +1359,7 @@ s.onerror = () => end({ error: "script" }, "Apple's sign-in couldn't be loaded. 
 s.onload = async () => {
   try {
     await MusicKit.configure({ developerToken: ours, app: { name: "TermiPlay", build: "1" } });
+    if (over) return clean();
     go.disabled = false; say("");
   } catch { end({ error: "start" }, "Apple's sign-in didn't start in this browser. Go back to TermiPlay; this page can be closed."); }
 };
@@ -1217,7 +1373,7 @@ go.onclick = async () => {
 document.head.append(s);
 })();</script></body></html>
 "#;
-    PAGE.replace("{NONCE}", nonce).replace("{SCRIPT}", SCRIPT).replace("{STATE}", state).replace("{OURS}", ours)
+    PAGE.replace("{NONCE}", nonce).replace("{SCRIPT}", SCRIPT).replace("{LEFT}", &left.to_string()).replace("{STATE}", state).replace("{OURS}", ours)
 }
 
 #[cfg(test)]

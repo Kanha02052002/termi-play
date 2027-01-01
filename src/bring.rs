@@ -1007,6 +1007,15 @@ mod tests {
         assert!(k.made.len() == 2 && own.all[0].tracks[0].service == Service::Apple && own.all[0].from.is_some());
         let k = keep(&mut own, find(read().unwrap(), false, &ask).unwrap());
         assert!(own.all.len() == 2 && k.songs == 0, "the second time nothing is new");
+        // A song that was taken out stays out, and a playlist made here isn't touched, whatever its name.
+        let rock = own.all[0].id;
+        own.drop_song(rock, 0).unwrap();
+        keep(&mut own, find(read().unwrap(), false, &ask).unwrap());
+        assert!(own.get(rock).unwrap().tracks.is_empty() && own.all.len() == 2);
+        let mut own = Playlists::default();
+        let id = own.create("Rain");
+        keep(&mut own, find(read().unwrap(), false, &ask).unwrap());
+        assert!(own.get(id).unwrap().tracks.is_empty() && own.get(id).unwrap().from.is_none() && own.all.len() == 3, "the other Rain comes beside it");
         std::fs::write(&p, &all[..all.len() - 40]).unwrap();
         assert!(read().unwrap_err().contains("damaged"));
         let _ = std::fs::remove_dir_all(dir);

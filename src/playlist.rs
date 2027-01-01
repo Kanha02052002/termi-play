@@ -611,7 +611,7 @@ fn read_json(text: &str, mut out: Import) -> Result<Import, String> {
 /// Covers are downloaded, so a file may only name the services' own picture servers.
 pub(crate) fn cover_host(u: &str) -> bool {
     let host = u.strip_prefix("https://").and_then(|r| r.split(['/', '?', '#', '\\']).next()).unwrap_or("");
-    !u.contains(char::is_control) && ["scdn.co", "spotifycdn.com", "ytimg.com", "googleusercontent.com", "ggpht.com"].iter().any(|d| host.strip_suffix(d).is_some_and(|h| h.ends_with('.') && !h.contains(['@', ':'])))
+    !u.contains(char::is_control) && ["scdn.co", "spotifycdn.com", "ytimg.com", "googleusercontent.com", "ggpht.com", "mzstatic.com"].iter().any(|d| host.strip_suffix(d).is_some_and(|h| h.ends_with('.') && !h.contains(['@', ':'])))
 }
 
 fn read_m3u(text: &str, mut out: Import) -> Import {

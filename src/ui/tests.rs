@@ -2581,8 +2581,49 @@ fn a_list_of_apple_music_opens_from_its_link_and_is_kept() {
     a.click(Act::Focus(1), 0.0);
     a.key(Key::Enter);
     answer(&mut a);
+    assert!(a.heard_from(a.now().unwrap()).is_none(), "nothing is named before the engine knows");
+    a.apple.from = Some((a.now().unwrap().id.clone(), Service::YouTube));
     a.borrow(true);
-    assert!(a.now().unwrap().service == Service::Apple && a.msg.contains("Apple's own sound") && a.heard_from(a.now().unwrap()) == Service::YouTube);
+    assert!(a.now().unwrap().service == Service::Apple && a.msg.contains("Apple's own sound") && a.heard_from(a.now().unwrap()) == Some(Service::YouTube));
+    // A jump goes to the same song.
+    a.cmds.clear();
+    a.jump(30.0);
+    assert!(a.cmds.iter().any(|c| matches!(c, Cmd::Seek(s) if *s == 30.0)), "{:?}", a.cmds);
+    // After a restart it waits where it was, with its cover asked for, and plays from there.
+    let text = serde_json::to_string(&a.session()).unwrap();
+    let mut b = app();
+    b.restore(serde_json::from_str(&text).unwrap());
+    let now = b.now().unwrap().clone();
+    assert!(now.service == Service::Apple && now == *a.now().unwrap() && b.at == 30.0 && b.heard_from(&now).is_none());
+    assert!(b.cmds.iter().any(|c| matches!(c, Cmd::Cover(t) if *t == now)));
+    b.set_playing(true);
+    assert!(b.cmds.iter().any(|c| matches!(c, Cmd::Start(t, s) if *t == now && *s == 30.0)), "{:?}", b.cmds);
+}
+
+#[test]
+fn two_links_of_apple_music_are_not_searched_for_ever() {
+    for text in ["https://music.apple.com/us/album/x/1 https://music.apple.com/us/album/y/2", "geo.music.apple.com/us/song/x/1 please"] {
+        let mut a = app();
+        a.paste(text);
+        let cmds = asked(&mut a, 3000.0);
+        assert!(!cmds.iter().any(|c| matches!(c, Cmd::Search(..) | Cmd::Hint(..))), "{cmds:?}");
+        assert!(words(&a).contains("Paste one link at a time.") && !a.waiting(), "{}", words(&a));
+    }
+}
+
+#[test]
+fn a_kept_login_can_always_be_forgotten() {
+    let mut a = app();
+    a.apple.kept = true;
+    a.show_page(Page::Settings);
+    keys(&mut a, "i");
+    assert!(words(&a).contains("Forget the Apple Music login") && !words(&a).contains("Sign in to Apple Music"));
+    press(&mut a, Job::AppleOut);
+    assert!(a.cmds.contains(&Cmd::SignOut(Service::Apple)) && !a.msg.contains("forgot"), "not before it is done");
+    a.hear(Event::AppleForgot(Err("It couldn't be deleted.".into())));
+    assert!(a.bad && a.msg == "It couldn't be deleted." && words(&a).contains("Forget the Apple Music login"));
+    a.hear(Event::AppleForgot(Ok(())));
+    assert!(a.msg.contains("forgot") && !words(&a).contains("Forget the Apple Music login"));
 }
 
 #[test]
@@ -2630,6 +2671,7 @@ fn without_a_token_nothing_speaks_of_signing_in_to_apple_music() {
     press(&mut a, Job::AppleIn);
     a.hear(Event::Shelves(Service::Apple, Ok(vec![(ListId::Apple("apple:me/loved".into()), "Loved songs".into())])));
     a.hear(Event::Account(Service::Apple, Account::In(String::new())));
+    a.hear(Event::AppleKept(true));
     assert!(a.msg == "Signed in to Apple Music." && a.group(3).count() == 1);
     press(&mut a, Job::AppleOut);
     assert!(a.cmds.contains(&Cmd::SignOut(Service::Apple)) && a.group(3).count() == 0);

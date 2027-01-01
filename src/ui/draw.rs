@@ -941,11 +941,12 @@ impl Draw<'_> {
                 let n = self.s.text(x, top + 1, w - x - if sings { 25 } else { 16 }, &t.artist, th.pen(H3));
                 let gap = if n > 0 { 2 } else { 0 };
                 if self.s.pics {
-                    let from = a.heard_from(t);
-                    self.logo(x + n + gap, top + 1, from, th.get(Bg));
-                    self.s.text(x + n + gap + 3, top + 1, 8, from.name(), th.pen(Dim));
-                } else {
-                    self.s.text(x + n + gap, top + 1, 10, &format!("on {}", a.heard_from(t).name()), th.pen(Dim));
+                    if let Some(from) = a.heard_from(t) {
+                        self.logo(x + n + gap, top + 1, from, th.get(Bg));
+                        self.s.text(x + n + gap + 3, top + 1, 8, from.name(), th.pen(Dim));
+                    }
+                } else if let Some(from) = a.heard_from(t) {
+                    self.s.text(x + n + gap, top + 1, 10, &format!("on {}", from.name()), th.pen(Dim));
                 }
                 self.s.fade(x, top, w - x, k);
                 self.s.fade(x, top + 1, w - x, k);

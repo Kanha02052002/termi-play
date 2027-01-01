@@ -59,18 +59,68 @@ pub struct Engine {
     /// The song that is fading out.
     last: Option<Player>,
     twins: Twins,
+    /// The song that Spotify got ready.
+    next: Option<Arc<str>>,
+    /// The playing song starts once more from another place, so a pause stays one.
+    again: bool,
 }
 
-/// The same song as one of Apple Music's, on a service that plays here.
+/// Whether Spotify has the same song as one of Apple Music's.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum There {
+    /// It wasn't asked, or gave no answer.
+    #[default]
+    Unknown,
+    /// It has no such song, or refused to play it.
+    No,
+    Yes(Arc<str>),
+}
+
+/// Where one of Apple Music's songs plays from.
 #[derive(Clone, Default)]
 struct Twin {
-    /// Its address on Spotify; None when it comes from YouTube.
-    spotify: Option<Arc<str>>,
+    spotify: There,
+    /// It was found on YouTube.
+    youtube: bool,
     cover: Option<Arc<str>>,
+    /// When it was used last, for the order in which they are forgotten.
+    used: u64,
 }
 
+const MAX_TWINS: usize = 500;
+
 /// By the id of Apple's song.
-type Twins = Arc<Mutex<HashMap<Arc<str>, Twin>>>;
+#[derive(Default)]
+struct Known {
+    all: HashMap<Arc<str>, Twin>,
+    uses: u64,
+    /// The playing, the wanted and the prepared song are never forgotten.
+    held: Vec<Arc<str>>,
+}
+
+impl Known {
+    fn get(&mut self, id: &str) -> Option<Twin> {
+        self.uses += 1;
+        let n = self.uses;
+        self.all.get_mut(id).map(|t| {
+            t.used = n;
+            t.clone()
+        })
+    }
+
+    fn change(&mut self, id: &Arc<str>, f: impl FnOnce(&mut Twin)) {
+        if self.all.len() >= MAX_TWINS && !self.all.contains_key(id) {
+            let old = self.all.iter().filter(|(k, _)| !self.held.contains(k)).min_by_key(|(_, t)| t.used).map(|(k, _)| k.clone());
+            old.and_then(|k| self.all.remove(&k));
+        }
+        self.uses += 1;
+        let t = self.all.entry(id.clone()).or_default();
+        t.used = self.uses;
+        f(t);
+    }
+}
+
+type Twins = Arc<Mutex<Known>>;
 
 /// One lookup at a time, so yt-dlp's memory is only ever used once.
 pub static HELPER: Mutex<()> = Mutex::new(());
@@ -90,22 +140,20 @@ fn elsewhere(t: &Track) -> Result<Track, (String, bool)> {
 
 /// The same song as Apple's on Spotify, looked for once. True when it was found there.
 fn on_spotify(t: &Track, search: impl FnOnce(&str) -> Result<Vec<Track>, String>, twins: &Twins) -> bool {
-    if let Some(w) = twins.lock().unwrap().get(&t.id) {
-        return w.spotify.is_some();
+    match twins.lock().unwrap().get(&t.id).unwrap_or_default().spotify {
+        There::Yes(_) => return true,
+        There::No => return false,
+        There::Unknown => {}
     }
     let w = playlist::Wanted { title: t.title.to_string(), artist: t.artist.to_string(), secs: t.secs, track: None };
-    let found = search(&playlist::words(&w)).unwrap_or_default();
-    let Some(i) = playlist::best(&w, &found) else { return false };
-    remember(twins, t, Twin { spotify: Some(found[i].id.clone()), cover: found[i].cover.clone() });
-    true
-}
-
-fn remember(twins: &Twins, t: &Track, w: Twin) {
-    let mut all = twins.lock().unwrap();
-    if all.len() >= 500 {
-        all.clear();
-    }
-    all.insert(t.id.clone(), w);
+    // Without an answer it is asked again the next time.
+    let Ok(found) = search(&playlist::words(&w)) else { return false };
+    let best = playlist::best(&w, &found).map(|i| &found[i]);
+    twins.lock().unwrap().change(&t.id, |w| match best {
+        Some(b) => (w.spotify, w.cover) = (There::Yes(b.id.clone()), b.cover.clone()),
+        None => w.spotify = There::No,
+    });
+    best.is_some()
 }
 
 fn open(t: &Track, file: Option<PathBuf>, stop: &Arc<AtomicBool>, twins: &Twins) -> Opened {
@@ -118,7 +166,7 @@ fn open(t: &Track, file: Option<PathBuf>, stop: &Arc<AtomicBool>, twins: &Twins)
     }
     let other = if matches!(t.service, Service::Spotify | Service::Apple) { Some(elsewhere(t)?) } else { None };
     if let (Service::Apple, Some(o)) = (t.service, &other) {
-        remember(twins, t, Twin { spotify: None, cover: o.cover.clone() });
+        twins.lock().unwrap().change(&t.id, |w| (w.youtube, w.cover) = (true, o.cover.clone()));
     }
     let id = other.as_ref().map_or(&*t.id, |o| &*o.id);
     let _one = HELPER.lock().unwrap_or_else(|e| e.into_inner());
@@ -160,7 +208,13 @@ impl Engine {
     pub fn new(tx: Sender<Msg>, eq: Equalizer, around: Surround, volume: u16) -> Engine {
         let out = Output::new();
         out.set_volume(volume);
-        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), asked: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, twins: Twins::default() }
+        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), asked: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, twins: Twins::default(), next: None, again: false }
+    }
+
+    /// What plays or is about to must be found again.
+    fn hold(&self) {
+        let ids = [self.now.as_ref().map(|n| &n.0), self.wanted.as_ref().map(|w| &w.0), self.ready.as_ref().map(|r| &r.0), self.job.as_ref().map(|j| &j.track)];
+        self.twins.lock().unwrap().held = ids.into_iter().flatten().map(|t| t.id.clone()).chain(self.next.clone()).collect();
     }
 
     /// The address by which Spotify plays this song, if it does.
@@ -168,14 +222,36 @@ impl Engine {
         self.spotify.as_ref()?;
         match t.service {
             Service::Spotify => Some(t.id.clone()),
-            Service::Apple => self.twins.lock().unwrap().get(&t.id)?.spotify.clone(),
+            Service::Apple => match self.twins.lock().unwrap().get(&t.id)?.spotify {
+                There::Yes(id) => Some(id),
+                _ => None,
+            },
             _ => None,
+        }
+    }
+
+    /// Where the sound of this song comes from, as far as that is known.
+    pub fn source(&self, t: &Track) -> Option<Service> {
+        if let (Service::Apple, Some((n, p))) = (t.service, &self.now) {
+            if n == t {
+                return Some(if matches!(p, Player::Spotify) { Service::Spotify } else { Service::YouTube });
+            }
+        }
+        match t.service {
+            Service::Apple if self.spotify_id(t).is_some() => Some(Service::Spotify),
+            Service::Apple => {
+                let w = self.twins.lock().unwrap().get(&t.id)?;
+                // With Spotify there, YouTube is only certain when Spotify doesn't have it.
+                (w.youtube && (self.spotify.is_none() || w.spotify == There::No)).then_some(Service::YouTube)
+            }
+            Service::Spotify if self.spotify.is_none() => Some(Service::YouTube),
+            s => Some(s),
         }
     }
 
     /// The cover of the song that plays in place of Apple's.
     pub fn cover_of(&self, t: &Track) -> Option<Arc<str>> {
-        self.twins.lock().unwrap().get(&t.id)?.cover.clone()
+        self.twins.lock().unwrap().get(&t.id)?.cover
     }
 
     pub fn set_equalizer(&mut self, eq: &Equalizer) {
@@ -196,6 +272,8 @@ impl Engine {
     /// Play this song as soon as it is ready. The playing song carries on until then.
     pub fn start(&mut self, t: Track, at: f64) {
         self.wanted = Some((t.clone(), at));
+        self.again = false;
+        self.hold();
         if self.spotify_id(&t).is_some() {
             self.drop_job();
             return self.begin_spotify(t, at);
@@ -210,6 +288,8 @@ impl Engine {
         if let Some(id) = self.spotify_id(&t) {
             self.drop_job();
             self.ready = None;
+            self.next = Some(t.id.clone());
+            self.hold();
             if let Some(s) = &self.spotify {
                 s.preload(&id);
             }
@@ -241,6 +321,7 @@ impl Engine {
         self.jobs += 1;
         let (number, stop) = (self.jobs, Arc::new(AtomicBool::new(false)));
         self.job = Some(Job { track: t.clone(), number, stop: stop.clone() });
+        self.hold();
         let (tx, file, twins) = (self.tx.clone(), self.files.get(&*t.id).cloned(), self.twins.clone());
         let session = self.spotify.as_ref().filter(|_| t.service == Service::Apple && file.is_none()).map(|s| s.session.clone());
         std::thread::spawn(move || {
@@ -347,7 +428,7 @@ impl Engine {
             self.out.energy().read(&t, f);
         }
         self.told = false;
-        self.out.set_paused(false);
+        self.out.set_paused(std::mem::take(&mut self.again) && self.out.paused());
         let (tx, rx) = channel();
         let (feed, turn, msgs) = (self.out.feed(), self.turn, self.tx.clone());
         std::thread::spawn(move || decode(song, feed, turn, at, rx, msgs));
@@ -388,7 +469,13 @@ impl Engine {
         if let Some(p) = self.last.take() {
             self.end(p);
         }
-        let Some((t, p)) = &self.now else { return };
+        let Some((t, p)) = &self.now else {
+            // It is on its way from another place.
+            if let Some(w) = self.wanted.as_mut().filter(|_| self.again) {
+                w.1 = at;
+            }
+            return;
+        };
         self.turn = self.out.jump(at);
         self.out.energy().jump(self.turn, at);
         self.told = false;
@@ -410,11 +497,16 @@ impl Engine {
         if turn == self.turn {
             if let Some((t, p)) = &self.now {
                 store::log(&format!("playback stopped: {e}"));
-                // The same song may still be on YouTube.
-                let (mut e, mut gone) = (e, gone);
-                if let (true, Service::Apple, Player::Spotify) = (gone, t.service, p) {
-                    remember(&self.twins, t, Twin::default());
-                    (e, gone) = ("Spotify can't play this song. Start it again to hear it from YouTube.".into(), false);
+                // Spotify refused one of Apple Music's songs: YouTube has it too. A song that was chosen meanwhile comes first.
+                if let (Service::Apple, Player::Spotify) = (t.service, p) {
+                    let (t, at) = (t.clone(), self.out.position());
+                    self.twins.lock().unwrap().change(&t.id, |w| w.spotify = There::No);
+                    self.quiet();
+                    if self.wanted.is_none() {
+                        self.start(t, at);
+                        self.again = true;
+                    }
+                    return;
                 }
                 self.news.push(News::Failed(t.clone(), e, gone));
             }
@@ -425,7 +517,12 @@ impl Engine {
     /// Spotify signed out or lost its connection.
     pub fn spotify_gone(&mut self) {
         if matches!(self.now, Some((_, Player::Spotify))) {
-            self.broke(self.turn, "The Spotify connection was lost.".into(), false);
+            // Nothing was refused, so nothing starts from elsewhere by itself.
+            if let Some((t, _)) = &self.now {
+                store::log("playback stopped: the Spotify connection was lost");
+                self.news.push(News::Failed(t.clone(), "The Spotify connection was lost.".into(), false));
+            }
+            self.quiet();
         }
         self.drop_spotify();
     }
@@ -520,12 +617,76 @@ mod tests {
         };
         let a = t(Service::Apple, "apple:1", "Come As You Are");
         assert!(on_spotify(&a, search, &twins) && on_spotify(&a, search, &twins));
-        assert_eq!((twins.lock().unwrap()[&a.id].spotify.as_deref(), asked.get()), (Some("spotify:track:x"), 1));
-        // Not there, or no answer: YouTube is next. After a refusal it isn't asked again.
+        assert_eq!((twins.lock().unwrap().get(&a.id).unwrap().spotify, asked.get()), (There::Yes("spotify:track:x".into()), 1));
+        // Without an answer it is asked again, also when YouTube helped out meanwhile. Only an answer without the song counts.
         let b = t(Service::Apple, "apple:2", "Lithium");
-        assert!(!on_spotify(&b, search, &twins) && !on_spotify(&b, |_| Err("away".into()), &twins));
-        remember(&twins, &a, Twin::default());
-        assert!(!on_spotify(&a, |_| panic!("asked"), &twins));
+        assert!(!on_spotify(&b, |_| Err("away".into()), &twins));
+        twins.lock().unwrap().change(&b.id, |w| w.youtube = true);
+        assert!(!on_spotify(&b, search, &twins) && asked.get() == 2);
+        assert!(!on_spotify(&b, |_| panic!("asked"), &twins));
+    }
+
+    #[test]
+    fn what_plays_next_is_not_forgotten() {
+        let mut k = Known { held: vec!["a".into(), "b".into()], ..Default::default() };
+        for id in ["a", "b", "c", "d"] {
+            k.change(&id.into(), |w| w.youtube = true);
+        }
+        for i in 0..MAX_TWINS * 2 {
+            k.change(&format!("x{i}").into(), |_| ());
+            // Used again and again, so others go first.
+            assert!(k.get("c").is_some());
+        }
+        assert!(k.all.len() == MAX_TWINS && k.get("a").is_some() && k.get("b").is_some() && k.get("d").is_none());
+    }
+
+    /// An engine in which this song of Apple Music plays through Spotify, and YouTube's answer is on its way already: no test asks the web.
+    fn refused(at: f64) -> (Engine, Track, Receiver<Msg>) {
+        let t = Track { service: Service::Apple, id: "apple:1".into(), title: "Lithium".into(), artist: "Nirvana".into(), secs: 257, cover: None };
+        let (tx, rx) = channel();
+        let mut e = Engine::new(tx, Equalizer::default(), Surround::default(), 100);
+        e.twins.lock().unwrap().change(&t.id, |w| w.spotify = There::Yes("spotify:track:x".into()));
+        e.turn = e.out.start(at);
+        e.now = Some((t.clone(), Player::Spotify));
+        e.job = Some(Job { track: t.clone(), number: 7, stop: Arc::default() });
+        (e, t, rx)
+    }
+
+    #[test]
+    fn a_song_that_spotify_refuses_comes_from_youtube_by_itself() {
+        for gone in [true, false] {
+            let (mut e, t, _rx) = refused(30.0);
+            assert_eq!(e.source(&t), Some(Service::Spotify));
+            e.broke(e.turn, "no".into(), gone);
+            assert!(e.news.is_empty(), "nothing failed");
+            assert_eq!(e.wanted.as_ref().map(|w| (w.0.id.to_string(), w.1)), Some(("apple:1".into(), 30.0)), "from the same place");
+            assert!(e.again && e.now.is_none() && e.twins.lock().unwrap().get(&t.id).unwrap().spotify == There::No);
+            assert_eq!(e.source(&t), None, "not before it is found");
+            // A jump meanwhile counts for the start.
+            e.seek(80.0);
+            assert_eq!(e.wanted.as_ref().unwrap().1, 80.0);
+            // YouTube doesn't have it either: now it is said, once.
+            e.opened(7, Err(("YouTube doesn't have this song".into(), true)));
+            assert!(matches!(&e.news[..], [News::Failed(f, _, true)] if *f == t) && e.wanted.is_none());
+        }
+        // Another song was chosen meanwhile.
+        let (mut e, t, _rx) = refused(0.0);
+        let other = Track { service: Service::YouTube, id: "other".into(), ..t };
+        e.wanted = Some((other.clone(), 0.0));
+        e.broke(e.turn, "no".into(), true);
+        assert!(e.wanted.as_ref().unwrap().0 == other && e.news.is_empty());
+    }
+
+    #[test]
+    fn a_lost_connection_and_spotifys_own_songs_start_nothing_elsewhere() {
+        let (mut e, t, _rx) = refused(0.0);
+        e.spotify_gone();
+        assert!(matches!(&e.news[..], [News::Failed(f, _, false)] if *f == t) && e.wanted.is_none());
+        let (mut e, t, _rx) = refused(0.0);
+        let own = Track { service: Service::Spotify, id: "spotify:track:x".into(), ..t };
+        e.now = Some((own.clone(), Player::Spotify));
+        e.broke(e.turn, "Spotify doesn't offer this song in your country.".into(), true);
+        assert!(matches!(&e.news[..], [News::Failed(f, _, true)] if *f == own) && e.wanted.is_none());
     }
 
     #[test]
