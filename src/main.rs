@@ -158,6 +158,34 @@ fn pictures() -> Option<(usize, usize)> {
     Some(size.unwrap_or((10, 20)))
 }
 
+/// How large the window really shows a cell of `w` by `h` of them. The window belongs to the terminal, so this leaves room for its edges, its scroll bar and its tabs.
+#[cfg(windows)]
+fn real_cell(w: usize, h: usize) -> Option<(f32, f32)> {
+    use windows_sys::Win32::System::Console::GetConsoleWindow;
+    use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor, GetClientRect};
+    // SAFETY: only asks about a window; a window that is gone gives zero.
+    let (wide, high, scale) = unsafe {
+        let was = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let window = GetAncestor(GetConsoleWindow(), GA_ROOTOWNER);
+        let mut r = std::mem::zeroed();
+        let ok = !window.is_null() && GetClientRect(window, &mut r) != 0;
+        let scale = GetDpiForWindow(window) as f32 / 96.0;
+        SetThreadDpiAwarenessContext(was);
+        if !ok || scale == 0.0 {
+            return None;
+        }
+        (r.right as f32, r.bottom as f32, scale)
+    };
+    let size = ((wide - 32.0 * scale) / w as f32, (high - 56.0 * scale) / h as f32);
+    (size.0 > 3.0 && size.1 > 6.0).then(|| (size.0.round(), size.1.round()))
+}
+
+#[cfg(not(windows))]
+fn real_cell(_: usize, _: usize) -> Option<(f32, f32)> {
+    None
+}
+
 fn run() -> Result<(), String> {
     use std::io::IsTerminal;
     if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
@@ -403,6 +431,7 @@ impl Main {
         let mut memory = Instant::now() - Duration::from_secs(60);
         let mut tidy: (Option<Arc<str>>, Option<Instant>) = (None, None);
         let mut pace = Pace::new();
+        self.pictures.real(real_cell(w, h));
         let mut drawn = Instant::now() - CLOSEST;
         loop {
             // Sleep until something happens or the next frame is due.
@@ -471,6 +500,7 @@ impl Main {
                         (w, h) = (a as usize, b as usize);
                         print!("\x1b[0m\x1b[2J");
                         painter.reset();
+                        self.pictures.real(real_cell(w, h));
                     }
                     Msg::Input(Input::Key(k)) if k.kind != KeyEventKind::Release => typed.extend(key_of(k)),
                     Msg::Input(Input::Mouse(m)) => self.mouse(m),

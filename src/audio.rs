@@ -174,6 +174,17 @@ impl Output {
         r.turn
     }
 
+    /// The same with only the sound that is here already, for a player that can't go on with the old song.
+    pub fn start_short(&self, at_secs: f64, fade: f32) -> u64 {
+        let here = self.shared.ring.lock().unwrap().sound.len() as f32 / 2.0 / RATE as f32;
+        let turn = self.start_over(at_secs, fade.min(here));
+        if let Some(o) = &mut self.shared.ring.lock().unwrap().old {
+            o.turn = u64::MAX;
+        }
+        self.shared.room.notify_all();
+        turn
+    }
+
     pub fn set_paused(&self, p: bool) {
         self.shared.paused.store(p, Relaxed);
     }
@@ -378,6 +389,22 @@ mod tests {
         assert!(f.current(b));
         o.start(9.0);
         assert!(!f.current(b) && !f.current(c) && !o.fading());
+    }
+
+    #[test]
+    fn a_short_fade_uses_only_the_sound_that_is_here() {
+        let o = Output::new();
+        let f = o.feed();
+        let a = o.start(0.0);
+        assert!(f.push(a, &[0.5; 2000]));
+        let b = o.start_short(0.0, 2.0);
+        // The old song takes no more sound, so its player is free for the new one.
+        assert!(o.fading() && !f.push(a, &[0.5; 2]) && f.push(b, &[0.1; 4000]));
+        assert_eq!(o.shared.ring.lock().unwrap().old.as_ref().map(|x| x.of), Some(1000));
+        // With nothing here, it starts at once.
+        o.start(0.0);
+        o.start_short(0.0, 2.0);
+        assert!(!o.fading());
     }
 
     #[test]

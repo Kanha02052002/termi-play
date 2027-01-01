@@ -142,7 +142,7 @@ impl App {
             o.extend(self.recent.iter().take(FEW).enumerate().map(|(i, t)| Row::Song(t, From::Recent(i))));
             o.extend([go(Page::Played, "Everything you played"), Row::Blank]);
         }
-        o.push(head("PLAYLISTS"));
+        o.extend([head("PLAYLISTS"), Row::Do(Job::NewList, "New playlist".into(), None)]);
         let lists = self.shelves.iter().enumerate().filter(|(_, f)| !f.guest && !matches!(f.id, ListId::Downloads | ListId::Local));
         o.extend(lists.take(FEW).map(|(i, _)| Row::Shelf(i)));
         o.extend([go(Page::Playlists, "All playlists"), Row::Blank, head("EXPLORE")]);
@@ -264,7 +264,7 @@ impl App {
         let head = |t: &str| Row::Head(t.into(), String::new());
         let press = |c, t: &str| Row::Do(Job::Press(c), t.into(), None);
         let mut o = vec![head("PLAYING")];
-        o.extend([Fade, Endless, Skip, Lyrics].map(Row::Set));
+        o.extend([Fade, Switch, Endless, Skip, Lyrics].map(Row::Set));
         o.extend([press('E', "Equalizer"), press('S', "Surround sound"), Row::Blank, head("DOWNLOADS")]);
         o.extend([Dir, Name, Folders, AtOnce, Exists, PlaySaved, Tags, Cover, Words].map(Row::Set));
         o.extend([Row::Blank, head("LOOK")]);
@@ -279,7 +279,8 @@ impl App {
         let on = |b: bool| if b { "on" } else { "off" }.to_string();
         match r {
             SetRow::Fade => ("Smooth change", if s.fade == 0 { "off".into() } else { format!("{} s", s.fade) }, "one song fades into the next"),
-            SetRow::Endless => ("Never stop", on(s.endless), "similar songs follow when the queue ends"),
+            SetRow::Switch => ("Fade on a switch", if s.switch == 0 { "off".into() } else { format!("{} s", s.switch) }, "when you choose another song in the middle of one"),
+            SetRow::Endless => ("Never stop", on(s.endless), "similar songs follow, unless the list repeats"),
             SetRow::Skip => ("Skip talking", on(s.skip), "leaves out intros and talking in music videos"),
             SetRow::Lyrics => ("Lyrics", on(s.lyrics), "looked up on lrclib.net by title and artist"),
             SetRow::Dir => ("Folder", d.dir.as_ref().map_or("Music\\TermiPlay".into(), |p| p.display().to_string()), ""),
@@ -312,6 +313,7 @@ impl App {
             // Enter goes round, the arrows stop at the ends.
             SetRow::Fade => s.fade = (s.fade as i32 + d.clamp(-1, 1)).clamp(0, 12) as u8,
             SetRow::AtOnce => s.saving.at_once = (s.saving.at_once as i32 + v).clamp(1, 4) as u8,
+            SetRow::Switch => s.switch = (s.switch as i32 + d.clamp(-1, 1)).clamp(0, 12) as u8,
             SetRow::Endless => s.endless = !s.endless,
             SetRow::Skip => s.skip = !s.skip,
             SetRow::Lyrics => {
@@ -481,7 +483,7 @@ impl App {
     /// Ask for similar songs when the queue ends with this one, once for each song.
     pub(super) fn ask_similar(&mut self) -> bool {
         let Some(now) = self.now().cloned() else { return false };
-        if self.next_up().is_some() || !self.set.endless || self.queue.repeat != Repeat::Off || self.asked_for.as_ref() == Some(&now.id) {
+        if self.next_up().is_some() || !self.goes_on() || self.asked_for.as_ref() == Some(&now.id) {
             return false;
         }
         (self.asked_for, self.asking) = (Some(now.id.clone()), true);
@@ -497,7 +499,12 @@ impl App {
     /// Similar songs come after this one, as far as is known now.
     pub(super) fn similar_follow(&self) -> bool {
         let none = !self.asking && self.now().is_some_and(|t| self.asked_for.as_ref() == Some(&t.id));
-        self.set.endless && self.queue.repeat == Repeat::Off && !none
+        self.goes_on() && !none
+    }
+
+    /// Similar songs may follow: wanted, and nothing repeats.
+    fn goes_on(&self) -> bool {
+        self.set.endless && self.queue.repeat != Repeat::Song && !self.queue.loops()
     }
 
     /// Another window saved songs too.
@@ -757,6 +764,13 @@ impl App {
         });
         let inside = y >= 2 && y < 2 + self.body();
         let over = match pane.filter(|_| inside) {
+            Some(0) if matches!(on.and_then(|o| self.rows(0).into_iter().nth(o.1).filter(|_| o.0 == 0)), Some(Row::Shelf(_) | Row::Fold(_))) => match self.rows(0).get(on.map_or(0, |o| o.1)) {
+                Some(Row::Shelf(n)) => match self.shelves[*n].id {
+                    ListId::Own(id) => Some(Target::Own(id)),
+                    _ => None,
+                },
+                _ => None,
+            },
             Some(0) => {
                 let rows = self.rows(0);
                 let songs = rows.iter().position(|r| matches!(r, Row::Song(_, From::Added(_)))).unwrap_or(0);
@@ -795,7 +809,7 @@ impl App {
                 self.flash = Some((uid, self.t));
                 self.say(format!("Added to the queue: {}. Press u to undo.", cut(&c.track.title, 50)));
             }
-            (Some(Target::Own(id)), _) => self.put_into(id, c.track),
+            (Some(Target::Own(id)), _) => self.put_into(id, vec![c.track]),
             (Some(Target::Place(j)), From::List(i)) => {
                 let moved = self.own_open().map(|p| p.id).and_then(|id| self.own.shift(id, i, j as isize - i as isize));
                 if let Some(to) = moved {
@@ -908,7 +922,7 @@ impl App {
                 }
                 self.asked_for = None;
                 match r {
-                    Ok(mut v) if self.set.endless && self.queue.repeat == Repeat::Off => {
+                    Ok(mut v) if self.goes_on() => {
                         v.retain(|s| *s != t && !self.failed.contains(&s.id));
                         if v.is_empty() {
                             self.asked_for = Some(t.id);

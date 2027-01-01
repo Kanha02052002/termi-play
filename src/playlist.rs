@@ -81,6 +81,13 @@ impl Playlists {
         true
     }
 
+    /// Take these songs out again, for undo.
+    pub fn take_out(&mut self, id: u64, songs: &[Track]) {
+        if let Some(p) = self.get_mut(id) {
+            p.tracks.retain(|t| !songs.contains(t));
+        }
+    }
+
     pub fn drop_song(&mut self, id: u64, at: usize) -> Option<Track> {
         let p = self.get_mut(id)?;
         (at < p.tracks.len()).then(|| p.tracks.remove(at))

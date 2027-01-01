@@ -277,10 +277,11 @@ impl Engine {
         }
         self.wanted = None;
         // Moving from one Spotify song to the next keeps its player running.
-        // It has only one player, so its own songs can't fade into each other.
+        // It has only one player, so its own songs fade only as far as their sound is here: about two seconds.
         self.turn = if matches!(self.now, Some((_, Player::Spotify))) || matches!(self.last, Some(Player::Spotify)) {
-            (self.fade, self.last) = (0.0, None);
-            self.out.start(at)
+            self.last = None;
+            let fade = std::mem::take(&mut self.fade);
+            self.out.start_short(at, if self.out.paused() { 0.0 } else { fade })
         } else {
             self.change(at)
         };
