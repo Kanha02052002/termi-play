@@ -192,7 +192,7 @@ impl Output {
             s.late.store(t.playback.saturating_duration_since(t.callback).as_micros().min(600_000) as u32, Relaxed);
             s.desk.late(s.late.load(Relaxed));
             fill(&s, &mut dsp, out);
-            tone.mix(&s.desk, out);
+            tone.mix(&s.desk, full(&s, &dsp), out);
         }, move |_| e.broken.store(true, Relaxed), None).map_err(|_| "The sound device couldn't be opened.")?;
         stream.play().map_err(|_| "The sound device couldn't be started.")?;
         self.stream = Some(stream);
@@ -274,7 +274,7 @@ impl Output {
     #[cfg(test)]
     pub fn pull(&self, dsp: &mut Dsp, tone: &mut Tone, out: &mut [f32]) {
         fill(&self.shared, dsp, out);
-        tone.mix(&self.shared.desk, out);
+        tone.mix(&self.shared.desk, full(&self.shared, dsp), out);
     }
 
     pub fn surround_clock(&self) -> f32 {
@@ -322,6 +322,11 @@ impl Output {
             *o = h.last[(end - FFT + i) % BACK];
         }
     }
+}
+
+/// How loud the loudest music would be now; 0 when it is paused or muted.
+fn full(s: &Shared, dsp: &Dsp) -> f32 {
+    if s.paused.load(Relaxed) { 0.0 } else { (s.volume.load(Relaxed).min(crate::dsp::MAX_VOLUME) as f32 / 100.0).powi(3) * dsp.ears.level() }
 }
 
 fn fill(s: &Shared, dsp: &mut Dsp, out: &mut [f32]) {

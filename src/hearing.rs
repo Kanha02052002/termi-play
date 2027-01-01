@@ -34,6 +34,8 @@ const ODDS: usize = 3;
 const SAME: f32 = 10.0;
 /// Answers sooner than this many seconds after the tone began mean that it was heard at once.
 const AT_ONCE: f32 = 0.6;
+/// Above this level, in dB and without `JUST`, even what is heard well is near the limit of the tones.
+const NEAR: f32 = -60.0;
 /// The most that is added at 250 and 500 Hz, where noise in the room and small speakers look like a loss.
 const LOW_MOST: f32 = 3.0;
 /// The first music after a test comes back from `TOP` to its own level over so many frames.
@@ -64,7 +66,7 @@ pub struct Hearing {
     pub made: Option<Profile>,
 }
 
-/// Only what is added is kept, not the answers.
+/// What is added, and what the page tells about it: which ear heard less, and which pitches weren't heard. The levels that were answered aren't kept.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
@@ -126,12 +128,13 @@ fn odd(heard: &[Option<f32>; 8]) -> Vec<usize> {
 pub fn profile(heard: &Heard, second: &Second) -> Result<Profile, &'static str> {
     let silent = [0, 1].map(|e: usize| heard[e].iter().flatten().count() < 3);
     let missed: [[bool; 8]; 2] = [0, 1].map(|e: usize| std::array::from_fn(|i| heard[e][i].is_none() && second[e][i].flatten().is_none()));
-    if silent == [true; 2] || (0..2).any(|e| !silent[e] && missed[e].iter().filter(|m| **m).count() > 2) {
-        return Err("Too few tones were heard for a result. The volume was too low, or the headphones weren't on. For another try turn it up a little, and back again before you play music.");
+    const LOW: &str = "Too few tones were heard for a result. The volume was too low, or the headphones weren't on. For another try turn it up a little, and back again before you play music.";
+    if silent == [true; 2] {
+        return Err(LOW);
     }
     let sure = (0..2).filter(|e| !silent[*e]).flat_map(|e| (0..8).filter_map(move |i| heard[e][i].map(|at| (at - FLOOR_DB - JUST[i]) / RISE)));
-    let (n, soon) = sure.fold((0, 0), |(n, soon), s| (n + 1, soon + (s <= AT_ONCE) as usize));
-    if soon * 2 > n {
+    // Beside all that were asked for: with a strong loss of high notes only the low ones are left to be heard at once.
+    if sure.filter(|s| *s <= AT_ONCE).count() * 2 > silent.iter().filter(|s| !**s).count() * 8 {
         return Err("Most tones were heard at once, so the volume was too high for a result. Turn it down and do the test again.");
     }
     let mut level = [[0.0; 8]; 2];
@@ -152,6 +155,10 @@ pub fn profile(heard: &Heard, second: &Second) -> Result<Profile, &'static str> 
     let mut all: Vec<f32> = (0..2).filter(|e| !silent[*e]).flat_map(|e| level[e]).collect();
     all.sort_by(f32::total_cmp);
     let good = all[all.len() / 4];
+    // Several were missed. Only if the well heard ones were near the limit too is that the volume, and not the ears.
+    if good > NEAR && (0..2).any(|e| !silent[e] && missed[e].iter().filter(|m| **m).count() > 2) {
+        return Err(LOW);
+    }
     let gain = [0, 1].map(|e: usize| {
         if silent[e] {
             return [0.0; 6];
@@ -257,6 +264,11 @@ impl Ears {
 
     pub fn on(&self) -> bool {
         self.now.is_some()
+    }
+
+    /// How much everything is lowered, as a factor.
+    pub fn level(&self) -> f32 {
+        self.now.map_or(1.0, |c| c.pre)
     }
 
     pub fn run(&mut self, l: f32, r: f32) -> (f32, f32) {
@@ -372,14 +384,15 @@ impl Tone {
         Tone { now: 0, last: desk.want.load(Relaxed), frames: 0, turn: 0.0, edge: 0.0, rest: if desk.soft.load(Relaxed) == 0 { 1.0 } else { 0.0 } }
     }
 
-    pub fn mix(&mut self, desk: &Desk, out: &mut [f32]) {
+    /// `full` is how loud the loudest music would be now, so that quiet music at a low volume is still told from silence.
+    pub fn mix(&mut self, desk: &Desk, full: f32, out: &mut [f32]) {
         let (on, want) = (desk.on(), desk.want.load(Relaxed));
         let soft = desk.soft.load(Relaxed);
         if !on && self.now == 0 && self.rest == 1.0 && soft == 0 {
             return;
         }
         // Whoever turned Windows up for the tones gets the music back slowly, whenever and however it is started. Silence doesn't count.
-        let music = !on && out.iter().any(|x| x.abs() > 1e-4);
+        let music = !on && full > 0.0 && out.iter().any(|x| x.abs() > 1e-4 * full);
         let mut left = soft;
         let rate = crate::audio::RATE as f32;
         for f in out.chunks_exact_mut(2) {
@@ -520,7 +533,20 @@ impl Test {
     fn answer(&mut self, at: Option<f32>, desk: &Desk) -> Step {
         desk.hush();
         let (e, k) = (self.ear, self.todo[self.i]);
-        if self.i < ORDER.len() { self.heard[e][k] = at } else { self.second[e][k] = Some(at) }
+        let far = |a: Option<f32>, b: Option<f32>| (a.unwrap_or(TOP_DB) - b.unwrap_or(TOP_DB)).abs();
+        if self.i < ORDER.len() {
+            self.heard[e][k] = at;
+        } else if let Some(b) = self.second[e][k] {
+            // The third answer: it counts with the one that it is nearer to.
+            let a = self.heard[e][k];
+            if far(a, at) < far(b, at) { self.second[e][k] = Some(at) } else { self.heard[e][k] = at }
+        } else {
+            self.second[e][k] = Some(at);
+            // Somebody was slow once. A third time tells which answer was right.
+            if k == ORDER[0] && far(self.heard[e][k], at) > SAME {
+                self.todo.push(k);
+            }
+        }
         self.i += 1;
         let heard = self.heard[e].iter().flatten().count();
         // The first one again, to see whether the answers can be trusted, and those that stand alone.
@@ -979,6 +1005,102 @@ mod tests {
             let r = listen(seed, [[0.0; 8]; 2], -75.0, 0.35).0.unwrap();
             assert!(r.flat() && !r.differ, "{r:?}");
         }
+    }
+
+    #[test]
+    fn a_strong_loss_of_high_notes_is_not_sent_in_circles() {
+        let steep = [0.0, 0.0, 0.0, 10.0, 35.0, 55.0, 60.0, 65.0];
+        for seed in 0..10 {
+            // Full scale is this loud, in dB SPL.
+            for loud in [85.0, 95.0, 105.0] {
+                let p = listen(seed, [steep; 2], -loud, 0.35).0.unwrap_or_else(|e| panic!("both ears at {loud}: {e}"));
+                for e in 0..2 {
+                    assert!(p.missed[e][6] && p.missed[e][7] && !p.missed[e][..5].contains(&true), "what wasn't heard is named: {p:?}");
+                    assert!(p.gain[e][4] >= 6.0 && p.gain[e][5] >= 6.0 && p.gain[e][..2] == [0.0; 2], "{loud}: {p:?}");
+                }
+                // One ear: the good one may say that it is too loud, and turning it down then helps.
+                match listen(seed, [[0.0; 8], steep], -loud, 0.35).0 {
+                    Ok(p) => assert!(p.gain[0] == [0.0; 6] && p.gain[1][5] >= 6.0 && p.differ && p.missed[1][7], "{loud}: {p:?}"),
+                    Err(e) => assert!(loud > 90.0 && e.contains("too high"), "one ear at {loud}: {e}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_slow_answer_to_the_first_tone_is_forgiven() {
+        // The first tone is answered a second late, or the one that checks it. A third question settles it.
+        for slow in [0, 8] {
+            let (mut n, mut due, mut now) = (0, None, false);
+            let (r, _) = quick(3, |ms, tone| {
+                if tone.is_some() != now {
+                    now = tone.is_some();
+                    if now { due = Some(ms + if n == slow { 2400.0 } else { 1400.0 }) }
+                }
+                if due.is_some_and(|d| ms >= d) {
+                    due = None;
+                    n += 1;
+                    return true;
+                }
+                false
+            });
+            assert!(r.is_ok(), "{slow}: {r:?}");
+        }
+        // But not three different ones.
+        let (mut h, t) = (answers([[0.0; 8]; 2], -75.0), Second::default());
+        h[0][2] = Some(-40.0);
+        let mut t = t;
+        t[0][2] = Some(Some(-60.0));
+        assert!(profile(&h, &t).is_err());
+    }
+
+    #[test]
+    fn quiet_music_comes_back_after_a_test_too() {
+        let gain = [[0.0, 0.0, 3.0, 9.0, 9.0, 9.0]; 2];
+        for volume in [1, 4, 10, 100] {
+            for with in [None, Some(Curves::new(&gain, RATE as f32))] {
+                // Once without a test before, for comparison.
+                let level = [false, true].map(|test| {
+                    let mut d = Device::new();
+                    d.out.set_volume(volume);
+                    d.dsp.start_at(volume);
+                    d.dsp.ears.start(with);
+                    if test {
+                        d.out.desk().begin();
+                        d.run(0.1);
+                        d.out.desk().end();
+                    }
+                    let turn = d.out.start(0.0);
+                    let all: Vec<f32> = (0..RATE as usize / 10).flat_map(|i| [(TAU * 200.0 * i as f32 / RATE as f32).sin() * 0.01; 2]).collect();
+                    let mut first = 0.0;
+                    for k in 0..56 {
+                        assert!(d.out.feed().push(turn, &all));
+                        d.run(0.1);
+                        if k == 0 { first = d.peak(0)[0] }
+                    }
+                    (first, d.peak(d.all.len() - 8820)[0])
+                });
+                let (a, b) = (level[0], level[1]);
+                assert!(b.1 > a.1 * 0.99 && b.1 <= a.1 * 1.01, "{volume}%: {} instead of {}", b.1, a.1);
+                assert!(b.0 < a.0 * 0.036, "{volume}%: softly at first: {} of {}", b.0, a.0);
+            }
+        }
+        // Muted music doesn't use the time up, nor does a pause.
+        let mut d = Device::new();
+        d.out.set_volume(0);
+        d.dsp.start_at(0);
+        d.out.desk().begin();
+        d.out.desk().end();
+        let turn = d.out.start(0.0);
+        for _ in 0..70 {
+            assert!(d.out.feed().push(turn, &vec![0.9; RATE as usize / 10 * 2]));
+            d.run(0.1);
+        }
+        d.out.set_volume(100);
+        let from = d.all.len();
+        assert!(d.out.feed().push(turn, &vec![0.9; RATE as usize / 5 * 2]));
+        d.run(0.1);
+        assert!(d.peak(from)[0] > 0.0 && d.peak(from)[0] < 0.036, "{}", d.peak(from)[0]);
     }
 
     #[test]

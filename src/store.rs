@@ -72,11 +72,14 @@ impl Settings {
         if self.youtube == kept.youtube {
             self.youtube = file.youtube;
         }
-        if self.hearing != kept.hearing || self.hearing == file.hearing {
-            return false;
+        let was = self.hearing.clone();
+        if self.hearing == kept.hearing {
+            self.hearing = file.hearing;
+        } else if self.hearing.made == kept.hearing.made {
+            // Only switched on or off here. A profile that was deleted there doesn't come back.
+            self.hearing = crate::hearing::Hearing { on: self.hearing.on && file.hearing.made.is_some(), made: file.hearing.made };
         }
-        self.hearing = file.hearing;
-        true
+        self.hearing != was
     }
 }
 
@@ -257,6 +260,16 @@ mod tests {
             assert!(mine.theirs(&kept, file.clone()) && mine.hearing == file.hearing && mine.volume == 55);
             assert!(!mine.theirs(&mine.clone(), file), "nothing new");
         }
+        // Only switched here, and deleted or made again there.
+        let off = |mut s: Settings| { s.hearing.on = false; s };
+        let mut mine = off(with(3.0));
+        assert!(mine.theirs(&with(3.0), Settings::default()) && mine.hearing == Hearing::default(), "deleted stays deleted");
+        let mut mine = with(3.0);
+        assert!(mine.theirs(&off(with(3.0)), Settings::default()) && mine.hearing == Hearing::default());
+        let mut mine = off(with(3.0));
+        assert!(mine.theirs(&with(3.0), with(5.0)) && mine.hearing == off(with(5.0)).hearing, "the new one, and off");
+        let mut mine = off(with(3.0));
+        assert!(!mine.theirs(&with(3.0), with(3.0)) && !mine.hearing.on);
         // What was changed here stays.
         let mut mine = Settings::default();
         assert!(!mine.theirs(&with(3.0), with(5.0)) && mine.hearing == Hearing::default());
