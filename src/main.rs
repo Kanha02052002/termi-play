@@ -7,6 +7,7 @@ mod energy;
 mod engine;
 mod explore;
 mod history;
+mod hearing;
 mod limiter;
 mod link;
 mod local;
@@ -284,6 +285,8 @@ fn run() -> Result<(), String> {
     }
     std::thread::spawn(browser::sweep);
     main.app.dots = main.pictures.cell.0;
+    main.app.hear.desk = main.engine.out.desk();
+    main.command(Cmd::Hearing);
     let keys = Mutex::new(main.tx.clone());
     main.panel = media::Panel::new(move |p| {
         let _ = keys.lock().unwrap().send(Msg::Press(p));
@@ -704,6 +707,12 @@ impl Main {
 
     fn mouse(&mut self, m: event::MouseEvent) {
         let (x, y) = (m.column as usize, m.row as usize);
+        if matches!(m.kind, MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+            let on = self.hits.as_ref().filter(|_| m.kind == MouseEventKind::Down(MouseButton::Left)).and_then(|s| s.act_at(x, y)).map(|h| h.0);
+            if self.app.hear_mouse(on) {
+                return;
+            }
+        }
         match m.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.app.wheel(x, y, m.kind == MouseEventKind::ScrollDown),
             MouseEventKind::Down(MouseButton::Left) => {
@@ -791,6 +800,12 @@ impl Main {
                 }
             }),
             Cmd::Surround => self.engine.set_surround(&self.app.set.surround.clone()),
+            Cmd::Hearing => self.engine.out.set_hearing(self.app.set.hearing.curves(audio::RATE)),
+            Cmd::HearingTest => {
+                if let Err(e) = self.engine.test() {
+                    self.app.test_lost(e);
+                }
+            }
             Cmd::SaveLists => self.save_lists(),
             Cmd::Export(p, f) => match export(&p, f) {
                 Ok(to) => self.app.say(format!("Saved as {}", to.display())),
@@ -1304,9 +1319,9 @@ impl Main {
     fn save_settings(&mut self) {
         if self.app.set != self.kept.0 {
             // Another window may have signed in or out since; only a change made here counts.
-            if self.app.set.youtube == self.kept.0.youtube {
-                if let Some(s) = store::news("config.json", &self.kept.0) {
-                    self.app.set.youtube = s.youtube;
+            if let Some(s) = store::news("config.json", &self.kept.0) {
+                if self.app.set.theirs(&self.kept.0, s) {
+                    self.app.cmds.push(Cmd::Hearing);
                 }
             }
             match store::save("config.json", &self.app.set) {

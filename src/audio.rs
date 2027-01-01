@@ -2,6 +2,7 @@
 use crate::dsp::{Dsp, Equalizer, FFT};
 use crate::energy::Energy;
 use crate::spatial::Surround;
+use crate::hearing::{Curves, Desk, Tone};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -68,6 +69,9 @@ struct Shared {
     late: AtomicU32,
     broken: AtomicBool,
     energy: Energy,
+    /// A new hearing profile, and the tones of its test.
+    ears: Mutex<Option<Option<Curves>>>,
+    desk: Arc<Desk>,
 }
 
 struct Heard {
@@ -117,6 +121,7 @@ pub struct Output {
     shared: Arc<Shared>,
     stream: Option<cpal::Stream>,
     device: Option<String>,
+    ears: Option<Curves>,
 }
 
 impl Output {
@@ -135,8 +140,10 @@ impl Output {
             late: AtomicU32::new(0),
             broken: AtomicBool::new(false),
             energy: Energy::default(),
+            ears: Mutex::new(None),
+            desk: Arc::default(),
         });
-        Output { shared, stream: None, device: None }
+        Output { shared, stream: None, device: None, ears: None }
     }
 
     pub fn feed(&self) -> Feed {
@@ -177,11 +184,15 @@ impl Output {
         dsp.set_equalizer(eq);
         dsp.set_surround(around);
         dsp.start_at(self.shared.volume.load(Relaxed));
+        dsp.ears.start(self.ears);
+        let mut tone = Tone::new(&s.desk);
         let config = cpal::StreamConfig { channels: 2, sample_rate: RATE, buffer_size: cpal::BufferSize::Default };
         let stream = d.build_output_stream(config, move |out: &mut [f32], info| {
             let t = info.timestamp();
             s.late.store(t.playback.saturating_duration_since(t.callback).as_micros().min(600_000) as u32, Relaxed);
-            fill(&s, &mut dsp, out)
+            s.desk.late(s.late.load(Relaxed));
+            fill(&s, &mut dsp, out);
+            tone.mix(&s.desk, full(&s, &dsp), out);
         }, move |_| e.broken.store(true, Relaxed), None).map_err(|_| "The sound device couldn't be opened.")?;
         stream.play().map_err(|_| "The sound device couldn't be started.")?;
         self.stream = Some(stream);
@@ -250,6 +261,22 @@ impl Output {
         *self.shared.surround.lock().unwrap() = Some(v.clone());
     }
 
+    pub fn set_hearing(&mut self, c: Option<Curves>) {
+        self.ears = c;
+        *self.shared.ears.lock().unwrap() = Some(c);
+    }
+
+    pub fn desk(&self) -> Arc<Desk> {
+        self.shared.desk.clone()
+    }
+
+    /// What the device would get, without one.
+    #[cfg(test)]
+    pub fn pull(&self, dsp: &mut Dsp, tone: &mut Tone, out: &mut [f32]) {
+        fill(&self.shared, dsp, out);
+        tone.mix(&self.shared.desk, full(&self.shared, dsp), out);
+    }
+
     pub fn surround_clock(&self) -> f32 {
         f32::from_bits(self.shared.clock.load(Relaxed))
     }
@@ -297,6 +324,11 @@ impl Output {
     }
 }
 
+/// How loud the loudest music would be now; 0 when it is paused or muted.
+fn full(s: &Shared, dsp: &Dsp) -> f32 {
+    if s.paused.load(Relaxed) { 0.0 } else { (s.volume.load(Relaxed).min(crate::dsp::MAX_VOLUME) as f32 / 100.0).powi(3) * dsp.ears.level() }
+}
+
 fn fill(s: &Shared, dsp: &mut Dsp, out: &mut [f32]) {
     let now = Instant::now();
     if let Some(eq) = s.eq.try_lock().ok().and_then(|mut e| e.take()) {
@@ -305,9 +337,12 @@ fn fill(s: &Shared, dsp: &mut Dsp, out: &mut [f32]) {
     if let Some(v) = s.surround.try_lock().ok().and_then(|mut v| v.take()) {
         dsp.set_surround(&v);
     }
+    if let Some(c) = s.ears.try_lock().ok().and_then(|mut c| c.take()) {
+        dsp.ears.set(c);
+    }
     s.clock.store(dsp.clock().to_bits(), Relaxed);
     dsp.set_volume(s.volume.load(Relaxed));
-    if !s.paused.load(Relaxed) {
+    if !s.paused.load(Relaxed) && !s.desk.on() {
         let mut r = s.ring.lock().unwrap();
         let n = out.len().min(r.sound.len()) & !1;
         for (o, x) in out.iter_mut().zip(r.sound.drain(..n)) {
