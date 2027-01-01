@@ -12,7 +12,15 @@ Spotify and YouTube in one small terminal player for Windows. About 11 MB of mem
 
 ## Install
 
-You need 64-bit Windows. From this folder:
+You need 64-bit Windows. Open PowerShell and run this one line:
+
+```powershell
+irm https://raw.githubusercontent.com/Kanha02052002/termi-play/main/setup.ps1 | iex
+```
+
+[`setup.ps1`](setup.ps1) sets up everything: it takes the newest release, or, while there is none, builds TermiPlay on your PC. For that it gets Rust if you don't have it (it stays installed) and a C toolchain (deleted afterwards); the build takes 5 to 20 minutes and about 3 GB while it runs. It also gets Python through winget if you have none, so YouTube songs start sooner.
+
+If you have this folder and built TermiPlay yourself, run the installer in it:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1

@@ -106,6 +106,24 @@ pub fn mark(x: f32, y: f32) -> Option<Rgb> {
     Some([mix(108.0, 255.0), mix(60.0, 72.0), mix(255.0, 120.0)])
 }
 
+/// A drawn sign as n by n dots of red, green, blue and cover, for pictures outside the terminal.
+#[cfg(test)]
+pub fn sample(p: Pic, n: usize) -> Vec<[u8; 4]> {
+    (0..n * n).map(|i| {
+        let mut c = [0f32; 4];
+        for s in 0..16 {
+            let u = ((i % n) as f32 + ((s % 4) as f32 + 0.5) / 4.0) / n as f32;
+            let v = ((i / n) as f32 + ((s / 4) as f32 + 0.5) / 4.0) / n as f32;
+            if let Some(d) = if let Pic::Icon(k) = p { icon(k, u, v).then_some([255; 3]) } else { logo(p, u, v) } {
+                (0..3).for_each(|m| c[m] += d[m] as f32);
+                c[3] += 1.0;
+            }
+        }
+        let k = c[3].max(1.0);
+        [(c[0] / k) as u8, (c[1] / k) as u8, (c[2] / k) as u8, (c[3] * 255.0 / 16.0) as u8]
+    }).collect()
+}
+
 fn logo(p: Pic, x: f32, y: f32) -> Option<Rgb> {
     if p == Pic::Mark {
         return mark(x, y);

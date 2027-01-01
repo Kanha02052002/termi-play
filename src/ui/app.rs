@@ -600,8 +600,8 @@ pub struct App {
     mood: Option<(usize, Option<Result<Vec<explore::Shelf>, String>>)>,
     pub history: History,
     /// The played songs as the pages show them.
-    recent: Vec<Track>,
-    most: Vec<Track>,
+    pub(super) recent: Vec<Track>,
+    pub(super) most: Vec<Track>,
     /// Seconds of this song that were heard, and whether it counts as played.
     listened: f64,
     counted: bool,

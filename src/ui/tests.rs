@@ -1312,3 +1312,118 @@ fn the_time_lines_up_with_the_buttons() {
         }
     }
 }
+
+/// The website's pictures come from the program itself. Writes its screens in every theme to the file named in SCREENS:
+/// cargo test export_screens -- --ignored
+#[test]
+#[ignore]
+fn export_screens() {
+    use super::theme::THEMES;
+    use serde_json::{Value, json};
+    use std::collections::{BTreeMap, HashMap};
+    const SONGS: [(&str, &str, u32); 14] = [("Paper Lanterns", "The Night Ferry", 228), ("Glasshouse", "Mira Vale", 201), ("Slow Tide", "Harbour Lights", 254), ("Copper Wire", "Static Gardens", 187), ("Monsoon Letters", "Anaya Rao", 242), ("Ninth Floor", "Lift Music Club", 176), ("Saffron Sky", "Kite Season", 219), ("Low Battery", "Pocket Radio", 163), ("Tin Roof", "Anaya Rao", 205), ("Long Exposure", "Mira Vale", 271), ("Orbit Street", "The Night Ferry", 233), ("Salt and Neon", "Harbour Lights", 198), ("Second Sunrise", "Kite Season", 246), ("Quiet Machines", "Static Gardens", 212)];
+    let song = |i: usize| {
+        let (title, artist, secs) = SONGS[i % SONGS.len()];
+        Track { service: if i % 3 == 1 { Service::Spotify } else { Service::YouTube }, id: format!("song{i}").into(), title: title.into(), artist: artist.into(), secs, cover: None }
+    };
+    let make = |which: usize| {
+        let mut a = App::new(Settings::default(), Library { saved: (0..14).map(song).collect(), playlists: vec![("PLa".into(), "Rainy evenings".into()), ("PLb".into(), "Focus".into())] }, 7);
+        a.resize(160, 42);
+        let id = a.own.create("Road trip");
+        (0..14).for_each(|i| assert!(a.own.add(id, &song(i))));
+        a.show_own();
+        a.open_list(0);
+        a.key(Key::Enter);
+        for c in std::mem::take(&mut a.cmds) {
+            match c {
+                Cmd::Start(t, _) => a.hear(Event::Started(t)),
+                _ => {}
+            }
+        }
+        a.recent = (3..8).map(song).collect();
+        a.most = (8..12).map(song).collect();
+        a.hear(Event::Explore(None, Ok(vec![explore::Shelf { name: "New songs".into(), items: (9..14).map(|i| explore::Item::Song(Track { service: Service::YouTube, ..song(i) })).collect() }])));
+        (2..5).for_each(|i| _ = a.queue.add(&song(i), false));
+        a.cover = (1, 0, -9999.0);
+        a.show_page(Page::Home);
+        match which {
+            1 => {
+                a.key(Key::Char('S'));
+                choose(&mut a, "My room");
+                a.key(Key::Enter);
+            }
+            2 => {
+                a.key(Key::Char('E'));
+                a.key(Key::Right);
+                a.key(Key::Down);
+                (0..3).for_each(|_| _ = a.key(Key::Right));
+            }
+            3 => {
+                let at = a.shelves.iter().position(|s| matches!(s.id, ListId::Own(_))).unwrap();
+                a.open_list(at);
+            }
+            _ => {}
+        }
+        a.hear(Event::Say(String::new(), false));
+        a
+    };
+    let themes: Vec<usize> = (0..THEMES.len()).filter(|i| !THEMES[*i].own).collect();
+    let (mut groups, mut signs) = (Vec::new(), BTreeMap::new());
+    for quiet in [false, true] {
+        let of: Vec<usize> = themes.iter().copied().filter(|i| THEMES[*i].quiet == quiet).collect();
+        let mut classes: HashMap<Vec<String>, usize> = HashMap::new();
+        let mut colors: Vec<Vec<String>> = Vec::new();
+        let mut screens = Vec::new();
+        for which in 0..4 {
+            let mut a = make(which);
+            let mut frames: Vec<Value> = Vec::new();
+            let count = if which == 0 { 36 } else { 1 };
+            // Three rounds of the same music first, so the last frame runs into the first.
+            for n in 0..36 * 3 + count {
+                let beat = (n % 9) as f32 / 9.0;
+                let want: [f32; BANDS] = std::array::from_fn(|b| {
+                    let k = b as f32 / BANDS as f32;
+                    let turn = std::f32::consts::TAU * (n % 36) as f32 / 36.0;
+                    let kick = (1.0 - beat).powi(2) * (1.0 - k * 2.2).max(0.0);
+                    (0.24 + 0.5 * kick + 0.2 * (turn * (1.0 + (b % 4) as f32) + b as f32 * 1.7).sin() * (1.0 - k * 0.5)).clamp(0.05, 0.95)
+                });
+                a.advance(1000.0 / 15.0, &want);
+                for c in std::mem::take(&mut a.cmds) {
+                    if let Cmd::Lyrics(t) = c {
+                        a.hear(Event::Lyrics(t, Ok(Lyrics::Timed(["Lanterns on the water", "drifting one by one", "", "Somebody is singing", "at the far side of the bay", "and the boats all turn to listen", "", "Hold the light a little higher", "we are nearly home", "", "Lanterns on the water", "carry us along", "past the sleeping harbour", "to the end of this song"].iter().enumerate().map(|(i, t)| Line { at: 40.0 + i as f32 * 6.0, text: t.to_string() }).collect()))));
+                    }
+                }
+                a.at = 83.0;
+                a.shown = 83.0;
+                if n < 36 * 3 {
+                    continue;
+                }
+                let all: Vec<Screen> = of.iter().map(|i| { a.theme = *i; draw(&a, true) }).collect();
+                let (mut text, mut runs, mut pics): (String, Vec<[usize; 2]>, Vec<Value>) = Default::default();
+                let hex = |c: super::theme::Color| c.map_or(String::new(), |c| format!("{:02x}{:02x}{:02x}", c[0], c[1], c[2]));
+                for i in 0..all[0].cells.len() {
+                    let cell = &all[0].cells[i];
+                    let key: Vec<String> = all.iter().map(|s| { let p = s.cells[i].pen; hex(p.fg) + &hex(p.bg) + if p.bold { "b" } else { "" } }).collect();
+                    let class = *classes.entry(key.clone()).or_insert_with(|| { colors.push(key); colors.len() - 1 });
+                    match runs.last_mut() { Some(r) if r[1] == class => r[0] += 1, _ => runs.push([1, class]) }
+                    match &cell.glyph {
+                        Glyph::Ch(c) => text.push(*c),
+                        Glyph::Pic(p, w, rows, row) => {
+                            text.push(' ');
+                            let name = match p { Pic::Line(n, _) => format!("Line {n}"), Pic::Wedge(i, n, on, _) => format!("Wedge {i} {n} {on}"), Pic::Cover(..) => "Cover".into(), p => format!("{p:?}") };
+                            if !name.contains(' ') && name != "Cover" {
+                                signs.entry(name.clone()).or_insert_with(|| super::pic::sample(*p, 48).concat().iter().map(|b| format!("{b:02x}")).collect::<String>());
+                            }
+                            pics.push(json!([i % 160, i / 160, name, w, rows, row, class]));
+                        }
+                        _ => text.push(' '),
+                    }
+                }
+                frames.push(json!({"text": text, "runs": runs.concat(), "pics": pics}));
+            }
+            screens.push(json!(frames));
+        }
+        groups.push(json!({"themes": of.iter().map(|i| json!([THEMES[*i].name, THEMES[*i].note, THEMES[*i].light(), *i < super::theme::OURS])).collect::<Vec<_>>(), "colors": colors, "screens": screens}));
+    }
+    std::fs::write(std::env::var("SCREENS").unwrap(), json!({"w": 160, "h": 42, "dots": make(0).dots, "groups": groups, "signs": signs}).to_string()).unwrap();
+}
