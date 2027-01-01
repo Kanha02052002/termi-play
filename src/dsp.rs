@@ -1,5 +1,6 @@
 //! What happens to the sound between the decoder and the speakers:
 //! preamp, equalizer, width and balance, volume, limiter. Also the levels the visualizers draw.
+use crate::limiter::Limiter;
 use crate::spatial::{Kind, Spatial, Surround};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
@@ -103,8 +104,7 @@ pub struct Dsp {
     eq: Equalizer,
     volume: f32,
     goal: f32,
-    /// Gain the limiter is holding, 1 when idle.
-    hold: f32,
+    limiter: Limiter,
     spatial: Spatial,
     /// Surround is on, so peaks can rise above the input's.
     around: bool,
@@ -112,7 +112,7 @@ pub struct Dsp {
 
 impl Dsp {
     pub fn new(rate: u32) -> Dsp {
-        Dsp { rate: rate as f32, filters: [Filter::default(); 10], used: [false; 10], pre: 1.0, eq: Equalizer::default(), volume: 1.0, goal: 1.0, hold: 1.0, spatial: Spatial::new(rate), around: false }
+        Dsp { rate: rate as f32, filters: [Filter::default(); 10], used: [false; 10], pre: 1.0, eq: Equalizer::default(), volume: 1.0, goal: 1.0, limiter: Limiter::new(rate as f32), spatial: Spatial::new(rate), around: false }
     }
 
     pub fn set_equalizer(&mut self, eq: &Equalizer) {
@@ -144,17 +144,27 @@ impl Dsp {
 
     /// 100 is the sound as recorded. The same curve as VLC: the number is cubed, so 200 is 8 times the signal (+18 dB).
     pub fn set_volume(&mut self, percent: u16) {
-        self.goal = (percent.min(MAX_VOLUME) as f32 / 100.0).powi(3);
+        let goal = (percent.min(MAX_VOLUME) as f32 / 100.0).powi(3);
+        if (goal > 1.0) != (self.goal > 1.0) {
+            // Letting go sooner is louder.
+            self.limiter.lets_go_in(if goal > 1.0 { 0.08 } else { 0.2 }, self.rate);
+        }
+        self.goal = goal;
     }
 
     /// Interleaved left and right samples. `heard` sees the sound after the equalizer and before the volume.
+    /// Frames between in and out.
+    #[cfg(test)]
+    pub fn delay(&self) -> usize {
+        self.limiter.delay()
+    }
+
     pub fn process(&mut self, buf: &mut [f32], mut heard: impl FnMut(f32)) {
         let on = self.eq.on;
         let side = self.eq.width.min(200) as f32 / 100.0;
         let bal = self.eq.balance.clamp(-100, 100) as f32 / 100.0;
         let (gl, gr) = (1.0 - bal.max(0.0), 1.0 + bal.min(0.0));
         let glide = 1.0 - (-1.0 / (0.015 * self.rate)).exp();
-        let release = 1.0 - (-1.0 / (0.15 * self.rate)).exp();
         for f in buf.chunks_exact_mut(2) {
             let (mut l, mut r) = (f[0], f[1]);
             if on {
@@ -181,16 +191,17 @@ impl Dsp {
             }
             l *= self.volume;
             r *= self.volume;
-            if self.eq.limiter && self.volume > 1.0 {
-                // Turning peaks down would undo the boost, so they are bent instead: nearly as loud as VLC, which cuts them off flat.
-                (l, r) = (bend(l), bend(r));
-                self.hold = 1.0;
-            } else if self.eq.limiter && (on || self.around) {
-                // Peaks over full scale are turned down at once and let go slowly. Sound that is not boosted passes unchanged.
-                let peak = l.abs().max(r.abs());
-                self.hold = if peak * self.hold > 0.98 { 0.98 / peak } else { self.hold + (1.0 - self.hold) * release };
-                l *= self.hold;
-                r *= self.hold;
+            // Louder than recorded, peaks may rise a little over the top and are bent there; cutting or bending all of it, as VLC does, breaks the sound up.
+            // Sound that isn't boosted in any way passes unchanged.
+            let loud = self.volume > 1.0;
+            let more = (self.volume.cbrt() - 1.0).clamp(0.0, 1.0);
+            let top = if !self.eq.limiter { None } else if loud { Some(1.0 + more * 0.6) } else if on || self.around { Some(0.98) } else { None };
+            (l, r) = self.limiter.run(l, r, top);
+            if self.eq.limiter && loud {
+                // Not all at once just above 100.
+                let k = (more * 10.0).min(1.0);
+                l += (bend(l) - l) * k;
+                r += (bend(r) - r) * k;
             }
             f[0] = l.clamp(-1.0, 1.0);
             f[1] = r.clamp(-1.0, 1.0);
@@ -363,7 +374,9 @@ mod tests {
         let a = tone(440.0, 1.0);
         let mut b = a.clone();
         d.process(&mut b, |_| {});
-        assert_eq!(a, b);
+        // A few milliseconds late, and otherwise bit for bit the same.
+        let late = d.limiter.delay() * 2;
+        assert_eq!(a[..a.len() - late], b[late..]);
     }
 
     #[test]
@@ -411,7 +424,7 @@ mod tests {
         let vlc: Vec<f32> = a.iter().map(|x| (x * 8.0).clamp(-1.0, 1.0)).collect();
         let db = |b: &[f32]| 20.0 * (rms(b) / rms(&a)).log10();
         println!("louder by {:.1} dB, VLC by {:.1} dB", db(&ours), db(&vlc));
-        assert!(db(&ours) > 9.0 && db(&vlc) - db(&ours) < 1.5);
+        assert!(db(&ours) > 6.0, "clearly louder, though VLC's way is louder still and breaks up");
         assert!(ours.iter().all(|x| x.abs() <= 1.0));
     }
 
@@ -446,6 +459,86 @@ mod tests {
             assert!(near(&hits[2], s as f32 + 0.25) && near(&hits[2], s as f32 + 0.75), "hi-hat around {s}");
         }
         assert!(hits[0].len() <= 9 && hits[1].len() <= 9 && hits[2].len() <= 26, "nothing where there is nothing: {hits:?}");
+    }
+
+    /// How much of a steady note has turned into other notes, in percent.
+    fn dirt(b: &[f32], hz: f32) -> f32 {
+        let (mut re, mut im) = (0f64, 0f64);
+        let l: Vec<f64> = b.iter().step_by(2).map(|x| *x as f64).collect();
+        for (i, x) in l.iter().enumerate() {
+            let (s, c) = (2.0 * std::f64::consts::PI * hz as f64 * i as f64 / RATE as f64).sin_cos();
+            (re, im) = (re + x * c, im + x * s);
+        }
+        let n = l.len() as f64;
+        let note = 2.0 * (re * re + im * im) / (n * n);
+        let all = l.iter().map(|x| x * x).sum::<f64>() / n;
+        (100.0 * ((all - note).max(0.0) / all).sqrt()) as f32
+    }
+
+    fn bass_boost() -> Equalizer {
+        let (name, gain) = PRESETS.iter().find(|p| p.0 == "Bass boost").unwrap();
+        Equalizer { on: true, preset: (*name).into(), gain: *gain, ..Default::default() }
+    }
+
+    #[test]
+    fn boosted_bass_stays_clean() {
+        for hz in [40.0, 60.0, 110.0] {
+            for volume in [70, 85, 100] {
+                let mut d = Dsp::new(RATE);
+                d.set_equalizer(&bass_boost());
+                d.start_at(volume);
+                let mut b = tone(hz, 0.9);
+                d.process(&mut b, |_| {});
+                let v = dirt(&b[RATE as usize / 2 * 2..][..RATE as usize / 2 * 2], hz);
+                println!("{hz} Hz at {volume}%: {v:.2}% dirt");
+                assert!(v < 1.0, "{hz} Hz at {volume}%: {v}%");
+            }
+        }
+    }
+
+    /// Real songs with the settings of a listener who heard it break up: cargo test -- --ignored --nocapture live_songs
+    #[test]
+    #[ignore]
+    fn live_songs() {
+        use crate::spatial::Surround;
+        for f in std::fs::read_dir(std::env::var("SONGS").unwrap()).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "m4a")) {
+            let mut s = crate::stream::Song::open_file(&f.path()).unwrap();
+            let mut all = Vec::new();
+            while all.len() < RATE as usize * 2 * 60 && s.next().unwrap() {
+                all.extend_from_slice(&s.out);
+            }
+            for (what, eq, around) in [("plain", false, false), ("bass", true, false), ("16D", false, true), ("both", true, true)] {
+                for volume in [85, 100, 150, 200] {
+                    let mut d = Dsp::new(RATE);
+                    if eq { d.set_equalizer(&bass_boost()) }
+                    if around { d.set_surround(&Surround { kind: Kind::SixteenD, amount: 100, echo: 55, ..Default::default() }) }
+                    d.start_at(volume);
+                    let (mut out, mut flat, mut longest) = (all.clone(), 0, 0f64);
+                    for b in out.chunks_mut(882) {
+                        let t = std::time::Instant::now();
+                        d.process(b, |_| {});
+                        longest = longest.max(t.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    // Two or more samples in a row at the same height near the top: a wave with its head cut off.
+                    for c in 0..2 {
+                        let v: Vec<f32> = out.iter().skip(c).step_by(2).copied().collect();
+                        flat += v.windows(3).filter(|w| w[0].abs() > 0.9 && (w[0] - w[1]).abs() < 2e-4 && (w[1] - w[2]).abs() < 2e-4).count();
+                    }
+                    // What is left when each 5 ms is compared with the plain sound at its best fitting level (only without equalizer and surround).
+                    let late = d.limiter.delay() * 2;
+                    let (mut bad, mut sum) = (0f64, 0f64);
+                    if !eq && !around {
+                        for (x, y) in all.chunks_exact(442).zip(out[late..].chunks_exact(442)) {
+                            let (xy, xx): (f64, f64) = x.iter().zip(y).fold((0.0, 0.0), |s, (x, y)| (s.0 + (x * y) as f64, s.1 + (x * x) as f64));
+                            let k = xy / xx.max(1e-9);
+                            bad += x.iter().zip(y).map(|(x, y)| (*y as f64 - k * *x as f64).powi(2)).sum::<f64>();
+                            sum += y.iter().map(|y| (*y as f64).powi(2)).sum::<f64>();
+                        }
+                    }
+                    println!("{what:5} {volume}%: {flat:6} cut tops, {:5.2}% dirt, louder by {:5.1} dB, slowest block {longest:.2} ms", 100.0 * (bad / sum.max(1e-9)).sqrt(), 20.0 * (rms(&out) / rms(&all)).log10());
+                }
+            }
+        }
     }
 
     #[test]

@@ -1089,7 +1089,8 @@ mod tests {
                     Ok(link(id, PIECE + 9))
                 }),
                 piece: Box::new(move |u, r| {
-                    std::thread::sleep(Duration::from_millis(40));
+                    // The second song ends last, so it is known which one replaces the other.
+                    std::thread::sleep(Duration::from_millis(if u.contains("bbb") { 120 } else { 40 }));
                     (w.piece)(u, r)
                 }),
                 ..web(0)
@@ -1109,9 +1110,14 @@ mod tests {
             found.sort_by_key(|f| f.to_lowercase().replace(" (", "~"));
             assert_eq!(found.iter().map(|f| f.to_lowercase()).collect::<Vec<_>>(), files.iter().map(|f| f.to_lowercase()).collect::<Vec<_>>());
             assert_eq!(asked.load(Relaxed), looked);
-            assert_eq!(p.read("Same.m4a"), sound(if how == Exists::Replace { "bbb" } else { "aaa" }, PIECE + 9));
             if how == Exists::Both {
-                assert_eq!(p.read("same (2).m4a"), sound("bbb", PIECE + 9));
+                // Either may start first and get the plain name; each is whole in its own file.
+                for (n, e) in &ends {
+                    let State::Done(f) = e else { panic!("{ends:?}") };
+                    assert_eq!(fs::read(f).unwrap(), sound(if *n == 1 { "aaa" } else { "bbb" }, PIECE + 9));
+                }
+            } else {
+                assert_eq!(p.read("Same.m4a"), sound(if how == Exists::Replace { "bbb" } else { "aaa" }, PIECE + 9));
             }
         }
     }

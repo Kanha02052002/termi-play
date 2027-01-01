@@ -53,6 +53,7 @@ fn answer(a: &mut App) {
                 a.hear(Event::Explore(None, Ok(fresh())));
                 a.hear(Event::Moods((0..30).map(|i| (format!("k{i}"), format!("Mood {i}"))).collect()));
             }
+            Cmd::Front(s, _) => a.hear(Event::Front(s, Ok(fresh()))),
             Cmd::Explore(Some(k)) => a.hear(Event::Explore(Some(k), Ok(fresh()))),
             Cmd::Lyrics(t) => {
                 let l = match t.secs % 4 {
@@ -125,7 +126,7 @@ fn nothing_breaks_or_moves_over_many_actions() {
 }
 
 fn many_actions(pics: bool, w: usize, h: usize) {
-    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungG/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]";
+    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungG/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}R";
     let mut a = app();
     let id = a.own.create("Road trip 夜");
     (0..9).for_each(|i| assert!(a.own.add(id, &t(if i % 2 == 0 { Service::Spotify } else { Service::YouTube }, i))));
@@ -817,7 +818,7 @@ fn show() {
         a.key(Key::Char('a'));
         a.hear(Event::Say(String::new(), false));
         (0..60).for_each(|_| pass(&mut a, 30.0));
-        for k in ["", "H", "]", "]", "]", "]", "]", "L"] {
+        for k in ["", "H", "]", "]", "]", "]", "]", "]", "]", "L"] {
             keys(&mut a, k);
             if k == "]" && a.mode == Mode::Page(Page::Playlists) {
                 a.open_list(0);
@@ -1190,4 +1191,62 @@ fn settings_change_with_the_arrows() {
     a.key(Key::Enter);
     assert!(a.bad && a.set.saving.name.contains("{title}"));
     assert!(a.cmds.contains(&Cmd::Save));
+}
+
+#[test]
+fn the_sides_fold_away_and_come_back() {
+    for (w, h) in [(209, 52), (120, 30), (100, 28)] {
+        let mut a = app();
+        a.resize(w, h);
+        answer(&mut a);
+        a.show_page(Page::Home);
+        let whole = a.slots();
+        a.key(Key::Char('1'));
+        a.key(Key::Char('{'));
+        assert!(a.focus == 1 && a.slots().iter().all(|s| s.0 != 0), "{w}");
+        a.key(Key::Char('}'));
+        assert_eq!(a.slots(), [(1, w)]);
+        let s = draw(&a, true);
+        sound(&s);
+        assert!(s.hits.iter().any(|h| h.act == Act::Page(Page::YouTube)), "the page names stay");
+        // The way back is always on the screen, and tab never lands on a side that isn't there.
+        for k in ['{', '}'] {
+            assert!(s.hits.iter().any(|h| h.y == 1 && h.act == Act::Key(Key::Char(k))));
+        }
+        a.key(Key::Tab);
+        assert_eq!(a.focus, 1);
+        // Going there opens it.
+        a.key(Key::Char('1'));
+        assert!(a.focus == 0 && !a.set.folded[0]);
+        a.key(Key::Char('3'));
+        a.key(Key::Char('2'));
+        assert_eq!(a.slots(), whole);
+    }
+}
+
+#[test]
+fn a_page_is_refreshed_without_going_blank() {
+    let mut a = app();
+    a.resize(160, 42);
+    a.show_page(Page::YouTube);
+    assert!(a.cmds.iter().any(|c| matches!(c, Cmd::Front(Service::YouTube, _))));
+    answer(&mut a);
+    let full = a.rows(1).len();
+    let s = draw(&a, true);
+    let button = s.hits.iter().find(|h| h.act == Act::Key(Key::Char('R'))).expect("a refresh button").act;
+    a.click(button, 0.0);
+    a.click(button, 0.0);
+    assert_eq!(a.cmds.iter().filter(|c| matches!(c, Cmd::Front(..))).count(), 1, "asked once");
+    assert_eq!(a.rows(1).len(), full, "the old rows stay");
+    a.hear(Event::Front(Service::YouTube, Err("No connection.".into())));
+    assert_eq!(a.rows(1).len(), full, "also when nothing new arrives");
+    a.cmds.clear();
+    // Another account gets another page.
+    a.hear(Event::Account(Service::YouTube, Account::In(String::new())));
+    assert!(a.cmds.iter().any(|c| matches!(c, Cmd::Front(Service::YouTube, _))));
+    // Spotify is only asked with an account.
+    a.cmds.clear();
+    a.show_page(Page::Spotify);
+    a.key(Key::Char('R'));
+    assert!(!a.cmds.iter().any(|c| matches!(c, Cmd::Front(..))) && !a.rows(1).is_empty());
 }

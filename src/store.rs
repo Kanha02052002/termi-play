@@ -28,6 +28,8 @@ pub struct Settings {
     /// full, calm or off
     pub effects: String,
     pub roomy: bool,
+    /// The left and right side, folded away.
+    pub folded: [bool; 2],
     pub volume: u16,
     /// False in settings from before the volume got its present curve, where 200 was far quieter.
     #[serde(default)]
@@ -50,7 +52,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: "Festival".into(), visualizer: "Bars".into(), effects: "full".into(), roomy: false, volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), youtube: None, saving: Default::default(), fade: 0, endless: true, skip: true, lyrics: true, folders: Vec::new() }
+        Settings { theme: "Festival".into(), visualizer: "Bars".into(), effects: "full".into(), roomy: false, folded: [false; 2], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), youtube: None, saving: Default::default(), fade: 0, endless: true, skip: true, lyrics: true, folders: Vec::new() }
     }
 }
 

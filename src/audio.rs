@@ -354,14 +354,15 @@ mod tests {
         assert!(f.push(a, &[0.5; 200]) && f.push(b, &[-0.5; 4000]) && o.fading());
         let mut d = Dsp::new(RATE);
         let (mut all, mut out) = (Vec::new(), [0.0; 200]);
-        for _ in 0..11 {
+        for _ in 0..14 {
             fill(&o.shared, &mut d, &mut out);
             all.extend(out);
         }
+        all.drain(..d.delay() * 2);
         assert!(all[0] > 0.49 && (all[1000]).abs() < 0.01 && (all[2100] + 0.5).abs() < 1e-3, "{} {} {}", all[0], all[1000], all[2100]);
         assert!(all.windows(3).all(|w| (w[2] - w[0]).abs() < 0.01), "a click");
         assert!(!o.fading() && !f.push(a, &[0.5; 2]) && !f.current(a));
-        assert_eq!(o.shared.played.load(Relaxed), 1100);
+        assert_eq!(o.shared.played.load(Relaxed), 1400);
         // A jump ends a fade at once.
         let c = o.start_over(0.0, 5.0);
         assert!(f.current(b));
@@ -389,15 +390,18 @@ mod tests {
         f.end(a);
         o.set_volume(100);
         let mut d = Dsp::new(RATE);
-        let mut out = [9.0; 12];
+        // The limiter's few milliseconds first.
+        let late = d.delay() * 2;
+        let mut out = vec![9.0; late + 12];
         fill(&o.shared, &mut d, &mut out);
+        let out = &mut out[late..];
         assert!((out[7] - 0.5).abs() < 1e-3 && out[8] == 0.0);
         assert!(o.finished());
         assert_eq!(o.shared.played.load(Relaxed), 4);
         o.set_paused(true);
         let b = o.start(0.0);
         f.push(b, &[0.5; 8]);
-        fill(&o.shared, &mut d, &mut out);
+        fill(&o.shared, &mut d, out);
         assert_eq!(out, [0.0; 12]);
     }
 

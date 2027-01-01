@@ -39,6 +39,32 @@ pub fn front() -> Result<Vec<Shelf>, String> {
     first(found, failed)
 }
 
+/// YouTube's own home page: with a login the mixes and suggestions made for that account, else what it shows everyone.
+pub fn home(login: Option<&youtube::Cookies>) -> Result<Vec<Shelf>, String> {
+    let mut v = youtube::ask("browse", json!({"browseId": "FEmusic_home"}), login)?;
+    let mut found = shelves(&v);
+    // More rows come a few at a time. What doesn't arrive is left out.
+    for _ in 0..3 {
+        let Some(next) = youtube::all(&v, "nextContinuationData").first().and_then(|c| c["continuation"].as_str()).map(String::from) else { break };
+        if found.len() >= SHELVES || next.len() > 4000 {
+            break;
+        }
+        let Ok(more) = youtube::ask("browse", json!({"continuation": next}), login) else { break };
+        let rows = shelves(&more);
+        if rows.is_empty() {
+            break;
+        }
+        found.extend(rows);
+        v = more;
+    }
+    if found.len() < 4 && let Ok(more) = front() {
+        found.extend(more);
+    }
+    let mut seen = HashSet::new();
+    found.retain(|s| seen.insert(s.name.clone()));
+    first(found, None)
+}
+
 /// Moods and genres: the name, and the key that `mood` takes.
 pub fn moods() -> Result<Vec<(String, String)>, String> {
     mood_names(&browse(json!({"browseId": MOODS_PAGE}))?)
@@ -294,5 +320,14 @@ mod tests {
         let found = similar(&track(Service::YouTube, "dQw4w9WgXcQ")).unwrap();
         println!("{} songs", found.len());
         assert!(found.len() > 10 && found.iter().all(|t| &*t.id != "dQw4w9WgXcQ" && !t.title.is_empty()));
+    }
+
+    /// Asks YouTube: cargo test real_home -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_home() {
+        for s in home(None).unwrap() {
+            println!("{}: {}", s.name, s.items.len());
+        }
     }
 }

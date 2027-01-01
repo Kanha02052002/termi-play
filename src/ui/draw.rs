@@ -15,6 +15,9 @@ use crate::queue::Repeat;
 const TAB: [super::theme::Role; 3] = [H4, H2, H6];
 const HZ: [&str; 10] = ["31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz"];
 
+/// Cells for the buttons, the time, shuffle and repeat in the middle of the player.
+const MID: usize = 32;
+
 struct Draw<'a> {
     a: &'a App,
     s: Screen,
@@ -180,6 +183,22 @@ impl Draw<'_> {
             }
             x += w + 1;
         }
+        // The sides fold away and open here, always at the same place.
+        if self.a.w < 84 || self.a.wide {
+            return;
+        }
+        for p in [0, 2] {
+            let shut = self.a.set.folded[p / 2];
+            let name = if shut { ["Queue", "", "Lyrics"][p] } else { "" };
+            let pen = self.th.pen(if shut { TAB[p] } else { Dim });
+            let (icon, word) = if (p == 0) == shut { (Icon::Right, ">") } else { (Icon::Left, "<") };
+            let n = 4 + if shut { name.len() + 1 } else { 0 };
+            let x = if p == 0 { 0 } else { self.a.w - n };
+            self.s.clear(x, y, n);
+            self.icon(if p == 0 { 1 } else { self.a.w - 3 }, y, icon, word, pen.bold());
+            self.s.text(if p == 0 { 4 } else { x + 1 }, y, name.len(), name, pen);
+            self.s.hit(x, y, n, Act::Key(Key::Char(if p == 0 { '{' } else { '}' })));
+        }
     }
 
     fn name_of(&self, p: usize) -> String {
@@ -209,14 +228,19 @@ impl Draw<'_> {
             _ => "",
         };
         // The pages side by side, where there is room for their names.
-        if let (1, Mode::Page(open), true) = (p, a.mode, slots.len() > 1) {
-            let long = PAGES.iter().map(|q| q.1.len() + 2).sum::<usize>() + 1 < w;
+        if let (1, Mode::Page(open), true) = (p, a.mode, a.w >= 84) {
+            // In less room the services show their logos, and then the longest names get shorter.
+            let wide = |name: &str, short: &str, k: usize| 2 + if k == 2 || (k == 1 && short.len() == 2) { short.len() } else { name.len() };
+            let k = (0..2).find(|k| PAGES.iter().map(|q| wide(q.1, q.2, *k)).sum::<usize>() + 1 < w).unwrap_or(2);
             let mut at = x + 1;
             for (q, name, short) in PAGES {
-                let t = format!(" {} ", if long { name } else { short });
+                let t = format!(" {} ", if wide(name, short, k) == short.len() + 2 { short } else { name });
                 let on = q == open;
                 let pen = if !on { th.pen(Dim).on(bg) } else if a.focus != 1 { th.pen(H2).on(bg).bold() } else if th.quiet { th.pen(Accent).on(bg).bold() } else { th.chip(H2) };
                 let n = self.s.text(at, y, (x + w).saturating_sub(at), &t, pen);
+                if let (true, Some(s), true) = (k > 0, q.service(), self.s.pics) {
+                    self.s.pic(at + 1, y, 2, 1, Pic::Logo(s), pen);
+                }
                 self.s.hit(at, y, n, Act::Page(q));
                 at += n;
             }
@@ -229,7 +253,7 @@ impl Draw<'_> {
             let s = self.s.right(s - 1, y, "esc", th.pen(Accent).on(bg).bold());
             self.s.hit(s - 1, y, e - s + 1, Act::Key(Key::Esc));
         }
-        if p == 1 && a.mode == Mode::List && slots.len() > 1 {
+        if p == 1 && a.mode == Mode::List && a.w >= 84 {
             let n = a.list.tracks.len();
             self.s.right(x + w - 12, y, &format!("{n} song{}", if n == 1 { "" } else { "s" }), th.pen(Dim).on(bg));
         }
@@ -240,7 +264,8 @@ impl Draw<'_> {
         }
         // Where panes share a place, their names sit side by side.
         let tabs: &[usize] = match slots.len() {
-            3 => &[0, 1, 2][p..=p],
+            _ if a.w >= 120 => &[0, 1, 2][p..=p],
+            1 if a.w >= 84 => &[1],
             2 if p == 1 => &[1],
             2 => &[0, 2],
             _ => &[0, 1, 2],
@@ -447,6 +472,10 @@ impl Draw<'_> {
                     self.icon(u, y, Icon::Up, "up", th.pen(Accent).on(bg));
                     self.s.hit(d, y, s - d - 1, Act::Move(1));
                     self.s.hit(u, y, d - u - 1, Act::Move(-1));
+                } else if n == "refresh" {
+                    let s = self.s.right(end, y, n, th.pen(Accent).on(bg));
+                    let s = self.s.right(s - 1, y, "R", th.pen(Accent).on(bg).bold());
+                    self.s.hit(s, y, end - s, Act::Key(Key::Char('R')));
                 } else {
                     self.s.right(end, y, n, th.pen(Dim).on(bg));
                 }
@@ -673,7 +702,7 @@ impl Draw<'_> {
         let note = |on: bool, yes: &'static str, no: &'static str| if on { yes } else { no };
         let about = match e {
             EqRow::Headroom => note(q.headroom, "lowers the level a little so boosts don't distort", "boosts keep their full level"),
-            EqRow::Limiter => note(q.limiter, "catches peaks above the maximum", "loud parts may distort"),
+            EqRow::Limiter => note(q.limiter, "keeps loud parts clean", "louder, but loud parts break up"),
             _ => "",
         };
         match e {
@@ -771,7 +800,7 @@ impl Draw<'_> {
                 self.s.text(at, y, room.saturating_sub(16), KINDS[k].2, ink(Dim));
             }
             SurRow::Map => {
-                let bottom = a.h.saturating_sub(4 + a.player_rows());
+                let bottom = a.player_top();
                 let (w, h) = (room.min(64), MAP.min(bottom.saturating_sub(y)));
                 let at = places(q, a.room_clock);
                 let dots: Vec<(f32, f32, &str, bool, bool)> = (0..SPOTS.len()).map(|n| (at[n].0, at[n].1, SPOTS[n], n == a.spot, q.kind == Kind::Room && q.spots[n].motion != Motion::Still)).collect();
@@ -812,7 +841,7 @@ impl Draw<'_> {
         let a = self.a;
         let th = self.th.clone();
         let (w, p) = (a.w, a.player_rows());
-        let y = a.h - 4 - p;
+        let y = a.player_top();
         let secs = a.now().map_or(0, |t| t.secs);
         let f = if secs > 0 { (a.shown / secs as f64).clamp(0.0, 1.0) as f32 } else { 0.0 };
         let full = f * w as f32;
@@ -838,6 +867,7 @@ impl Draw<'_> {
 
         let top = y + 1;
         let (rows, cw) = if p == 5 { (4, 8) } else { (3, 6) };
+        let w = if a.trio() { self.zones().0 } else { w };
         let find = Act::Key(Key::Char('w'));
         match a.now() {
             Some(t) => {
@@ -870,62 +900,91 @@ impl Draw<'_> {
                 self.s.text(cw + 4, top + 1, w - cw - 6, "Press / to find a song.", th.pen(Dim));
             }
         }
-        self.controls(cw + 4, top + if p == 5 { 3 } else { 2 }, secs);
+        if a.trio() {
+            let (_, mid, side) = self.zones();
+            self.upcoming(cw + 4, top + 2, w);
+            let n = self.buttons(0, top, true) - 1;
+            self.buttons(mid + (MID - n) / 2, top, false);
+            self.time(mid + (MID - 13) / 2, top + 1, secs);
+            self.modes(mid, top + 2, MID, 4);
+            self.sound(side, top, a.w - 2);
+        } else {
+            self.controls(cw + 4, top + if p == 5 { 3 } else { 2 }, secs);
+        }
     }
 
-    fn controls(&mut self, x: usize, y: usize, secs: u32) {
+    /// Where the song ends, the buttons start, and the sound starts.
+    fn zones(&self) -> (usize, usize, usize) {
+        let w = self.a.w;
+        let side = w - 2 - if w >= 180 { 38 } else { 28 };
+        // In the middle of the screen, unless the song needs the room.
+        let mid = (w.saturating_sub(MID) / 2).max(56).min(side - 3 - MID);
+        (mid - 3, mid, side)
+    }
+
+    /// Previous, play, next. Returns where they end; `dry` only measures.
+    fn buttons(&mut self, mut x: usize, y: usize, dry: bool) -> usize {
         let a = self.a;
-        let th = self.th.clone();
-        let w = a.w - 1;
-        let gap = if w >= 150 { 4 } else { 2 };
         let playing = !a.paused && a.now().is_some();
-        let mut x = x;
         for (i, word, act, role) in [(Icon::Previous, "prev", 'p', H5), if playing { (Icon::Pause, "pause", ' ', H3) } else { (Icon::Play, "play", ' ', H2) }, (Icon::Next, "next", 'n', H5)] {
-            let pen = th.chip(role);
+            let pen = self.th.chip(role);
             let n = if self.s.pics { 4 } else { 7 };
-            self.s.fill(x, y, n, ' ', pen);
-            self.icon(x + 1, y, i, word, pen);
-            self.s.hit(x, y, n, Act::Key(Key::Char(act)));
+            if !dry {
+                self.s.fill(x, y, n, ' ', pen);
+                self.icon(x + 1, y, i, word, pen);
+                self.s.hit(x, y, n, Act::Key(Key::Char(act)));
+            }
             x += n + 1;
         }
-        x += gap - 1;
-        // Minutes only, in a space that fits the longest mixes, so the controls after it never move.
+        x
+    }
+
+    /// Minutes only, in a space that fits the longest mixes, so nothing beside it ever moves.
+    fn time(&mut self, x: usize, y: usize, secs: u32) {
         let time = |s: u32| format!("{}:{:02}", s / 60, s % 60);
         let total = time(secs);
-        self.s.text(x, y, w - x, &format!("{:>n$} / {total}", time(a.at as u32), n = total.len()), th.pen(Fg));
-        x += 13 + gap;
+        let t = format!("{:>n$} / {total}", time(self.a.at as u32), n = total.len());
+        let x = if self.a.trio() { x + 13usize.saturating_sub(t.len()) / 2 } else { x };
+        self.s.text(x, y, (self.a.w - 1).saturating_sub(x), &t, self.th.pen(Fg));
+    }
 
+    /// Shuffle and repeat. Returns where they end.
+    fn modes(&mut self, mut x: usize, y: usize, room: usize, gap: usize) -> usize {
+        let a = self.a;
+        let end = x + room;
         let shuffle = a.queue.shuffle;
         let (rep, icon) = match a.queue.repeat {
             Repeat::Off => ("repeat off ", Icon::Repeat),
             Repeat::Song => ("repeat song", Icon::RepeatOne),
             Repeat::List => ("repeat list", Icon::Repeat),
         };
+        if a.trio() && !self.s.pics {
+            x += 3;
+        }
         for (on, icon, text, k) in [(shuffle, Icon::Shuffle, if shuffle { "shuffle on " } else { "shuffle off" }, 's'), (rep != "repeat off ", icon, rep, 'r')] {
-            let pen = if on { th.pen(Accent).bold() } else { th.pen(Dim) };
+            let pen = if on { self.th.pen(Accent).bold() } else { self.th.pen(Dim) };
             let from = x;
             if self.s.pics {
                 self.s.pic(x, y, 2, 1, Pic::Icon(icon), pen);
                 x += 3;
             }
-            x += self.s.text(x, y, w.saturating_sub(x), text, pen);
+            x += self.s.text(x, y, end.saturating_sub(x), text, pen);
             self.s.hit(from, y, x - from, Act::Key(Key::Char(k)));
             x += gap;
         }
+        x
+    }
 
-        // Volume: with a slider when there is room for it.
-        let word = if self.s.pics { 3 } else { 4 };
-        let cells = if w >= 150 { 20 } else { 10 };
+    /// The speaker, a slider of so many cells, and the number. Returns where it ends.
+    fn volume(&mut self, mut x: usize, y: usize, word: usize, cells: usize) -> usize {
+        let a = self.a;
+        let th = self.th.clone();
         let loud = a.muted || a.set.volume > 100;
-        let long = x + word + cells + 6 <= w;
-        if x + word + 5 > w {
-            return;
-        }
         let pen = th.pen(if loud { Warn } else { H4 });
         self.icon(x, y, if a.muted { Icon::Muted } else { Icon::Volume }, "vol", pen);
         self.s.hit(x, y, word, Act::Key(Key::Char('m')));
         x += word;
-        if long {
+        if cells > 0 {
             let share = (a.vol / MAX_VOLUME as f32).clamp(0.0, 1.0);
             let full = (share * cells as f32).round() as usize;
             let dots = (share * (cells * a.dots) as f32).round() as usize;
@@ -948,7 +1007,42 @@ impl Draw<'_> {
         }
         let pct = if a.muted { "mute".into() } else { format!("{}%", a.set.volume) };
         self.s.right(x + 4, y, &pct, th.pen(if loud { Warn } else { Fg }));
-        x += 4 + gap;
+        x + 4
+    }
+
+    /// Volume, equalizer and surround under each other, from `x` to `end`.
+    fn sound(&mut self, x: usize, y: usize, end: usize) {
+        let a = self.a;
+        let word = if self.s.pics { 3 } else { 4 };
+        self.volume(x, y, word, end - x - word - 5);
+        let (k, on) = (a.set.surround.kind, a.set.equalizer.on);
+        let name = KINDS.iter().find(|q| q.0 == k).map_or("", |q| q.1);
+        for (i, (what, value, on, role, key)) in [("equalizer", if on { a.set.equalizer.preset.as_str() } else { "off" }, on, H2, 'E'), ("surround", if k == Kind::Off { "off" } else { name }, k != Kind::Off, H5, 'S')].into_iter().enumerate() {
+            let y = y + 1 + i;
+            self.s.text(x, y, 9, what, self.th.pen(Dim));
+            self.s.right(end, y, &cut(value, end - x - 11), if on { self.th.pen(role).bold() } else { self.th.pen(Dim) });
+            self.s.hit(x, y, end - x, Act::Key(Key::Char(key)));
+        }
+    }
+
+    fn controls(&mut self, x: usize, y: usize, secs: u32) {
+        let a = self.a;
+        let th = self.th.clone();
+        let w = a.w - 1;
+        let gap = if w >= 150 { 4 } else { 2 };
+        let mut x = self.buttons(x, y, false) + gap - 1;
+        self.time(x, y, secs);
+        x = self.modes(x + 13 + gap, y, w.saturating_sub(x + 13 + gap), gap);
+
+        // Volume: with a slider when there is room for it.
+        let word = if self.s.pics { 3 } else { 4 };
+        let cells = if w >= 150 { 20 } else { 10 };
+        let long = x + word + cells + 6 <= w;
+        if x + word + 5 > w {
+            return;
+        }
+        x = self.volume(x, y, word, if long { cells } else { 0 });
+        x += gap;
         if x + 23 <= w {
             let on = a.set.equalizer.on;
             self.s.text(x, y, 9, "equalizer", th.pen(Dim));
@@ -965,54 +1059,68 @@ impl Draw<'_> {
         }
     }
 
-    // ---- the last three lines ----
+    // ---- the last lines ----
 
     fn bottom(&mut self) {
         let a = self.a;
         let th = self.th.clone();
         let w = a.w;
-        let y = a.h - 3;
+        let y = a.h - 2;
+        if !a.trio() {
+            self.upcoming(2, y - 1, w - 2);
+        }
+        if let (true, Some(t)) = (a.msg.is_empty(), &a.work) {
+            self.s.text(2, y, w - 14, t, th.pen(H4).bold());
+            let e = self.s.right(w - 2, y, "to stop", th.pen(Dim));
+            self.s.text(e - 2, y, 1, "O", th.pen(Accent).bold());
+            self.s.hit(e - 3, y, 11, Act::Key(Key::Char('O')));
+        } else if let (true, 1, Some(Row::Set(r))) = (a.msg.is_empty(), a.focus, a.rows(1).get(a.sel[1])) {
+            let (name, _, about) = a.setting(*r);
+            self.s.text(2, y, w - 4, &if about.is_empty() { name.to_string() } else { format!("{name}: {about}") }, th.pen(Dim));
+        } else if a.msg.is_empty() {
+            self.s.fill(0, y, w, '─', th.pen(Line));
+        } else {
+            self.s.text(2, y, w - 4, &a.msg, th.pen(if a.bad { Warn } else { Fg }).bold());
+            let out = if a.bad { 1.0 } else { 1.0 - a.ease(a.msg_at + 5650.0, 350.0) };
+            self.s.fade(0, y, w, a.ease(a.msg_at, 250.0).min(out));
+        }
+        self.hints(y + 1);
+    }
+
+    /// The song that is being started, or the one that comes next.
+    fn upcoming(&mut self, x: usize, y: usize, end: usize) {
+        let a = self.a;
+        let th = self.th.clone();
+        let trio = a.trio();
         let song = |d: &mut Self, t: &Track, word: &str, pen: Pen, room: usize| {
-            d.s.text(2, y, 9, word, pen);
-            d.logo(12, y, t.service, th.get(Bg));
-            let n = d.s.text(16, y, room.saturating_sub(16) * 2 / 3, &t.title, th.pen(Fg));
-            d.s.text(18 + n, y, room.saturating_sub(18 + n), &t.artist, th.pen(Dim));
+            d.s.text(x, y, 9, word, pen);
+            let x = x + if trio { word.len() + 1 } else { 10 };
+            d.logo(x, y, t.service, th.get(Bg));
+            let (x, gap) = (x + if trio { 3 } else { 4 }, 2);
+            let room = room.saturating_sub(x);
+            let n = d.s.text(x, y, if trio { room } else { room * 2 / 3 }, &t.title, th.pen(Fg));
+            d.s.text(x + n + gap, y, room.saturating_sub(n + gap), &t.artist, th.pen(Dim));
         };
         if let Some(p) = &a.pending {
-            let s = self.s.right(w - 2, y, "cancel", th.pen(Accent).bold());
+            let s = self.s.right(end, y, "cancel", th.pen(Accent).bold());
             self.s.hit(s - 1, y, 8, Act::Cancel);
+            let secs = ((a.t - p.since) / 1000.0) as u32;
             let what = if p.hold { "will start paused" } else if p.track.service == Service::YouTube || !a.spotify_in() { "finding the audio" } else { "loading" };
-            let s = self.s.right(s - 2, y, &format!("{what} {:>2} s", ((a.t - p.since) / 1000.0) as u32), th.pen(Dim));
+            let s = self.s.right(s - 2, y, &if trio && end < x + 60 { format!("{secs:>2} s") } else { format!("{what} {secs:>2} s") }, th.pen(Dim));
             song(self, &p.track, "Starting", th.pen(Accent), s - 2);
         } else if a.queue.repeat == Repeat::Song && a.now().is_some() {
-            song(self, a.now().unwrap(), "Again", th.pen(Dim), w - 2);
+            song(self, a.now().unwrap(), "Again", th.pen(Dim), end);
         } else if let Some(n) = a.next_up() {
             let state = match &a.prep {
                 Some((t, Ready::Yes)) if *t == n.track => "ready",
                 Some((t, Ready::Working)) if *t == n.track => "getting ready",
                 _ => "",
             };
-            self.s.right(w - 2, y, state, th.pen(if state == "ready" { H3 } else { Dim }));
-            song(self, &n.track, "Next", th.pen(Dim), w - 17);
+            self.s.right(end, y, state, th.pen(if state == "ready" { H3 } else { Dim }));
+            song(self, &n.track, "Next", th.pen(Dim), end - if trio && state.is_empty() { 0 } else { 15 });
         } else {
-            self.s.text(2, y, w - 4, "Nothing is queued after this.", th.pen(Dim));
+            self.s.text(x, y, end - x, "Nothing is queued after this.", th.pen(Dim));
         }
-        if let (true, Some(t)) = (a.msg.is_empty(), &a.work) {
-            self.s.text(2, y + 1, w - 14, t, th.pen(H4).bold());
-            let e = self.s.right(w - 2, y + 1, "to stop", th.pen(Dim));
-            self.s.text(e - 2, y + 1, 1, "O", th.pen(Accent).bold());
-            self.s.hit(e - 3, y + 1, 11, Act::Key(Key::Char('O')));
-        } else if let (true, 1, Some(Row::Set(r))) = (a.msg.is_empty(), a.focus, a.rows(1).get(a.sel[1])) {
-            let (name, _, about) = a.setting(*r);
-            self.s.text(2, y + 1, w - 4, &if about.is_empty() { name.to_string() } else { format!("{name}: {about}") }, th.pen(Dim));
-        } else if a.msg.is_empty() {
-            self.s.fill(0, y + 1, w, '─', th.pen(Line));
-        } else {
-            self.s.text(2, y + 1, w - 4, &a.msg, th.pen(if a.bad { Warn } else { Fg }).bold());
-            let out = if a.bad { 1.0 } else { 1.0 - a.ease(a.msg_at + 5650.0, 350.0) };
-            self.s.fade(0, y + 1, w, a.ease(a.msg_at, 250.0).min(out));
-        }
-        self.hints(y + 2);
     }
 
     fn hints(&mut self, y: usize) {

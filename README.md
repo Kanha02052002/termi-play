@@ -51,8 +51,10 @@ Press `i` to sign in to either.
 | Part | What is in it |
 | --- | --- |
 | Left (`1`) | The queue: songs you added, then the rest of the list. |
-| Middle (`2`) | The pages Home, Playlists, Explore, This PC, Played and Settings. `[` and `]` go from page to page, `H` goes Home, `esc` goes back. |
+| Middle (`2`) | The pages Home, Playlists, Explore, YouTube, Spotify, This PC, Played and Settings. `R` or the refresh button gets a page again. `[` and `]` go from page to page, `H` goes Home, `esc` goes back. |
 | Right (`3`) | The visualizer, and the lyrics below it. `L` shows the lyrics in the middle; click a line to go to that moment. |
+
+**More room:** `{` folds the left side away and `}` the right side; the arrows at both ends of the top line do the same.
 
 **Drag and drop:** drag a song onto the queue to add it, within the queue to move it, or onto one of your own playlists. Drop music files, folders or playlist files from Explorer on the window to open them.
 
@@ -132,7 +134,7 @@ Press `o` on a song to put it into a playlist, and `O` to rename, export, import
 
 ## Volume
 
-The volume goes up to 200%, on the same curve as VLC. 100% is the sound as recorded, and 200% is much louder.
+The volume goes up to 200%. 100% is the sound as recorded. Above that, a limiter keeps loud parts from breaking up. Turn the limiter off in the equalizer (`E`) for the loudest sound, as in VLC; loud parts then distort.
 
 ## More keys
 

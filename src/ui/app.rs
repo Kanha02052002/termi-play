@@ -93,6 +93,8 @@ impl ListId {
 /// Something the rest of the program should do.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Cmd {
+    /// A service's own home page; the songs are for what goes with them.
+    Front(Service, Vec<Track>),
     /// Get this song ready and play it from `at`. `Started` or `Failed` answers.
     Start(Track, f64),
     Cancel,
@@ -175,6 +177,8 @@ pub enum Event {
     /// The service ended this link.
     LinkEnded(Service),
     Explore(Option<String>, Result<Vec<explore::Shelf>, String>),
+    /// A service's own home page.
+    Front(Service, Result<Vec<explore::Shelf>, String>),
     Moods(Vec<(String, String)>),
     Lyrics(Track, Result<Lyrics, String>),
     Parts(Track, Vec<Part>),
@@ -195,13 +199,26 @@ pub enum Page {
     Home,
     Playlists,
     Explore,
+    YouTube,
+    Spotify,
     Pc,
     Played,
     Settings,
 }
 
+impl Page {
+    /// The service whose own home page this is.
+    pub fn service(self) -> Option<Service> {
+        match self {
+            Page::YouTube => Some(Service::YouTube),
+            Page::Spotify => Some(Service::Spotify),
+            _ => None,
+        }
+    }
+}
+
 /// Every page with its name, and a short one for narrow windows.
-pub const PAGES: [(Page, &str, &str); 6] = [(Page::Home, "Home", "Home"), (Page::Playlists, "Playlists", "Lists"), (Page::Explore, "Explore", "Explore"), (Page::Pc, "This PC", "PC"), (Page::Played, "Played", "Played"), (Page::Settings, "Settings", "Settings")];
+pub const PAGES: [(Page, &str, &str); 8] = [(Page::Home, "Home", "Home"), (Page::Playlists, "Playlists", "Lists"), (Page::Explore, "Explore", "New"), (Page::YouTube, "YouTube", "YT"), (Page::Spotify, "Spotify", "SP"), (Page::Pc, "This PC", "PC"), (Page::Played, "Played", "Past"), (Page::Settings, "Settings", "Settings")];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum SetRow {
@@ -571,9 +588,13 @@ pub struct App {
     // ---- pages, lyrics, downloads ----
     /// The page that lists and searches go back to, and where the cursor was on each.
     pub page: Page,
-    spots: [(usize, usize); 6],
+    spots: [(usize, usize); 8],
     pub explore: Option<Result<Vec<explore::Shelf>, String>>,
-    exploring: bool,
+    /// The services' own home pages: Spotify's, YouTube's.
+    pub homes: [Option<Result<Vec<explore::Shelf>, String>>; 2],
+    /// Being asked for now.
+    pub homing: [bool; 2],
+    pub exploring: bool,
     moods: Vec<(String, String)>,
     /// The open mood, and its lists when they are here.
     mood: Option<(usize, Option<Result<Vec<explore::Shelf>, String>>)>,
@@ -718,8 +739,10 @@ impl App {
             clicked: (-9999.0, None),
             quit: false,
             page: Page::Home,
-            spots: [(0, 0); 6],
+            spots: [(0, 0); 8],
             explore: None,
+            homes: [None, None],
+            homing: [false; 2],
             moods: Vec::new(),
             exploring: false,
             mood: None,
@@ -847,19 +870,53 @@ impl App {
         let w = self.w;
         if w >= 120 {
             let (l, r) = if w >= 200 { (42, 60) } else if w >= 160 { (36, 46) } else { (31, 32) };
-            return vec![(0, l), (1, w - l - r - 2), (2, r)];
+            let (l, r) = (if self.shut(0) { 0 } else { l + 1 }, if self.shut(2) { 0 } else { r + 1 });
+            let mut o = vec![(0, l.max(1) - 1), (1, w - l - r), (2, r.max(1) - 1)];
+            o.retain(|s| s.1 > 0);
+            return o;
         }
-        if w >= 84 { vec![(if self.focus == 0 || self.carry.as_ref().is_some_and(|c| c.moved) { 0 } else { 2 }, 36), (1, w - 37)] } else { vec![(self.focus, w)] }
+        if w < 84 {
+            return vec![(self.focus, w)];
+        }
+        let side = if self.focus == 0 || self.carry.as_ref().is_some_and(|c| c.moved) { 0 } else { 2 };
+        match [side, 2 - side].into_iter().find(|p| !self.shut(*p)) {
+            Some(p) => vec![(p, 36), (1, w - 37)],
+            None => vec![(1, w)],
+        }
+    }
+    /// A side that is folded away. A held song opens the queue, so it can be dropped there.
+    pub fn shut(&self, p: usize) -> bool {
+        p != 1 && self.w >= 84 && self.set.folded[p / 2] && !(p == 0 && self.carry.as_ref().is_some_and(|c| c.moved))
+    }
+    /// Fold the left (0) or right (2) side away, or open it again.
+    pub fn fold(&mut self, p: usize) {
+        if self.w < 84 {
+            return self.say("The sides can be folded in a wider window.");
+        }
+        self.set.folded[p / 2] = !self.set.folded[p / 2];
+        if self.shut(self.focus) {
+            self.go(1);
+        }
+        self.turn();
+        self.cmds.push(Cmd::Save);
     }
     pub fn width_of(&self, p: usize) -> usize {
         self.slots().iter().find(|s| s.0 == p).map_or(if self.w >= 84 { 36 } else { self.w }, |s| s.1)
     }
     /// Rows of the player block: more air when there is room.
     pub fn player_rows(&self) -> usize {
-        if self.h >= 30 { 5 } else { 3 }
+        if self.trio() { 4 } else if self.h >= 30 { 5 } else { 3 }
+    }
+    /// Room for three groups side by side in the player: the song, the buttons, the sound.
+    pub fn trio(&self) -> bool {
+        self.w >= 120
+    }
+    /// Where the player block starts: the line of the song's progress.
+    pub fn player_top(&self) -> usize {
+        self.h - self.player_rows() - if self.trio() { 2 } else { 4 }
     }
     pub fn body(&self) -> usize {
-        self.h - 6 - self.player_rows()
+        self.player_top() - 2
     }
     pub fn stage_rows(&self) -> usize {
         if self.w < 84 { 0 } else if self.body() >= 18 { self.body() * 42 / 100 } else { 5 }
@@ -1668,6 +1725,11 @@ impl App {
         if self.focus != p {
             self.line_at = self.t;
         }
+        // A side that is folded away opens when it is wanted.
+        if self.shut(p) {
+            self.set.folded[p / 2] = false;
+            self.cmds.push(Cmd::Save);
+        }
         self.focus = p;
         self.typing = Typing::No;
     }
@@ -1791,6 +1853,19 @@ impl App {
         self.fix(1);
         if matches!(p, Page::Home | Page::Explore) && self.explore.is_none() && !std::mem::replace(&mut self.exploring, true) {
             self.cmds.push(Cmd::Explore(None));
+        }
+        if let Some(s) = p.service().filter(|s| self.homes[slot(*s)].is_none()) {
+            self.ask_front(s);
+        }
+    }
+
+    /// Ask a service for its home page, unless that is going on.
+    pub(super) fn ask_front(&mut self, s: Service) {
+        // Spotify only shows its pages to an account.
+        if (s == Service::YouTube || self.spotify_in()) && !std::mem::replace(&mut self.homing[slot(s)], true) {
+            // A few songs to start from.
+            let from = self.recent.iter().filter(|t| t.service == s).take(3).cloned().collect();
+            self.cmds.push(Cmd::Front(s, from));
         }
     }
 
@@ -2501,8 +2576,11 @@ impl App {
             Key::PageDown => self.page(p, true),
             Key::Home | Key::Char('g') => self.step(p, isize::MIN / 2),
             Key::End | Key::Char('G') => self.step(p, isize::MAX / 2),
-            Key::Tab => self.go((p + 1) % 3),
-            Key::BackTab => self.go((p + 2) % 3),
+            Key::Tab => self.go((1..3).map(|i| (p + i) % 3).find(|q| !self.shut(*q)).unwrap_or(1)),
+            Key::BackTab => self.go((1..3).map(|i| (p + 3 - i) % 3).find(|q| !self.shut(*q)).unwrap_or(1)),
+            Key::Char('R') => self.renew(),
+            Key::Char('{') => self.fold(0),
+            Key::Char('}') => self.fold(2),
             Key::Enter => self.activate(p),
             Key::Esc => self.back(),
             Key::Char(c @ '1'..='3') => {
@@ -2809,7 +2887,7 @@ impl App {
         if self.small() {
             return;
         }
-        if y >= self.h - 4 - self.player_rows() {
+        if y >= self.player_top() {
             return self.volume(self.set.volume as i32 + if down { -5 } else { 5 });
         }
         if self.wide {
@@ -3000,7 +3078,16 @@ impl App {
                     }
                     _ => {}
                 }
+                let was = matches!(self.accounts[slot(s)], Account::In(_));
                 self.accounts[slot(s)] = a;
+                // Another account, another home page.
+                if was != matches!(self.accounts[slot(s)], Account::In(_)) && s != Service::Local {
+                    self.homes[slot(s)] = None;
+                    self.homing[slot(s)] = false;
+                    if matches!(self.mode, Mode::Page(p) if p.service() == Some(s)) {
+                        self.ask_front(s);
+                    }
+                }
                 (0..3).for_each(|p| self.fix(p));
             }
             Event::Cover(t, id) => {
@@ -3296,6 +3383,8 @@ const HELP_A: &[(&str, &str)] = &[
     ("w", "go to the playing song"),
     ("1  2  3", "queue, browse, lyrics"),
     ("[  ]  H", "page before, next page, Home"),
+    ("R", "refresh this page"),
+    ("{  }", "fold the left or right side"),
     ("tab, arrows", "move between panes and rows"),
     ("page up, down", "move a page"),
     ("g  G", "first row, last row"),

@@ -41,14 +41,96 @@ impl App {
     // ---- rows ----
 
     pub(super) fn page_rows(&self, p: Page) -> Vec<Row<'_>> {
-        match p {
+        let mut o = match p {
             Page::Home => self.home_rows(),
             Page::Playlists => self.library_rows(),
             Page::Explore => self.explore_rows(),
+            Page::YouTube => self.service_rows(Service::YouTube),
+            Page::Spotify => self.service_rows(Service::Spotify),
             Page::Pc => self.pc_rows(),
             Page::Played => self.played_rows(),
             Page::Settings => self.set_rows(),
+        };
+        // The refresh button sits on the first heading of a page that can change.
+        if self.can_renew(p) && let Some(Row::Head(_, n)) = o.iter_mut().find(|r| matches!(r, Row::Head(_, n) if n.is_empty())) {
+            *n = if self.renewing(p) { "refreshing" } else { "refresh" }.into();
         }
+        o
+    }
+
+    fn can_renew(&self, p: Page) -> bool {
+        matches!(p, Page::Home | Page::Explore | Page::YouTube | Page::Pc) || (p == Page::Spotify && self.spotify_in())
+    }
+
+    fn renewing(&self, p: Page) -> bool {
+        match p {
+            Page::Home => self.exploring,
+            Page::Explore => if let Some((_, v)) = &self.mood { v.is_none() } else { self.exploring },
+            _ => p.service().is_some_and(|s| self.homing[slot(s)]),
+        }
+    }
+
+    /// Get the page again. What is there stays until the new one has arrived.
+    pub(super) fn renew(&mut self) {
+        let Mode::Page(p) = self.mode else { return self.say("Only Home, Explore, YouTube, Spotify and This PC can be refreshed.") };
+        if !self.can_renew(p) {
+            return self.say(if p == Page::Spotify { "Connect Spotify first: press i." } else { "This page is always up to date." });
+        }
+        if self.renewing(p) {
+            return;
+        }
+        match p {
+            Page::Pc => self.page_job(Job::Rescan),
+            Page::Explore if self.mood.is_some() => self.page_job(Job::Again),
+            Page::Home | Page::Explore => {
+                self.exploring = true;
+                self.cmds.push(Cmd::Explore(None));
+            }
+            _ => _ = p.service().map(|s| self.ask_front(s)),
+        }
+    }
+
+    /// A service's own home page.
+    fn service_rows(&self, s: Service) -> Vec<Row<'_>> {
+        let head = |t: &str| Row::Head(t.into(), String::new());
+        let on = matches!(self.accounts[slot(s)], Account::In(_));
+        let mut o = Vec::new();
+        if !on {
+            o.push(head(if s == Service::YouTube { "YOUTUBE" } else { "SPOTIFY" }));
+            o.push(Row::Do(Job::Press('i'), if s == Service::YouTube { "Sign in for your own mixes and suggestions" } else { "Connect Spotify (needs Premium)" }.into(), Some(s)));
+            if s == Service::Spotify {
+                o.push(Row::Note("Then your liked songs, mixes and playlists are here. Without it, Spotify links play from YouTube.".into()));
+            }
+            o.push(Row::Blank);
+        }
+        match &self.homes[slot(s)] {
+            None if s == Service::YouTube || on => o.extend([head(if on { s.name() } else { "FOR EVERYONE" }), Row::Note(format!("Getting this from {}...", s.name())), Row::Blank]),
+            None => {}
+            Some(Err(e)) => o.extend([head("NOT HERE YET"), Row::Warn(e.clone()), Row::Do(Job::Again, "Try again".into(), None), Row::Blank]),
+            Some(Ok(v)) => {
+                for (n, shelf) in v.iter().enumerate() {
+                    o.push(Row::Head(shelf.name.to_uppercase(), String::new()));
+                    o.extend(shelf.items.iter().enumerate().map(|(i, x)| self.shelf_row(n, x, i)));
+                    o.push(Row::Blank);
+                }
+            }
+        }
+        let mine: Vec<usize> = (0..self.shelves.len()).filter(|i| !self.shelves[*i].guest && match self.shelves[*i].id {
+            ListId::YouTube(_) => s == Service::YouTube,
+            ListId::Spotify(_) => s == Service::Spotify,
+            _ => false,
+        }).collect();
+        if !mine.is_empty() {
+            o.push(head(&format!("YOUR {} PLAYLISTS", s.name().to_uppercase())));
+            o.extend(mine.into_iter().map(Row::Shelf));
+            o.push(Row::Blank);
+        }
+        let played: Vec<Row> = self.recent.iter().enumerate().filter(|(_, t)| t.service == s).take(8).map(|(i, t)| Row::Song(t, From::Recent(i))).collect();
+        if !played.is_empty() {
+            o.push(head(&format!("PLAYED FROM {}", s.name().to_uppercase())));
+            o.extend(played);
+        }
+        o
     }
 
     fn home_rows(&self) -> Vec<Row<'_>> {
@@ -97,7 +179,11 @@ impl App {
     pub fn front(&self) -> &[explore::Shelf] {
         let of = match &self.mood {
             Some((_, v)) if self.mode == Mode::Page(Page::Explore) => v,
-            _ => &self.explore,
+            _ => match self.mode {
+                Mode::Page(Page::YouTube) => &self.homes[slot(Service::YouTube)],
+                Mode::Page(Page::Spotify) => &self.homes[slot(Service::Spotify)],
+                _ => &self.explore,
+            },
         };
         of.as_ref().and_then(|r| r.as_ref().ok()).map_or(&[], |v| v)
     }
@@ -518,6 +604,12 @@ impl App {
                 self.turn();
                 self.top();
             }
+            Job::Again if self.page.service().is_some() => {
+                if let Some(s) = self.page.service() {
+                    self.homes[slot(s)] = None;
+                    self.ask_front(s);
+                }
+            }
             Job::Again => match self.mood.as_mut() {
                 Some((i, v)) => {
                     *v = None;
@@ -614,9 +706,10 @@ impl App {
     /// Open a list from Explore. It isn't kept in the library unless you ask for it.
     pub(super) fn open_guest(&mut self, s: usize, i: usize) {
         let Some(explore::Item::List { id, name, .. }) = self.front().get(s).and_then(|f| f.items.get(i)) else { return };
-        let (id, name) = (ListId::YouTube(id.clone()), name.clone());
+        let of = if id.starts_with("spotify:") { Service::Spotify } else { Service::YouTube };
+        let (id, name) = (if of == Service::Spotify { ListId::Spotify(id.clone()) } else { ListId::YouTube(id.clone()) }, name.clone());
         let at = self.shelves.iter().position(|f| f.id == id).unwrap_or_else(|| {
-            self.shelves.push(Shelf { id, name, service: Some(Service::YouTube), guest: true });
+            self.shelves.push(Shelf { id, name, service: Some(of), guest: true });
             self.shelves.len() - 1
         });
         self.open_list(at);
@@ -758,6 +851,21 @@ impl App {
 
     pub(super) fn page_news(&mut self, e: Event) {
         match e {
+            Event::Front(s, r) => {
+                // An answer for an account that was signed out since is nobody's business now.
+                if !std::mem::take(&mut self.homing[slot(s)]) {
+                    return;
+                }
+                match r {
+                    // What was there is better than nothing.
+                    Err(e) if matches!(self.homes[slot(s)], Some(Ok(_))) => self.warn(e),
+                    r => self.held(1, |a| a.homes[slot(s)] = Some(r)),
+                }
+            }
+            Event::Explore(None, Err(e)) if matches!(self.explore, Some(Ok(_))) => {
+                self.exploring = false;
+                self.warn(e);
+            }
             Event::Explore(None, r) => self.held(1, |a| (a.explore, a.exploring) = (Some(r), false)),
             Event::Explore(Some(key), r) => {
                 let now = self.mood.as_ref().and_then(|m| self.moods.get(m.0)).is_some_and(|m| m.0 == key);

@@ -5,6 +5,7 @@ mod dsp;
 mod engine;
 mod explore;
 mod history;
+mod limiter;
 mod link;
 mod local;
 mod lyrics;
@@ -698,6 +699,16 @@ impl Main {
                 self.files();
                 self.save_settings();
                 self.save_library();
+            }
+            Cmd::Front(Service::Spotify, songs) => {
+                let Some(s) = self.engine.spotify.as_ref().map(|s| s.session.clone()) else {
+                    return self.app.hear(Event::Front(Service::Spotify, Err("Spotify isn't connected.".into())));
+                };
+                self.aside(move |tx| _ = tx.send(Msg::App(Event::Front(Service::Spotify, spotify::home(&s, &songs)))));
+            }
+            Cmd::Front(s, _) => {
+                let login = self.login.lock().unwrap().clone();
+                self.aside(move |tx| _ = tx.send(Msg::App(Event::Front(s, explore::home(login.as_deref())))));
             }
             Cmd::Explore(None) => self.aside(|tx| {
                 let _ = tx.send(Msg::App(Event::Explore(None, explore::front())));

@@ -1,5 +1,6 @@
 //! Spotify, through librespot. Signing in happens once in the browser; afterwards a login for this PC only
 //! is kept in Windows Credential Manager. Needs Premium: Spotify doesn't stream to other programs without it.
+use crate::explore::{Item, Shelf};
 use crate::audio::Feed;
 use crate::model::{List, Service, Track};
 use crate::ui::app::ListId;
@@ -256,6 +257,50 @@ pub fn list(s: &Session, id: &str) -> Result<List, String> {
     })
 }
 
+/// A page like Spotify's own home: what was liked last, and a mix for each of these songs.
+/// What doesn't arrive is left out, unless nothing does.
+pub fn home(s: &Session, songs: &[Track]) -> Result<Vec<Shelf>, String> {
+    const ROWS: usize = 12;
+    let mut o = Vec::new();
+    let liked = runtime().block_on(async {
+        let r = s.spclient().get_collection_page("collection", "", 300).await.map_err(plain)?;
+        let mut all: Vec<_> = r.items.iter().filter(|i| !i.is_removed && i.uri.starts_with("spotify:track:")).map(|i| (i.added_at, i.uri.clone())).collect();
+        all.sort_by_key(|s| std::cmp::Reverse(s.0));
+        describe(s, &all.into_iter().take(ROWS).map(|s| s.1).collect::<Vec<_>>()).await
+    });
+    let mut failed = None;
+    match liked {
+        Ok(v) if !v.is_empty() => o.push(Shelf { name: "Liked lately".into(), items: v.into_iter().map(Item::Song).collect() }),
+        Ok(_) => {}
+        Err(e) => failed = Some(e),
+    }
+    for t in songs {
+        let found = runtime().block_on(async {
+            let uri = SpotifyUri::from_uri(&t.id).map_err(|_| String::new())?;
+            s.spclient().get_radio_for_track(&uri).await.map_err(plain)
+        });
+        let Some(mix) = found.ok().and_then(|b| mix(&b)) else { continue };
+        if let Ok(mut l) = list(s, &mix) {
+            l.tracks.truncate(ROWS);
+            if !l.tracks.is_empty() {
+                let mut items = vec![Item::List { id: mix, name: "The whole mix".into(), by: String::new(), cover: None }];
+                items.extend(l.tracks.into_iter().map(Item::Song));
+                o.push(Shelf { name: format!("Because you played {}", t.title), items });
+            }
+        }
+    }
+    match failed {
+        Some(e) if o.is_empty() => Err(e),
+        _ => Ok(o),
+    }
+}
+
+/// The playlist Spotify made from a song.
+fn mix(answer: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(answer).ok()?;
+    v["mediaItems"].as_array()?.iter().filter_map(|m| m["uri"].as_str()).find(|u| u.starts_with("spotify:playlist:")).map(String::from)
+}
+
 /// What a Spotify address points to, as spotify:track:ID, spotify:album:ID or spotify:playlist:ID.
 pub fn address(t: &str) -> Option<String> {
     let t = t.trim();
@@ -425,6 +470,13 @@ impl Spotify {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mix_is_found_in_the_answer() {
+        assert_eq!(mix(br#"{"total":1,"mediaItems":[{"uri":"spotify:playlist:37i9dQZF1E8abc"}]}"#).as_deref(), Some("spotify:playlist:37i9dQZF1E8abc"));
+        assert_eq!(mix(br#"{"mediaItems":[{"uri":"spotify:station:x"}]}"#), None);
+        assert_eq!(mix(b"busy"), None);
+    }
 
     #[test]
     fn base64_and_escape() {
