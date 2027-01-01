@@ -302,7 +302,7 @@ impl Engine {
             self.end(p);
         }
         let Some((t, p)) = &self.now else { return };
-        self.turn = self.out.start(at);
+        self.turn = self.out.jump(at);
         self.told = false;
         match p {
             Player::YouTube(tx, _) => {
@@ -313,6 +313,13 @@ impl Engine {
                     s.seek(&t.id, at, self.turn);
                 }
             }
+        }
+    }
+
+    /// Start, end or let go the part that is repeated.
+    pub fn mark(&mut self, m: crate::practice::Mark) {
+        if let Some(at) = self.out.mark(m) {
+            self.seek(at);
         }
     }
 
@@ -349,6 +356,9 @@ impl Engine {
     /// Look at the speakers now and then.
     pub fn watch(&mut self) {
         youtube::rest();
+        if let Some(at) = self.out.tidy() {
+            self.seek(at);
+        }
         if self.last.is_some() && !self.out.fading() {
             let p = self.last.take().unwrap();
             self.end(p);

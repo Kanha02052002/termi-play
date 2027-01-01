@@ -223,6 +223,7 @@ impl Draw<'_> {
             Mode::Reuse => "Copy a playlist",
             Mode::Manage => "This playlist",
             Mode::Link(_) => "Link an account",
+            Mode::Practice => "Practice",
             Mode::Visualizers => "Visualizers",
             Mode::Lyrics => "Lyrics",
             _ => "",
@@ -890,6 +891,7 @@ impl Draw<'_> {
                 self.s.fill(whole, y, 1, '╸', th.rainbow(f).bold());
             }
         }
+        a.draw_part(&mut self.s, y, &th);
         self.s.hit(0, y, w, Act::Seek);
 
         let top = y + 1;
@@ -910,7 +912,9 @@ impl Draw<'_> {
                 let k = a.ease(a.changed, 450.0);
                 let n = self.s.text(x, top, w - x - 2, &t.title, th.mix(Accent, Fg, a.ease(a.changed, 600.0)).bold());
                 self.s.hit(x, top, n, find);
-                let n = self.s.text(x, top + 1, w - x - 16, &t.artist, th.pen(H3));
+                let note = a.practice_note();
+                let more = if note.is_empty() { 0 } else { note.len() + 2 };
+                let n = self.s.text(x, top + 1, (w - x - 16).saturating_sub(more), &t.artist, th.pen(H3));
                 let gap = if n > 0 { 2 } else { 0 };
                 if self.s.pics {
                     let from = if a.borrowed { Service::YouTube } else { t.service };
@@ -918,6 +922,11 @@ impl Draw<'_> {
                     self.s.text(x + n + gap + 3, top + 1, 8, from.name(), th.pen(Dim));
                 } else {
                     self.s.text(x + n + gap, top + 1, 10, &format!("on {}", if a.borrowed { Service::YouTube } else { t.service }.name()), th.pen(Dim));
+                }
+                let end = x + n + gap + 3 + if a.borrowed { Service::YouTube } else { t.service }.name().len();
+                if more > 0 && end + more < w {
+                    let n = self.s.text(end + 2, top + 1, more, &note, th.pen(Accent).bold());
+                    self.s.hit(end + 2, top + 1, n, Act::Key(Key::Char('Y')));
                 }
                 self.s.fade(x, top, w - x, k);
                 self.s.fade(x, top + 1, w - x, k);
@@ -1196,6 +1205,7 @@ impl Draw<'_> {
                 (_, Mode::Surround) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("drag", "place a sound", None, true), esc],
                 (_, Mode::AddTo | Mode::Reuse | Mode::Manage | Mode::Link(_)) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
                 (_, Mode::Accounts) => vec![("enter", "choose", Some(Enter), true), esc],
+                (_, Mode::Practice) => vec![("left/right", "change", None, true), ("enter", "back to normal", Some(Enter), true), ("X", "repeat a part", Some(Char('X')), true), esc],
                 (_, m) => vec![("enter", "play", Some(Enter), song), ("a", "add", Some(Char('a')), song), ("A", "play next", Some(Char('A')), song), ("f", "keep", Some(Char('f')), song), ("d", "save", Some(Char('d')), song), ("o", "to playlist", Some(Char('o')), song), ("O", "copy, export", Some(Char('O')), m == Mode::List), if m == Mode::Search { esc } else { tab }],
             }
         };

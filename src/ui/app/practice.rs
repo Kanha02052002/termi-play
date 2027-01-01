@@ -1,0 +1,257 @@
+//! Practising: the keys, the rows and the marks of a repeated part, speed and pitch. The sound is made in `crate::practice`.
+use super::*;
+use crate::practice::{Mark, SPEEDS, STEPS};
+use crate::ui::paint::Screen;
+use crate::ui::theme::{Role, Theme};
+
+/// Parts shorter than this are a key that was pressed twice.
+const SHORT: f64 = 0.2;
+
+pub struct Practice {
+    /// Percent of the song's own speed.
+    pub speed: i32,
+    /// Half steps up or down.
+    pub pitch: i32,
+    /// Start and end of the repeated part in seconds. Without an end it has only been started.
+    pub part: Option<(f64, Option<f64>)>,
+}
+
+impl Default for Practice {
+    fn default() -> Self {
+        Practice { speed: 100, pitch: 0, part: None }
+    }
+}
+
+impl App {
+    /// Seconds of the song that pass in one second.
+    pub fn pace(&self) -> f64 {
+        self.practice.speed as f64 / 100.0
+    }
+
+    /// A part is repeated now, so the song doesn't come nearer to its end.
+    pub(super) fn looping(&self) -> bool {
+        matches!(self.practice.part, Some((_, Some(to))) if self.at <= to + 0.05)
+    }
+
+    /// Start of a part, its end, and off again.
+    pub(super) fn loop_key(&mut self) {
+        if self.pending.is_some() {
+            return self.say("Another song is starting. Press X when it plays.");
+        }
+        if !self.loaded || self.ended {
+            return self.say("Play a song first. X marks where a part starts.");
+        }
+        let at = self.at;
+        let m = match self.practice.part {
+            None => {
+                self.practice.part = Some((at, None));
+                self.say(format!("The part starts at {}. Press X again at its end.", clock(at as u32)));
+                Mark::Start
+            }
+            Some((from, None)) if (at - from).abs() < SHORT => return self.say("That part is too short. Press X again a little later."),
+            Some((from, None)) => {
+                let (a, b) = (from.min(at), from.max(at));
+                self.practice.part = Some((a, Some(b)));
+                let long = (b - a) * crate::audio::RATE as f64 > crate::practice::KEPT as f64;
+                self.say(format!("Repeating {} to {}. Press X to go on.{}", clock(a as u32), clock(b as u32), if long { " So long a part starts again with a short gap." } else { "" }));
+                Mark::End
+            }
+            Some(_) => {
+                self.practice.part = None;
+                self.say("The song goes on after this part.");
+                Mark::Off
+            }
+        };
+        self.cmds.push(Cmd::Mark(m));
+    }
+
+    pub(super) fn practice_change(&mut self, r: SetRow, d: i32) {
+        let p = &mut self.practice;
+        match r {
+            SetRow::Speed => p.speed = (p.speed + d.signum() * 5).clamp(*SPEEDS.start(), *SPEEDS.end()),
+            SetRow::Pitch => p.pitch = (p.pitch + d.signum()).clamp(*STEPS.start(), *STEPS.end()),
+            _ => return self.loop_key(),
+        }
+        self.cmds.push(Cmd::Pace(self.practice.speed, self.practice.pitch));
+    }
+
+    /// Enter on one of the rows.
+    pub(super) fn practice_reset(&mut self, r: SetRow) {
+        match r {
+            SetRow::Speed => self.practice.speed = 100,
+            SetRow::Pitch => self.practice.pitch = 0,
+            _ => return self.loop_key(),
+        }
+        self.cmds.push(Cmd::Pace(self.practice.speed, self.practice.pitch));
+    }
+
+    pub(super) fn practice_rows(&self) -> Vec<Row<'_>> {
+        let note = |t: &str| Row::Note(t.into());
+        vec![
+            Row::Set(SetRow::Speed),
+            Row::Set(SetRow::Pitch),
+            Row::Set(SetRow::Loop),
+            Row::Blank,
+            note("Speed and pitch stay for the next songs, until TermiPlay closes."),
+            note("X works everywhere: once where a part starts, once where it ends, and once more to go on with the song."),
+        ]
+    }
+
+    /// Name, value and explanation of a row.
+    pub(super) fn practice_row(&self, r: SetRow) -> (&'static str, String, &'static str) {
+        let p = &self.practice;
+        match r {
+            SetRow::Speed => ("Speed", format!("{}%", p.speed), "the pitch stays the same"),
+            SetRow::Pitch => ("Pitch", if p.pitch == 0 { "as recorded".into() } else { format!("{:+} half steps", p.pitch) }, "the speed stays the same"),
+            _ => ("Repeat a part", match p.part {
+                None => "off".into(),
+                Some((a, None)) => format!("{} to ...", clock(a as u32)),
+                Some((a, Some(b))) => format!("{}-{}", clock(a as u32), clock(b as u32)),
+            }, "X at its start, X at its end"),
+        }
+    }
+
+    /// Speed and pitch in a few letters for the player, when they aren't the song's own.
+    pub fn practice_note(&self) -> String {
+        let p = &self.practice;
+        let speed = (p.speed != 100).then(|| format!("{}%", p.speed));
+        let pitch = (p.pitch != 0).then(|| format!("pitch {:+}", p.pitch));
+        [speed, pitch].into_iter().flatten().collect::<Vec<_>>().join(", ")
+    }
+
+    /// The ends of the part on the line that fills as the song plays.
+    pub fn draw_part(&self, s: &mut Screen, y: usize, th: &Theme) {
+        let secs = self.now().map_or(0, |t| t.secs) as f64;
+        let Some((a, b)) = self.practice.part.filter(|_| secs > 0.0 && self.w > 0) else { return };
+        for at in [Some(a), b].into_iter().flatten() {
+            let x = (at / secs * self.w as f64) as usize;
+            s.fill(x.min(self.w - 1), y, 1, '┃', th.pen(Role::Fg).bold());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::draw::draw;
+
+    fn song(id: &str, secs: u32) -> Track {
+        Track { service: Service::YouTube, id: id.into(), title: id.into(), artist: "b".into(), secs, cover: None }
+    }
+
+    /// A song of this length plays, and another one follows.
+    fn playing(secs: u32) -> App {
+        let mut a = App::new(Settings::default(), Library { saved: vec![song("a", secs), song("b", 200)], playlists: vec![] }, 7);
+        a.resize(160, 42);
+        a.open_list(0);
+        a.go(1);
+        a.key(Key::Enter);
+        a.hear(Event::Started(song("a", secs)));
+        a.cmds.clear();
+        a
+    }
+    fn press(a: &mut App, c: char) -> Vec<Cmd> {
+        a.key(Key::Char(c));
+        std::mem::take(&mut a.cmds)
+    }
+    fn pass(a: &mut App, ms: f64) -> Vec<Cmd> {
+        a.advance(ms, &[0.0; BANDS]);
+        std::mem::take(&mut a.cmds)
+    }
+
+    #[test]
+    fn one_key_starts_ends_and_lets_go_a_part() {
+        let mut a = playing(200);
+        a.at = 50.0;
+        assert_eq!(press(&mut a, 'X'), [Cmd::Mark(Mark::Start)]);
+        a.at = 50.1;
+        assert_eq!(press(&mut a, 'X'), [], "pressed twice by mistake");
+        a.at = 100.0;
+        assert_eq!(press(&mut a, 'X'), [Cmd::Mark(Mark::End)]);
+        assert_eq!(a.practice.part, Some((50.0, Some(100.0))));
+        for pics in [true, false] {
+            let s = draw(&a, pics);
+            let y = s.hits.iter().find(|h| h.act == Act::Seek).unwrap().y;
+            let at: Vec<usize> = (0..160).filter(|x| s.cells[y * 160 + x].glyph == crate::ui::paint::Glyph::Ch('┃')).collect();
+            assert_eq!(at, [40, 80]);
+        }
+        assert_eq!(press(&mut a, 'X'), [Cmd::Mark(Mark::Off)]);
+        assert_eq!(a.practice.part, None);
+        // The end can be marked first.
+        a.at = 90.0;
+        press(&mut a, 'X');
+        a.at = 30.0;
+        press(&mut a, 'X');
+        assert_eq!(a.practice.part, Some((30.0, Some(90.0))));
+        // Another song has no part.
+        press(&mut a, 'n');
+        assert_eq!(press(&mut a, 'X'), [], "the other song is on its way");
+        a.hear(Event::Started(song("b", 200)));
+        assert_eq!(a.practice.part, None);
+    }
+
+    #[test]
+    fn a_repeated_part_is_never_the_end_of_the_song() {
+        let mut a = playing(200);
+        a.set.fade = 5;
+        a.prep = Some((song("b", 200), Ready::Yes));
+        a.talk = vec![Part { from: 195.0, to: 198.0 }];
+        a.practice.part = Some((190.0, Some(199.0)));
+        a.at = 197.0;
+        assert!(!pass(&mut a, 30.0).iter().any(|c| matches!(c, Cmd::Fade(_) | Cmd::Start(..) | Cmd::Seek(_))), "neither the next song nor a jump");
+        a.practice.part = None;
+        assert!(pass(&mut a, 30.0).iter().any(|c| matches!(c, Cmd::Seek(_) | Cmd::Start(..))));
+    }
+
+    #[test]
+    fn the_end_comes_sooner_when_the_song_is_faster() {
+        for (speed, left, fades) in [(50, 4.0, false), (100, 4.0, true), (150, 7.0, true), (100, 7.0, false)] {
+            let mut a = playing(200);
+            a.set.fade = 5;
+            a.prep = Some((song("b", 200), Ready::Yes));
+            a.practice.speed = speed;
+            a.at = 200.0 - left;
+            let c = pass(&mut a, 30.0);
+            let fade = c.iter().find_map(|c| if let Cmd::Fade(s) = c { Some(*s as f64) } else { None });
+            assert_eq!(fade.is_some(), fades, "{speed}%, {left} s");
+            assert!(fade.is_none_or(|f| (f - left / speed as f64 * 100.0).abs() < 0.01));
+        }
+    }
+
+    #[test]
+    fn speed_and_pitch_have_their_rows() {
+        let mut a = playing(0);
+        assert_eq!(a.practice_note(), "");
+        press(&mut a, 'Y');
+        assert!(a.mode == Mode::Practice);
+        a.key(Key::Left);
+        assert_eq!(press(&mut a, 'h'), [Cmd::Pace(95, 0), Cmd::Pace(90, 0)]);
+        a.key(Key::Down);
+        a.key(Key::Right);
+        assert_eq!(a.cmds.pop(), Some(Cmd::Pace(90, 1)));
+        assert_eq!(a.practice_note(), "90%, pitch +1");
+        for (w, h) in [(64, 18), (84, 24), (160, 42)] {
+            a.resize(w, h);
+            let s = draw(&a, true);
+            assert!((0..h).any(|y| s.row(y).contains("90%, pitch +1")), "{w}x{h}");
+        }
+        for _ in 0..30 {
+            a.key(Key::Left);
+        }
+        assert_eq!(a.practice.pitch, -6);
+        a.key(Key::Enter);
+        a.key(Key::Up);
+        (0..30).for_each(|_| a.key(Key::Right));
+        assert_eq!((a.practice.speed, a.practice.pitch), (150, 0));
+        a.key(Key::Enter);
+        assert_eq!(a.cmds.pop(), Some(Cmd::Pace(100, 0)));
+        // A song of unknown length can have a part too.
+        a.at = 5.0;
+        press(&mut a, 'X');
+        a.at = 9.0;
+        assert_eq!(press(&mut a, 'X'), [Cmd::Mark(Mark::End)]);
+        draw(&a, true);
+        press(&mut a, 'Y');
+        assert!(a.mode != Mode::Practice);
+    }
+}

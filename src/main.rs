@@ -13,6 +13,7 @@ mod media;
 mod model;
 mod net;
 mod playlist;
+mod practice;
 mod queue;
 mod remote;
 mod save;
@@ -473,6 +474,7 @@ impl Main {
             }
             if self.engine.playing() && self.app.pending.is_none() {
                 self.app.at = self.engine.out.position();
+                self.app.practice.part = self.engine.out.part();
             }
             if self.app.stage_seen() && self.app.sounding() && self.app.set.effects != "off" {
                 self.engine.heard(&mut sound);
@@ -582,7 +584,7 @@ impl Main {
                     next_frame(due, now, Duration::from_micros(1_000_000 / fps as u64))
                 } else {
                     // Wake when the clock on screen changes.
-                    let tick = if self.app.sounding() { 1000.0 - (self.app.at.fract() * 1000.0) } else { 1000.0 };
+                    let tick = if self.app.sounding() { (1000.0 - self.app.at.fract() * 1000.0) / self.app.pace() } else { 1000.0 };
                     now + Duration::from_secs_f64(self.app.due().min(tick + 5.0) / 1000.0)
                 };
             }
@@ -692,6 +694,8 @@ impl Main {
                 }
             }
             Cmd::Volume(v) => self.engine.out.set_volume(v),
+            Cmd::Mark(m) => self.engine.mark(m),
+            Cmd::Pace(speed, pitch) => self.engine.out.set_pace(speed as f64 / 100.0, pitch as f64),
             Cmd::Equalizer => self.engine.set_equalizer(&self.app.set.equalizer.clone()),
             Cmd::Warm => self.aside(|_| youtube::warm()),
             Cmd::Hint(seq, text) => self.aside(move |tx| {

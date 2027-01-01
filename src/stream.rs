@@ -1,5 +1,5 @@
 //! Plays a YouTube song while it downloads: small pieces in, decoded sound out. Never holds the whole song.
-use crate::audio::{Feed, Fit};
+use crate::audio::{Feed, Fit, RATE};
 use crate::youtube::{self, Link};
 use std::io::{Error, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -145,6 +145,8 @@ pub struct Song {
     decoder: Box<dyn AudioDecoder>,
     track: u32,
     fit: Option<(u32, Fit)>,
+    /// Frames to leave out after a jump: songs can only be entered at certain places.
+    early: usize,
     raw: Vec<f32>,
     pub out: Vec<f32>,
     /// Length in seconds, 0 when unknown.
@@ -178,7 +180,7 @@ impl Song {
         let params = t.codec_params.as_ref().and_then(|p| p.audio()).ok_or("This song has no audio.")?;
         let decoder = symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default()).map_err(bad)?;
         let track = t.id;
-        Ok(Song { format, decoder, track, fit: None, raw: Vec::new(), out: Vec::new(), secs: 0 })
+        Ok(Song { format, decoder, track, fit: None, early: 0, raw: Vec::new(), out: Vec::new(), secs: 0 })
     }
 
     /// The next bit of sound in `out`. False at the end of the song.
@@ -210,6 +212,9 @@ impl Song {
                     if let Some((_, f)) = &mut self.fit {
                         f.run(&self.raw, ch, &mut self.out);
                     }
+                    let n = self.early.min(self.out.len() / 2);
+                    self.out.drain(..n * 2);
+                    self.early -= n;
                     return Ok(true);
                 }
                 Err(Fault::DecodeError(_)) if bad < 50 => bad += 1,
@@ -220,9 +225,13 @@ impl Song {
 
     pub fn seek(&mut self, secs: f64) -> Result<(), String> {
         let time = Time::try_from_secs_f64(secs.max(0.0)).ok_or("That place doesn't exist.")?;
-        self.format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track) }).map_err(|_| "Couldn't jump there.")?;
+        let to = self.format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track) }).map_err(|_| "Couldn't jump there.")?;
         self.decoder.reset();
         self.fit = None;
+        let base = self.format.tracks().iter().find(|t| t.id == self.track).and_then(|t| t.time_base);
+        let at = |t| base.and_then(|b| b.calc_time(t)).map(|t| t.as_secs_f64());
+        let early = at(to.required_ts).zip(at(to.actual_ts)).map_or(0.0, |(a, b)| a - b);
+        self.early = if early < 2.0 { (early.max(0.0) * RATE as f64).round() as usize } else { 0 };
         Ok(())
     }
 }
@@ -267,6 +276,34 @@ mod tests {
             let _ = std::fs::remove_file(&path);
             assert_eq!(fine.is_ok(), rate == 44_100, "{rate}");
         }
+    }
+
+    /// A repeated part starts where it was marked, so a jump has to land on the very sample.
+    #[test]
+    fn a_jump_lands_exactly() {
+        let n = 44_100u32 * 2;
+        let mut b = Vec::new();
+        b.extend(b"RIFF");
+        b.extend((36 + n * 2).to_le_bytes());
+        b.extend(b"WAVEfmt ");
+        b.extend(16u32.to_le_bytes());
+        [1u16, 1].iter().for_each(|x| b.extend(x.to_le_bytes()));
+        b.extend(44_100u32.to_le_bytes());
+        b.extend(88_200u32.to_le_bytes());
+        [2u16, 16].iter().for_each(|x| b.extend(x.to_le_bytes()));
+        b.extend(b"data");
+        b.extend((n * 2).to_le_bytes());
+        (0..n).for_each(|i| b.extend(((i % 30_000) as i16).to_le_bytes()));
+        let path = std::env::temp_dir().join(format!("termi-play-jump-{}.wav", std::process::id()));
+        std::fs::write(&path, b).unwrap();
+        let mut s = Song::open_file(&path).unwrap();
+        for frame in [12_345u32, 44_100, 1, 70_001] {
+            s.seek((frame as f64 + 0.5) / 44_100.0).unwrap();
+            while s.next().unwrap() && s.out.is_empty() {}
+            assert_eq!((s.out[0] * 32768.0).round() as u32, frame % 30_000);
+        }
+        drop(s);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Half a second per answer, as on a slow evening. The sound must not have to wait for it.

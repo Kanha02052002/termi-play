@@ -265,7 +265,7 @@ impl App {
         let press = |c, t: &str| Row::Do(Job::Press(c), t.into(), None);
         let mut o = vec![head("PLAYING")];
         o.extend([Fade, Switch, Endless, Skip, Lyrics].map(Row::Set));
-        o.extend([press('E', "Equalizer"), press('S', "Surround sound"), Row::Blank, head("DOWNLOADS")]);
+        o.extend([press('E', "Equalizer"), press('S', "Surround sound"), press('Y', "Speed, pitch and repeating a part"), Row::Blank, head("DOWNLOADS")]);
         o.extend([Dir, Name, Folders, AtOnce, Exists, PlaySaved, Tags, Cover, Words].map(Row::Set));
         o.extend([Row::Blank, head("LOOK")]);
         o.extend([Density, Effects, Turns].map(Row::Set));
@@ -295,6 +295,7 @@ impl App {
             SetRow::Density => ("Song rows", if s.roomy { "roomy" } else { "compact" }.into(), ""),
             SetRow::Effects => ("Effects", s.effects.clone(), "full, calm or off"),
             SetRow::Turns => ("New visualizer", match s.visualizer_turns.as_str() { "song" => "every song", "time" => "every 30 s", _ => "never" }.into(), "changes by itself"),
+            SetRow::Speed | SetRow::Pitch | SetRow::Loop => self.practice_row(r),
         }
     }
 
@@ -330,6 +331,7 @@ impl App {
             SetRow::Words => s.saving.lyrics = !s.saving.lyrics,
             SetRow::Density => return self.job(Job::Density),
             SetRow::Effects => return self.next_effects(),
+            SetRow::Speed | SetRow::Pitch | SetRow::Loop => return self.practice_change(r, d),
             SetRow::Turns => s.visualizer_turns = turn(["never", "song", "time"], match s.visualizer_turns.as_str() { "song" => "song", "time" => "time", _ => "never" }, v).into(),
             SetRow::Dir => {
                 let was = s.saving.dir.as_ref().map_or(String::new(), |p| p.display().to_string());
@@ -433,14 +435,14 @@ impl App {
             return;
         }
         let Some(now) = self.now().cloned() else { return };
-        self.listened += ms / 1000.0;
+        self.listened += ms / 1000.0 * self.pace();
         if !self.counted && history::counts(now.secs, self.listened) {
             self.counted = true;
             self.history.heard(&now, self.clock);
             self.cmds.push(Cmd::SaveHistory);
             self.show_history();
         }
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.looping() {
             return;
         }
         if self.set.skip {
@@ -455,7 +457,7 @@ impl App {
                 return self.say("Skipped a part without music.");
             }
         }
-        let left = now.secs as f64 - self.at;
+        let left = (now.secs as f64 - self.at) / self.pace();
         if now.secs == 0 || self.queue.repeat == Repeat::Song || self.sleep == Some(Sleep::AfterSong) {
             return;
         }

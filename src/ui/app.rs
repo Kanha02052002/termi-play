@@ -4,6 +4,7 @@ use super::paint::{cut, width};
 use super::theme::{self, THEMES};
 use super::vis::{self, BANDS};
 mod pages;
+mod practice;
 use crate::explore;
 use crate::history::{self, History};
 use crate::link;
@@ -146,6 +147,10 @@ pub enum Cmd {
     Dropped(Vec<PathBuf>),
     SaveHistory,
     SaveDownloads,
+    /// Start, end or let go a repeated part, here.
+    Mark(crate::practice::Mark),
+    /// Speed in percent, pitch in half steps.
+    Pace(i32, i32),
 }
 
 #[derive(Clone, Debug)]
@@ -239,6 +244,9 @@ pub enum SetRow {
     Density,
     Effects,
     Turns,
+    Speed,
+    Pitch,
+    Loop,
 }
 
 /// A song held by the mouse.
@@ -280,6 +288,8 @@ pub enum Mode {
     /// What to do with the open playlist.
     Manage,
     Link(Service),
+    /// Speed, pitch and a repeated part.
+    Practice,
 }
 
 /// What the line at the top asks for when it isn't a search.
@@ -708,6 +718,7 @@ pub struct App {
     pub wave: [f32; crate::dsp::WAVE],
     /// Runs faster the more the music does.
     pub travel: f64,
+    pub practice: practice::Practice,
 }
 
 fn count(n: usize, one: &str) -> String {
@@ -860,6 +871,7 @@ impl App {
             borrowed: false,
             told: false,
             over: false,
+            practice: Default::default(),
             set,
             library,
         };
@@ -1070,6 +1082,7 @@ impl App {
                 Mode::Reuse => self.reuse_rows(),
                 Mode::Manage => self.manage_rows(),
                 Mode::Link(s) => self.link_rows(s),
+                Mode::Practice => self.practice_rows(),
             }),
         }
     }
@@ -1708,7 +1721,7 @@ impl App {
     /// The song that is heard fades out when the next one starts.
     fn fade_over(&mut self) {
         if let (true, false, false, Some(now)) = (self.loaded, self.paused, self.over, self.now()) {
-            let left = if now.secs > 0 { (now.secs as f64 - self.at).max(0.0) } else { f64::MAX };
+            let left = if now.secs > 0 { (now.secs as f64 - self.at).max(0.0) / self.pace() } else { f64::MAX };
             self.cmds.push(Cmd::Fade((self.set.switch as f64).min(left) as f32));
         }
     }
@@ -2354,6 +2367,7 @@ impl App {
             Do::Sur(r) => self.surround_change(r, 1, None),
             Do::Find => self.open_search(),
             Do::Open(s, i) => self.open_guest(s, i),
+            Do::Set(r @ (SetRow::Speed | SetRow::Pitch | SetRow::Loop)) => self.practice_reset(r),
             Do::Set(r) => self.set_change(r, 1),
             Do::Saved(Some((t, Some(list)))) => self.save_songs(vec![t], &list),
             Do::Saved(Some((t, None))) => {
@@ -2963,6 +2977,8 @@ impl App {
             Key::Char('E') => self.overlay(Mode::Equalizer),
             Key::Char('S') => self.overlay(Mode::Surround),
             Key::Char('O') => self.overlay(Mode::Manage),
+            Key::Char('X') => self.loop_key(),
+            Key::Char('Y') => self.overlay(Mode::Practice),
             Key::Char('o') => match self.song() {
                 Some((t, _)) => {
                     self.adding = vec![t];
@@ -3261,6 +3277,7 @@ impl App {
                 self.over = false;
                 self.paused = p.hold;
                 self.at = p.at;
+                self.practice.part = None;
                 self.misses = 0;
                 self.changed = self.t;
                 if p.hold {
@@ -3533,7 +3550,7 @@ impl App {
         }
         // The progress line moves one dot at a time.
         let secs = self.now().map_or(0, |t| t.secs).max(1);
-        let line = if self.sounding() { ((self.w * self.dots) as u32).div_ceil(secs).clamp(1, 30) } else { 0 };
+        let line = if self.sounding() { ((self.w * self.dots) as u32).div_ceil(secs).clamp(1, 30) * if self.practice.speed > 100 { 2 } else { 1 } } else { 0 };
         if self.pending.is_some() || self.waiting() { line.max(12) } else { line }
     }
 
@@ -3636,7 +3653,7 @@ impl App {
         }
         self.vol = near(self.vol, self.vol_goal(), 0.6, 80.0);
         if self.sounding() {
-            self.shown += ms / 1000.0;
+            self.shown += ms / 1000.0 * self.pace();
         }
         self.along(ms);
         let d = self.at - self.shown;
@@ -3695,7 +3712,7 @@ impl App {
         if self.pending.is_some() {
             return;
         }
-        let near_end = self.sounding() && self.now().is_some_and(|t| t.secs as f64 - self.at < 30.0);
+        let near_end = self.sounding() && self.now().is_some_and(|t| (t.secs as f64 - self.at) / self.pace() < 30.0);
         let want = match &self.rest {
             Some((t, since)) if !near_end => {
                 if self.t - since < self.rest_wait() {
@@ -3720,7 +3737,7 @@ impl App {
         let ask = self.asked.map_or(1000.0, |a| a + if self.hinted { SEARCH_WAIT } else { HINT_WAIT } - self.t);
         let rest = self.rest.as_ref().map_or(1000.0, |r| r.1 + self.rest_wait() - self.t);
         let line = match &self.lyrics {
-            Some(Lyrics::Timed(v)) if self.sounding() => v.iter().find(|l| l.at as f64 > self.at).map_or(1000.0, |l| (l.at as f64 - self.at) * 1000.0 + 5.0),
+            Some(Lyrics::Timed(v)) if self.sounding() => v.iter().find(|l| l.at as f64 > self.at).map_or(1000.0, |l| (l.at as f64 - self.at) * 1000.0 / self.pace() + 5.0),
             _ => 1000.0,
         };
         note.min(ask).min(line).min(if rest > 0.0 { rest } else { 1000.0 }).clamp(10.0, 1000.0)
@@ -3765,6 +3782,8 @@ const HELP_A: &[(&str, &str)] = &[
     ("-  =  m", "volume (up to 200%), mute"),
     ("E  S", "equalizer, surround sound"),
     ("T", "stop after this song, or a sleep timer"),
+    ("X", "repeat a part: start, end, off"),
+    ("Y", "speed and pitch"),
     ("s  r", "shuffle, repeat"),
 ];
 const HELP_B: &[(&str, &str)] = &[
