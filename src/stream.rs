@@ -151,6 +151,8 @@ pub struct Song {
     pub out: Vec<f32>,
     /// Length in seconds, 0 when unknown.
     pub secs: u32,
+    /// For a file its size and when it was changed, as one number, so that another file at the same place is noticed. Otherwise 0.
+    pub stamp: u64,
 }
 
 impl Song {
@@ -163,9 +165,14 @@ impl Song {
     /// A song in a file on this PC.
     pub fn open_file(p: &Path) -> Result<Song, String> {
         let f = std::fs::File::open(p).map_err(|_| "This file is no longer there.")?;
+        let stamp = f.metadata().map_or(0, |m| {
+            let changed = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
+            changed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ m.len()
+        });
         let kind = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let mut s = Song::from_source(Box::new(f), &kind)?;
         let secs = |t: &symphonia::core::formats::Track| Some(t.time_base?.calc_time(Timestamp::new(i64::try_from(t.num_frames?).ok()?))?.as_secs_f64().round() as u32);
+        s.stamp = stamp;
         s.secs = s.format.default_track(TrackType::Audio).and_then(secs).unwrap_or(0);
         Ok(s)
     }
@@ -180,7 +187,7 @@ impl Song {
         let params = t.codec_params.as_ref().and_then(|p| p.audio()).ok_or("This song has no audio.")?;
         let decoder = symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default()).map_err(bad)?;
         let track = t.id;
-        Ok(Song { format, decoder, track, fit: None, early: 0, raw: Vec::new(), out: Vec::new(), secs: 0 })
+        Ok(Song { format, decoder, track, fit: None, early: 0, raw: Vec::new(), out: Vec::new(), secs: 0, stamp: 0 })
     }
 
     /// The next bit of sound in `out`. False at the end of the song.
