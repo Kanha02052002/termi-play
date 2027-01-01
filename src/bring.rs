@@ -1,16 +1,17 @@
 //! Brings playlists over from Spotify without Premium: from copied song links, from Exportify's zip, and from the files that Spotify itself hands out under "Download your data".
 //! Everything here comes from outside, so every size and number has a limit, and a name in a zip only ever becomes the name of a playlist.
 use crate::model::{Service, Track};
-use crate::playlist::{self, Playlists, Wanted, first_chars, tidy_name};
+use crate::playlist::{self, Mark, Playlists, Wanted, first_chars, tidy_name};
 use crate::spotify;
 use flate2::{Crc, read::DeflateDecoder};
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -20,13 +21,19 @@ const MAX_ENTRIES: usize = 10_000;
 const MAX_TABLE: u64 = 4 << 20;
 /// One unpacked JSON file. It is read piece by piece, so this much is never in memory.
 const MAX_JSON: u64 = 64 << 20;
-/// Everything that is unpacked from one zip.
+/// Everything that is unpacked in one import.
 const MAX_UNPACKED: u64 = 200 << 20;
 /// Real files have a quote every few letters; a text that goes on for longer than this is an attempt to fill the memory.
 const MAX_GAP: usize = 64 << 10;
 const MAX_LISTS: usize = 500;
-/// Songs in all the playlists of one file together.
+/// Songs in all the playlists of one import together.
 const MAX_ALL: usize = 30_000;
+/// Bytes of all their titles, artists and addresses. 30,000 ordinary songs have about 2 MB.
+const MAX_TEXT: usize = 8 << 20;
+/// Files that are read when many are dropped at once.
+const MAX_FILES: usize = 300;
+/// Links remembered of a paste that was stopped.
+const MAX_OPEN: usize = 50;
 
 const LIKED: &str = "Liked songs (Spotify)";
 const PASTED: &str = "Spotify songs";
@@ -34,6 +41,7 @@ const PASTED: &str = "Spotify songs";
 const DAMAGED: &str = "This zip file is damaged. Get it once more.";
 const TOO_BIG: &str = "This file is too big to hold playlists.";
 const NOTHING: &str = "There are no Spotify playlists in this file.";
+const STOPPED: &str = "Stopped.";
 
 /// A playlist as it was read, before its songs were looked up.
 #[derive(Debug, Default, PartialEq)]
@@ -47,8 +55,12 @@ pub struct Found {
     pub lists: Vec<List>,
     /// Songs and playlists beyond the limits, files of the user's own PC, and lines that weren't a song.
     pub skipped: usize,
-    /// Files in the zip that were damaged.
+    /// Files in a zip that were damaged.
     pub broken: usize,
+    /// Dropped files that couldn't be read or hold no playlist.
+    pub files: usize,
+    /// An ordinary playlist file is among them.
+    pub ordinary: bool,
 }
 
 /// Playlists that are ready to be kept.
@@ -59,26 +71,34 @@ pub struct Brought {
     pub pasted: bool,
     pub missing: usize,
     pub skipped: usize,
+    pub files: usize,
+    /// Links that weren't looked up, a few of them.
+    pub open: Vec<String>,
     /// Why it isn't all of it, or empty.
     pub note: String,
 }
 
 // ---- copied links ----
 
-/// The songs in a text that is nothing but Spotify links, as the Spotify app copies them. None when it is any other text or a single song, which is a search.
-pub fn links(text: &str) -> Option<Vec<String>> {
-    let (mut all, mut seen) = (Vec::new(), HashSet::new());
+/// The songs in a text that is nothing but several Spotify links, as the Spotify app copies them, and how many links were left out. None when it is any other text or a single link, which is a search.
+pub fn links(text: &str) -> Option<(Vec<String>, usize)> {
+    let (mut all, mut seen, mut left, mut n) = (Vec::new(), HashSet::new(), 0, 0);
     for w in text.split_whitespace() {
-        // Podcasts and files of the user's own PC are copied along; they aren't songs of Spotify.
         if !["https://open.spotify.com/", "http://open.spotify.com/", "spotify:"].iter().any(|s| w.starts_with(s)) {
             return None;
         }
-        if let Some(u) = song(w).filter(|u| all.len() < playlist::MAX_SONGS && !seen.contains(u)) {
-            seen.insert(u.clone());
-            all.push(u);
+        n += 1;
+        match song(w) {
+            Some(u) if seen.contains(&u) => {}
+            Some(u) if all.len() < playlist::MAX_SONGS => {
+                seen.insert(u.clone());
+                all.push(u);
+            }
+            // Too many, or no song: albums, podcasts, files of the user's own PC.
+            _ => left += 1,
         }
     }
-    (all.len() > 1).then_some(all)
+    (n > 1).then_some((all, left))
 }
 
 fn song(link: &str) -> Option<String> {
@@ -91,58 +111,81 @@ pub fn pasted<'a>(links: Vec<String>, known: impl Iterator<Item = &'a Track>) ->
     links.iter().map(|u| known.get(u.as_str()).map_or_else(|| Track { service: Service::Spotify, id: u.as_str().into(), title: "".into(), artist: "".into(), secs: 0, cover: None }, |t| (*t).clone())).collect()
 }
 
-pub fn from_links(songs: Vec<Track>) -> Found {
+pub fn from_links(songs: Vec<Track>, left: usize) -> Found {
     let songs = songs.into_iter().map(|t| Wanted { title: t.title.to_string(), artist: t.artist.to_string(), secs: t.secs, track: Some(t) }).collect();
-    Found { lists: vec![List { name: PASTED.into(), songs }], ..Default::default() }
+    Found { lists: vec![List { name: PASTED.into(), songs }], skipped: left, ..Default::default() }
 }
 
 // ---- files ----
 
-/// Reads a zip or one of Spotify's own files. None when it is an ordinary playlist file, which `playlist::import` reads.
-pub fn read(path: &Path) -> Result<Option<Found>, String> {
-    let is = |k: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(k));
-    if !is("zip") && !is("json") {
-        return Ok(None);
+/// Reads all these files as one import. `other` reads the ordinary playlist files.
+/// Among many files, those that hold no playlist are only counted: Spotify's unpacked package has a dozen of them.
+pub fn read_all(paths: &[PathBuf], stop: &AtomicBool, other: &dyn Fn(&Path) -> Result<playlist::Import, String>) -> Result<Found, String> {
+    let o = Out::new(stop);
+    let (mut files, mut ordinary) = (paths.len().saturating_sub(MAX_FILES), false);
+    for p in paths.iter().take(MAX_FILES) {
+        let r = o.read(p).and_then(|done| {
+            if !done {
+                let i = other(p)?;
+                let mut songs = Vec::new();
+                i.songs.into_iter().for_each(|w| o.song(&mut songs, Some(w)));
+                if songs.is_empty() {
+                    return Err("There are no songs in this file.".to_string());
+                }
+                ordinary = true;
+                o.skip(i.skipped);
+                o.list(&i.name, songs);
+            }
+            Ok(())
+        });
+        o.go_on()?;
+        match r {
+            Ok(()) => {}
+            Err(e) if paths.len() == 1 => return Err(e),
+            Err(_) => files += 1,
+        }
     }
-    let mut f = std::fs::File::open(path).map_err(|_| "This file can't be opened. Check its path.")?;
-    if is("zip") {
-        return read_zip(&mut f).map(Some);
-    }
-    let (o, total) = (Out::default(), Cell::new(MAX_JSON));
-    let mut g = Guard::new(f, MAX_JSON, &total, true);
-    let r = read_json(&mut g, &o);
-    if g.over {
-        return Err(TOO_BIG.into());
-    }
-    // Anything else that is JSON may still be a playlist of our own, and the other reader has the words for what is wrong with it.
-    Ok((r.is_ok() && !o.ours.get() && o.found.get()).then(|| o.done(0)).filter(|r| !r.lists.is_empty()))
+    let f = Found { files, ordinary, ..o.done() };
+    if f.lists.is_empty() { Err("There are no playlists in these files.".into()) } else { Ok(f) }
 }
 
-/// Everything from one file, and what may still come.
-struct Out {
+/// Everything from one import, and what may still come.
+struct Out<'a> {
+    stop: &'a AtomicBool,
     lists: RefCell<Vec<List>>,
+    /// Songs and bytes of text that may still come.
     left: Cell<usize>,
+    text: Cell<usize>,
+    /// Bytes that may still be unpacked, and read from the zip that is open.
+    unpacked: Cell<u64>,
+    packed: Cell<u64>,
     skipped: Cell<usize>,
-    /// The file is a playlist that TermiPlay wrote.
-    ours: Cell<bool>,
+    broken: Cell<usize>,
+    /// A limit was reached in the file that is open.
+    over: Cell<bool>,
+    /// The file is one of Spotify's.
     found: Cell<bool>,
 }
 
-impl Default for Out {
-    fn default() -> Out {
-        Out { lists: RefCell::default(), left: Cell::new(MAX_ALL), skipped: Cell::new(0), ours: Cell::new(false), found: Cell::new(false) }
+impl<'a> Out<'a> {
+    fn new(stop: &'a AtomicBool) -> Out<'a> {
+        Out { stop, lists: RefCell::default(), left: Cell::new(MAX_ALL), text: Cell::new(MAX_TEXT), unpacked: Cell::new(MAX_UNPACKED), packed: Cell::new(0), skipped: Cell::new(0), broken: Cell::new(0), over: Cell::new(false), found: Cell::new(false) }
     }
-}
 
-impl Out {
+    fn go_on(&self) -> Result<(), String> {
+        if self.stop.load(Relaxed) { Err(STOPPED.into()) } else { Ok(()) }
+    }
+
     fn skip(&self, n: usize) {
         self.skipped.set(self.skipped.get().saturating_add(n));
     }
 
     fn song(&self, to: &mut Vec<Wanted>, w: Option<Wanted>) {
+        let size = |w: &Wanted| w.title.len() + w.artist.len() + w.track.as_ref().map_or(0, |t| t.id.len());
         match w {
-            Some(w) if to.len() < playlist::MAX_SONGS && self.left.get() > 0 => {
+            Some(w) if to.len() < playlist::MAX_SONGS && self.left.get() > 0 && size(&w) <= self.text.get() => {
                 self.left.set(self.left.get() - 1);
+                self.text.set(self.text.get() - size(&w));
                 to.push(w);
             }
             _ => self.skip(1),
@@ -157,8 +200,49 @@ impl Out {
         if all.len() < MAX_LISTS { all.push(List { name: Some(tidy_name(name)).filter(|n| !n.is_empty()).unwrap_or_else(|| "Spotify playlist".into()), songs }) } else { self.skip(songs.len()) }
     }
 
-    fn done(self, broken: usize) -> Found {
-        Found { lists: self.lists.into_inner(), skipped: self.skipped.get(), broken }
+    /// Do this, and take everything back when it fails: half a file isn't worth keeping, since what is missing would never be noticed.
+    fn whole(&self, f: impl FnOnce() -> bool) -> bool {
+        let was = (self.lists.borrow().len(), self.left.get(), self.text.get(), self.skipped.get());
+        let good = f();
+        if !good {
+            self.lists.borrow_mut().truncate(was.0);
+            (self.left.set(was.1), self.text.set(was.2), self.skipped.set(was.3));
+        }
+        good
+    }
+
+    fn done(self) -> Found {
+        Found { lists: self.lists.into_inner(), skipped: self.skipped.get(), broken: self.broken.get(), ..Default::default() }
+    }
+
+    /// Reads a zip, a table from Exportify or one of Spotify's own files. False when it is an ordinary playlist file.
+    fn read(&self, path: &Path) -> Result<bool, String> {
+        let is = |k: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(k));
+        if !is("zip") && !is("json") && !is("csv") {
+            return Ok(false);
+        }
+        (self.over.set(false), self.found.set(false));
+        let mut f = std::fs::File::open(path).map_err(|_| "This file can't be opened. Check its path.")?;
+        if is("zip") {
+            return read_zip(&mut f, self).map(|_| true);
+        }
+        if is("csv") {
+            let mut b = Vec::new();
+            f.take(playlist::MAX_FILE + 1).read_to_end(&mut b).map_err(|_| "This file can't be read.")?;
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            return Ok(b.len() as u64 <= playlist::MAX_FILE && exportify(&b) && add_csv(b, &stem, self));
+        }
+        let before = self.lists.borrow().len();
+        let good = self.whole(|| read_json(&mut Guard::new(f, MAX_JSON, self, true), self).is_ok());
+        self.go_on()?;
+        if self.over.get() {
+            return Err(TOO_BIG.into());
+        }
+        // Anything else that is JSON may still be a playlist of our own, and the other reader has the words for what is wrong with it.
+        match good && self.found.get() {
+            true if self.lists.borrow().len() == before => Err(NOTHING.into()),
+            known => Ok(known),
+        }
     }
 }
 
@@ -166,37 +250,56 @@ impl Out {
 struct Guard<'a, R> {
     from: R,
     left: u64,
-    total: &'a Cell<u64>,
+    o: &'a Out<'a>,
     crc: Crc,
     /// Letters since the last quote; None for tables, which may have none.
     gap: Option<usize>,
     last: u8,
-    over: bool,
 }
 
 impl<'a, R: Read> Guard<'a, R> {
-    fn new(from: R, left: u64, total: &'a Cell<u64>, text: bool) -> Guard<'a, R> {
-        Guard { from, left, total, crc: Crc::new(), gap: text.then_some(0), last: 0, over: false }
+    fn new(from: R, left: u64, o: &'a Out<'a>, text: bool) -> Guard<'a, R> {
+        Guard { from, left, o, crc: Crc::new(), gap: text.then_some(0), last: 0 }
     }
 }
 
 impl<R: Read> Read for Guard<'_, R> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         let n = self.from.read(b)?;
+        let mut over = n as u64 > self.left.min(self.o.unpacked.get());
         if let Some(gap) = &mut self.gap {
             for &c in &b[..n] {
                 *gap = if c == b'"' && self.last != b'\\' { 0 } else { *gap + 1 };
-                self.over |= *gap > MAX_GAP;
+                over |= *gap > MAX_GAP;
                 self.last = c;
             }
         }
-        self.over |= n as u64 > self.left.min(self.total.get());
-        if self.over {
-            return Err(io::Error::other("too big"));
+        if over || self.o.stop.load(Relaxed) {
+            self.o.over.set(self.o.over.get() | over);
+            return Err(io::Error::other("enough"));
         }
         self.left -= n as u64;
-        self.total.set(self.total.get() - n as u64);
+        self.o.unpacked.set(self.o.unpacked.get() - n as u64);
         self.crc.update(&b[..n]);
+        Ok(n)
+    }
+}
+
+/// The bytes as they are in the zip. No honest zip has any of them read twice, and a packed text can be long and still hold nothing.
+struct Packed<'a, R> {
+    from: R,
+    o: &'a Out<'a>,
+}
+
+impl<R: Read> Read for Packed<'_, R> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let n = self.from.read(b)?;
+        let over = n as u64 > self.o.packed.get();
+        if over || self.o.stop.load(Relaxed) {
+            self.o.over.set(self.o.over.get() | over);
+            return Err(io::Error::other("enough"));
+        }
+        self.o.packed.set(self.o.packed.get() - n as u64);
         Ok(n)
     }
 }
@@ -245,7 +348,7 @@ enum Place {
 }
 
 /// One level of the file. Songs are taken one at a time, so that a long file never is in memory as a whole.
-struct Step<'a>(&'a Out, Place);
+struct Step<'a>(&'a Out<'a>, Place);
 
 impl<'de> DeserializeSeed<'de> for Step<'_> {
     type Value = Vec<Wanted>;
@@ -266,7 +369,6 @@ impl<'de> Visitor<'de> for Step<'_> {
         while let Some(key) = a.next_key::<String>()? {
             match (&self.1, key.as_str()) {
                 (Place::Top, "termiplay") => {
-                    o.ours.set(true);
                     return Err(A::Error::custom("ours"));
                 }
                 (Place::Top, "playlists") => {
@@ -372,7 +474,7 @@ fn entries(f: &mut (impl Read + Seek)) -> Result<Vec<Entry>, String> {
 }
 
 /// The bytes of one file, still to be unpacked.
-fn open<'a, F: Read + Seek>(f: &'a mut F, e: &Entry) -> Option<Box<dyn Read + 'a>> {
+fn open<'a, F: Read + Seek>(f: &'a mut F, e: &Entry, o: &'a Out<'a>) -> Option<Box<dyn Read + 'a>> {
     let mut h = [0; 30];
     f.seek(SeekFrom::Start(e.at)).ok()?;
     f.read_exact(&mut h).ok()?;
@@ -380,7 +482,7 @@ fn open<'a, F: Read + Seek>(f: &'a mut F, e: &Entry) -> Option<Box<dyn Read + 'a
         return None;
     }
     f.seek(SeekFrom::Current(two(&h, 26) as i64 + two(&h, 28) as i64)).ok()?;
-    let r = f.take(e.packed);
+    let r = Packed { from: f.take(e.packed), o };
     match e.method {
         0 => Some(Box::new(r)),
         8 => Some(Box::new(DeflateDecoder::new(r))),
@@ -388,10 +490,12 @@ fn open<'a, F: Read + Seek>(f: &'a mut F, e: &Entry) -> Option<Box<dyn Read + 'a
     }
 }
 
-fn read_zip(f: &mut (impl Read + Seek)) -> Result<Found, String> {
-    let (o, total) = (Out::default(), Cell::new(MAX_UNPACKED));
-    let (mut broken, mut history, mut locked) = (0, false, false);
-    for e in entries(f)? {
+fn read_zip(f: &mut (impl Read + Seek), o: &Out) -> Result<(), String> {
+    let (before, mut broken, mut history, mut locked) = (o.lists.borrow().len(), 0, false, false);
+    let all = entries(f)?;
+    o.packed.set(f.seek(SeekFrom::End(0)).map_err(|_| DAMAGED)?);
+    for e in all {
+        o.go_on()?;
         // Only the last part of the name is looked at, and nothing is ever written by it.
         let file = e.name.rsplit(['/', '\\']).next().unwrap_or("");
         let Some((stem, kind)) = file.rsplit_once('.').filter(|(s, _)| !s.is_empty() && !s.starts_with('.') && !e.name.starts_with("__MACOSX")) else { continue };
@@ -404,35 +508,27 @@ fn read_zip(f: &mut (impl Read + Seek)) -> Result<Found, String> {
             locked = true;
             continue;
         }
-        let Some(r) = open(f, &e) else {
-            broken += 1;
-            continue;
-        };
-        let mut g = Guard::new(r, if csv { playlist::MAX_FILE } else { MAX_JSON }, &total, !csv);
-        let (before, left, skipped) = (o.lists.borrow().len(), o.left.get(), o.skipped.get());
-        let good = if csv {
-            let mut b = Vec::new();
-            let good = g.read_to_end(&mut b).is_ok() && g.crc.sum() == e.crc;
-            if good {
-                add_csv(&b, stem, &o);
+        let good = open(f, &e, o).is_some_and(|r| o.whole(|| {
+            let mut g = Guard::new(r, if csv { playlist::MAX_FILE } else { MAX_JSON }, o, !csv);
+            if csv {
+                let mut b = Vec::new();
+                let good = g.read_to_end(&mut b).is_ok() && g.crc.sum() == e.crc;
+                // The table of saved albums has no songs; it isn't a playlist, and no mistake either.
+                good && (add_csv(b, stem, o) || true)
+            } else {
+                read_json(&mut g, o).is_ok() && g.crc.sum() == e.crc
             }
-            good
-        } else {
-            read_json(&mut g, &o).is_ok() && g.crc.sum() == e.crc
-        };
-        if g.over {
+        }));
+        o.go_on()?;
+        if o.over.get() {
+            o.lists.borrow_mut().truncate(before);
             return Err(TOO_BIG.into());
         }
-        if !good {
-            // Half a file isn't worth keeping: what is missing would never be noticed.
-            o.lists.borrow_mut().truncate(before);
-            (o.left.set(left), o.skipped.set(skipped));
-            broken += 1;
-        }
+        broken += usize::from(!good);
     }
-    let r = o.done(broken);
-    if !r.lists.is_empty() {
-        return Ok(r);
+    if o.lists.borrow().len() > before {
+        o.broken.set(o.broken.get() + broken);
+        return Ok(());
     }
     Err(if locked {
         "This zip file has a password. Unpack it, then drop its files here."
@@ -445,19 +541,37 @@ fn read_zip(f: &mut (impl Read + Seek)) -> Result<Found, String> {
     }.into())
 }
 
-fn add_csv(b: &[u8], stem: &str, o: &Out) {
-    // The table of saved albums has no songs; it isn't a playlist, and no mistake either.
-    let Ok(i) = playlist::import(&heading(b), &format!("{stem}.csv")) else { return };
-    let name = stem.replace('_', " ");
-    let name = if ["liked", "liked songs"].contains(&name.to_lowercase().as_str()) { LIKED } else { &name };
+/// False when the table holds no songs.
+fn add_csv(b: Vec<u8>, stem: &str, o: &Out) -> bool {
+    let i = playlist::import(&heading(&b), "table.csv");
+    drop(b);
+    let Ok(i) = i else { return false };
+    let name = source_name(stem);
     let mut songs = Vec::new();
     i.songs.into_iter().for_each(|w| o.song(&mut songs, Some(w)));
     o.skip(i.skipped);
-    o.list(name, songs);
+    let any = !songs.is_empty();
+    o.list(&name, songs);
+    any
+}
+
+/// The playlist's name from Exportify's file name: it writes "_" for spaces, and itself or the browser puts " (1)" behind a name that is there already.
+fn source_name(stem: &str) -> String {
+    let n = stem.strip_suffix(')').and_then(|s| s.rsplit_once(" (")).filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map_or(stem, |(s, _)| s);
+    let name = n.trim_end_matches('_').replace('_', " ");
+    if ["liked", "liked songs"].contains(&name.to_lowercase().as_str()) { LIKED.into() } else { name }
+}
+
+/// A table from Exportify. TermiPlay's own begin the same way, but also have the address of each song's page.
+fn exportify(b: &[u8]) -> bool {
+    let b = heading(b);
+    let head = b.split(|c| *c == b'\n').next().unwrap_or(&[]);
+    let has = |w: &[u8]| head.windows(w.len()).any(|x| x == w);
+    has(b"Track URI") && !has(b"Page Address")
 }
 
 /// Exportify names its columns in the language of the browser. Their order is always the same, so the English names are put there.
-pub fn heading(b: &[u8]) -> Cow<'_, [u8]> {
+fn heading(b: &[u8]) -> Cow<'_, [u8]> {
     const ENGLISH: &[u8] = b"\"Track URI\",\"Track Name\",\"Artist URI(s)\",\"Artist Name(s)\",\"Album URI\",\"Album Name\",\"Album Artist URI(s)\",\"Album Artist Name(s)\",\"Album Release Date\",\"Album Image URL\",\"Disc Number\",\"Track Number\",\"Track Duration (ms)\"\n";
     let Some(end) = b.iter().position(|c| *c == b'\n') else { return b.into() };
     let (head, rows) = (&b[..end], &b[end + 1..]);
@@ -492,18 +606,21 @@ pub fn title(t: &Track) -> Result<Track, String> {
     spotify::title(&t.id).map(|n| Track { title: first_chars(&n, 500).into(), ..t.clone() })
 }
 
-/// The service doesn't want to be asked any more.
+/// The service doesn't want to be asked any more: with a number from the web, in words from the signed-in Spotify.
 fn refused(e: &str) -> bool {
-    ["403", "429", "503"].iter().any(|n| e.contains(&format!("answered {n}")))
+    ["403", "429", "503"].iter().any(|n| e.contains(&format!("answered {n}"))) || e.contains("too many requests") || e.contains("didn't allow this")
 }
 
 /// It has no such song; asking again wouldn't help.
 fn unknown(e: &str) -> bool {
-    e.contains("answered 404") || e.contains("answered 400") || e.contains("doesn't have this song")
+    e.contains("answered 404") || e.contains("answered 400") || e.contains("doesn't have this")
 }
 
 /// Turns what was read into songs. Most files say all that is needed; only the rest is asked for, a few at a time. What is known when it is stopped or refused is kept.
 pub fn find(r: Found, pasted: bool, ask: &Ask) -> Result<Brought, String> {
+    if ask.stop.load(Relaxed) {
+        return Err(STOPPED.into());
+    }
     let key = |w: &Wanted| match &w.track {
         Some(t) if !t.title.is_empty() => None,
         Some(t) => Some(t.id.to_string()),
@@ -519,12 +636,12 @@ pub fn find(r: Found, pasted: bool, ask: &Ask) -> Result<Brought, String> {
     }
     let one = |w: &Wanted| match &w.track {
         Some(t) => match t.service {
-            Service::Spotify => (ask.title)(t).map(Some),
-            _ => Ok(None),
+            Service::Spotify | Service::YouTube => (ask.title)(t).map(Some),
+            Service::Local => Ok(None),
         },
         None => (ask.search)(&playlist::words(w)).map(|v| playlist::best(w, &v).map(|i| v[i].clone())),
     };
-    let (mut known, mut note, mut row) = (HashMap::new(), String::new(), 0);
+    let (mut known, mut note, mut row) = (HashMap::new(), String::new(), Vec::new());
     let n = open.len();
     'all: for (i, some) in open.chunks(AT_ONCE).enumerate() {
         (ask.tell)(format!("Looking up songs: {} of {n}", (i + 1).saturating_mul(AT_ONCE).min(n)));
@@ -538,28 +655,36 @@ pub fn find(r: Found, pasted: bool, ask: &Ask) -> Result<Brought, String> {
                 let all: Vec<_> = left.iter().map(|(_, w)| s.spawn(|| one(w))).collect();
                 all.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(String::new()))).collect()
             });
-            let mut failed = Vec::new();
+            let (mut failed, mut end) = (Vec::new(), None);
+            // All answers of this round count, also those beside a refusal.
             for (x, a) in left.into_iter().zip(answers) {
+                let who = if x.1.track.as_ref().is_some_and(|t| t.service == Service::Spotify) { "Spotify" } else { "YouTube" };
                 match a {
                     Ok(t) => {
-                        row = 0;
+                        row.clear();
                         known.insert(x.0.as_str(), t);
                     }
                     Err(e) if unknown(&e) => {
-                        row = 0;
+                        row.clear();
                         known.insert(x.0.as_str(), None);
                     }
-                    Err(e) if again => {
-                        row += 1;
+                    // Never asked again by itself: that would only make the wait longer.
+                    Err(e) if refused(&e) => end = Some(format!("{who} answers no more for now. Bring them in again later for the rest.")),
+                    Err(_) if again => {
+                        row.push(x.0.as_str());
                         known.insert(x.0.as_str(), None);
-                        if refused(&e) || row >= IN_A_ROW {
-                            let who = if x.1.track.is_some() { "Spotify" } else { "YouTube" };
-                            note = if refused(&e) { format!("{who} answers no more for now. Bring them in again later for the rest.") } else { format!("{who} can't be reached. Bring them in again later for the rest.") };
-                            break 'all;
+                        if row.len() >= IN_A_ROW {
+                            end.get_or_insert(format!("{who} can't be reached. Bring them in again later for the rest."));
                         }
                     }
                     Err(_) => failed.push(x),
                 }
+            }
+            if let Some(m) = end {
+                // Without a connection these weren't really asked for.
+                row.iter().for_each(|k| drop(known.remove(k)));
+                note = m;
+                break 'all;
             }
             left = failed;
             if left.is_empty() {
@@ -567,7 +692,10 @@ pub fn find(r: Found, pasted: bool, ask: &Ask) -> Result<Brought, String> {
             }
         }
     }
-    let mut b = Brought { pasted, skipped: r.skipped, note, ..Default::default() };
+    let mut b = Brought { pasted, skipped: r.skipped, files: r.files, note, ..Default::default() };
+    if pasted {
+        b.open = open.iter().filter(|(k, _)| !known.contains_key(k.as_str())).take(MAX_OPEN).map(|(k, _)| k.clone()).collect();
+    }
     for l in &r.lists {
         let songs: Vec<Track> = l.songs.iter().filter_map(|w| match key(w) {
             None => w.track.clone(),
@@ -585,7 +713,7 @@ pub fn find(r: Found, pasted: bool, ask: &Ask) -> Result<Brought, String> {
     match b.lists.is_empty() {
         false => Ok(b),
         true if b.note.is_empty() => Err("None of these songs could be found.".into()),
-        true if ask.stop.load(Relaxed) => Err("Stopped.".into()),
+        true if ask.stop.load(Relaxed) => Err(STOPPED.into()),
         true => Err(b.note),
     }
 }
@@ -608,49 +736,95 @@ pub struct Kept {
     pub made: Vec<u64>,
     pub added: Vec<(u64, Vec<Track>)>,
     pub songs: usize,
+    /// Songs here already whose artist or length became known.
+    pub filled: usize,
 }
 
-/// The name without the number that `Playlists::create` may have put behind it.
-fn base(name: &str) -> String {
-    let n = name.trim_end_matches(|c: char| c.is_ascii_digit());
-    (if n.len() < name.len() && n.ends_with(' ') { n.trim_end() } else { name }).to_lowercase()
-}
-
-fn id_of(t: &Track) -> (Service, &str) {
-    (t.service, &t.id)
-}
-
-/// Puts the songs into the playlists they came into last time, or into new ones. Songs that are there already stay as they are.
-pub fn keep(own: &mut Playlists, lists: Vec<(String, Vec<Track>)>, pasted: bool) -> Kept {
-    let (mut k, mut taken) = (Kept::default(), HashSet::new());
-    for (name, tracks) in lists {
-        let ids: HashSet<_> = tracks.iter().map(id_of).collect();
-        let low = tidy_name(&name).to_lowercase();
-        // A playlist with this name but with other songs is the user's own, so it needs a song in common.
-        let same = own.all.iter().filter(|p| !taken.contains(&p.id)).filter_map(|p| {
-            let (exact, named) = (p.name.to_lowercase() == low, base(&p.name) == low);
-            if !(exact || named || pasted) {
-                return None;
-            }
-            let n = p.tracks.iter().filter(|t| ids.contains(&id_of(t))).count();
-            // Links have no name, and the user may have given one since: most of the playlist must be among them.
-            let fits = !pasted || (n * 2 >= p.tracks.len() && (exact || named || n >= 3));
-            (n > 0 && fits).then_some((n, exact, std::cmp::Reverse(p.id)))
-        }).max().map(|(_, _, id)| id.0);
-        let id = same.unwrap_or_else(|| own.create(&name));
-        taken.insert(id);
+/// Puts the songs into the playlists they came into last time, or into new ones. A playlist that wasn't brought in is never touched, whatever its name and songs.
+pub fn keep(own: &mut Playlists, b: Brought) -> Kept {
+    let mut k = Kept { filled: fill(own, &b.lists), ..Default::default() };
+    let to = same(own, &b);
+    let mut used = own.names();
+    for ((name, tracks), old) in b.lists.into_iter().zip(to) {
+        let id = old.unwrap_or_else(|| own.create_among(&name, &mut used));
         let Some(p) = own.all.iter_mut().find(|p| p.id == id) else { continue };
-        let mut there: HashSet<(Service, String)> = p.tracks.iter().map(|t| (t.service, t.id.to_string())).collect();
-        let new: Vec<Track> = tracks.into_iter().filter(|t| there.insert((t.service, t.id.to_string()))).collect();
-        p.tracks.extend(new.iter().cloned());
+        let m = p.from.get_or_insert_with(|| Mark { name, pasted: b.pasted, ..Default::default() });
+        m.open = b.open.clone();
+        let gone: HashSet<&str> = m.gone.iter().map(|g| &**g).collect();
+        let tracks: Vec<Track> = tracks.into_iter().filter(|t| !gone.contains(&*t.id)).collect();
+        let new = own.add_all(id, &tracks);
         k.songs += new.len();
-        if same.is_none() {
+        if old.is_none() {
             k.made.push(id);
         } else if !new.is_empty() {
             k.added.push((id, new));
         }
     }
     k
+}
+
+/// For each list the playlist that it became last time.
+fn same(own: &Playlists, b: &Brought) -> Vec<Option<u64>> {
+    let mut to = vec![None; b.lists.len()];
+    // Which playlists hold a song, or held it before the user took it out.
+    let mut holds: HashMap<(String, &str), Vec<usize>> = HashMap::new();
+    let group = |m: &Mark| if m.pasted { String::new() } else { m.name.to_lowercase() };
+    let marked = || own.all.iter().enumerate().filter_map(|(i, p)| Some((i, p, p.from.as_ref().filter(|m| m.pasted == b.pasted)?)));
+    for (i, p, m) in marked() {
+        for id in p.tracks.iter().map(|t| &*t.id).chain(m.gone.iter().map(|g| &**g)) {
+            let v = holds.entry((group(m), id)).or_default();
+            if v.last() != Some(&i) {
+                v.push(i);
+            }
+        }
+    }
+    // Two playlists may have the same name, so the pairs with the most songs in common go first.
+    let mut pairs = Vec::new();
+    for (l, (name, tracks)) in b.lists.iter().enumerate() {
+        let name = if b.pasted { String::new() } else { name.to_lowercase() };
+        let ids: HashSet<&str> = tracks.iter().map(|t| &*t.id).collect();
+        let mut common: HashMap<usize, usize> = HashMap::new();
+        for id in &ids {
+            holds.get(&(name.clone(), *id)).into_iter().flatten().for_each(|i| *common.entry(*i).or_default() += 1);
+        }
+        for (i, n) in common {
+            let (p, m) = (&own.all[i], own.all[i].from.as_ref());
+            // Links have no name. It is the same paste when both are mostly the same songs, or when it goes on with what was stopped.
+            let all: HashSet<&str> = ids.iter().copied().chain(b.open.iter().map(String::as_str)).collect();
+            let open = m.map_or(&[][..], |m| &m.open);
+            let goes_on = !open.is_empty() && open.iter().filter(|o| all.contains(o.as_str())).count() * 2 > open.len();
+            let most = n * 2 > p.tracks.len() && (n * 2 > ids.len() || goes_on);
+            if !b.pasted || most {
+                pairs.push((n, Reverse(l), Reverse(i)));
+            }
+        }
+    }
+    pairs.sort_unstable_by(|a, b| b.cmp(a));
+    let mut taken = HashSet::new();
+    for (_, l, i) in pairs {
+        if to[l.0].is_none() && taken.insert(i.0) {
+            to[l.0] = Some(own.all[i.0].id);
+        }
+    }
+    to
+}
+
+/// Songs that were brought in by links have no artist. When a file knows more about them, it is put there.
+fn fill(own: &mut Playlists, lists: &[(String, Vec<Track>)]) -> usize {
+    let known: HashMap<&str, &Track> = lists.iter().flat_map(|l| &l.1).filter(|t| !t.artist.is_empty() || t.secs > 0).map(|t| (&*t.id, t)).collect();
+    let mut n = 0;
+    for t in own.all.iter_mut().filter(|p| p.from.is_some()).flat_map(|p| &mut p.tracks) {
+        let Some(k) = known.get(&*t.id).filter(|_| t.artist.is_empty() || t.secs == 0) else { continue };
+        let (artist, secs) = (t.artist.is_empty() && !k.artist.is_empty(), t.secs == 0 && k.secs > 0);
+        if artist {
+            t.artist = k.artist.clone();
+        }
+        if secs {
+            t.secs = k.secs;
+        }
+        n += usize::from(artist || secs);
+    }
+    n
 }
 
 #[cfg(test)]
@@ -716,8 +890,52 @@ mod tests {
         o
     }
 
+    static GO: AtomicBool = AtomicBool::new(false);
+
     fn unzip(b: Vec<u8>) -> Result<Found, String> {
-        read_zip(&mut Cursor::new(b))
+        let o = Out::new(&GO);
+        read_zip(&mut Cursor::new(b), &o).map(|_| o.done())
+    }
+
+    /// One text, packed: pieces that come again and again, without all of it in memory.
+    fn pack(pieces: impl Iterator<Item = Vec<u8>>) -> (Vec<u8>, u32, u32) {
+        let (mut e, mut crc) = (flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast()), Crc::new());
+        for p in pieces {
+            e.write_all(&p).unwrap();
+            crc.update(&p);
+        }
+        (e.finish().unwrap(), crc.sum(), crc.amount())
+    }
+
+    /// Spotify's JSON of about this many MB with one song in it, and with quotes as often as a real one.
+    fn long(mb: usize) -> (Vec<u8>, u32, u32) {
+        let pad = format!("\"{}\",", "a".repeat(1021)).repeat(1024).into_bytes();
+        let start = br#"{"tracks":[{"track":"Zombie","artist":"The Cranberries"}],"x":["#.to_vec();
+        pack(std::iter::once(start).chain(std::iter::repeat_n(pad, mb)).chain(std::iter::once(b"1]}".to_vec())))
+    }
+
+    /// A zip of packed files. With `over`, every name points to the first file.
+    fn zip_of(files: &[(&str, &(Vec<u8>, u32, u32))], over: bool) -> Vec<u8> {
+        let (mut o, mut table) = (Vec::new(), Vec::new());
+        for (i, (name, (packed, crc, size))) in files.iter().enumerate() {
+            let at = if over { 0 } else { o.len() as u32 };
+            let mut about = [20u16, 0x800, 8, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+            about.extend([*crc, packed.len() as u32, *size].iter().flat_map(|v| v.to_le_bytes()));
+            about.extend((name.len() as u16).to_le_bytes());
+            about.extend([0, 0]);
+            if i == 0 || !over {
+                o.extend([b"PK\x03\x04", &about[..], name.as_bytes(), packed].concat());
+            }
+            table.extend([b"PK\x01\x02\x14\x00", &about[..], &[0; 10], &at.to_le_bytes(), name.as_bytes()].concat());
+        }
+        let (at, n) = (o.len() as u32, (files.len() as u16).to_le_bytes());
+        o.extend(&table);
+        o.extend([&b"PK\x05\x06\0\0\0\0"[..], &n, &n, &(table.len() as u32).to_le_bytes(), &at.to_le_bytes(), &[0, 0]].concat());
+        o
+    }
+
+    fn bring(lists: Vec<(String, Vec<Track>)>, pasted: bool) -> Brought {
+        Brought { lists, pasted, ..Default::default() }
     }
 
     /// As in a package of 2025.
@@ -734,8 +952,8 @@ mod tests {
     }
 
     fn json(s: &str) -> Result<Found, serde_json::Error> {
-        let o = Out::default();
-        read_json(s.as_bytes(), &o).map(|_| o.done(0))
+        let o = Out::new(&GO);
+        read_json(s.as_bytes(), &o).map(|_| o.done())
     }
 
     const EXPORTIFY: &str = "\"Track URI\",\"Track Name\",\"Artist URI(s)\",\"Artist Name(s)\",\"Album URI\",\"Album Name\",\"Album Artist URI(s)\",\"Album Artist Name(s)\",\"Album Release Date\",\"Album Image URL\",\"Disc Number\",\"Track Number\",\"Track Duration (ms)\",\"Track Preview URL\"\n";
@@ -746,13 +964,16 @@ mod tests {
 
     #[test]
     fn links_from_the_spotify_app() {
-        assert_eq!(links(&format!("{}\r\n{}?si=ab\n{}\n", link(1), link(2), link(1))), Some(vec![id(1), id(2)]));
-        assert_eq!(links(&format!("{} {} https://open.spotify.com/local/a/b/c/200 https://open.spotify.com/episode/{:022}", id(3), link(4), 5)), Some(vec![id(3), id(4)]));
-        for other in ["", "two words", &link(1), &format!("{} {}", link(1), link(1)), &format!("listen {} {}", link(1), link(2)), &format!("{} {} https://evil.example/x", link(1), link(2))] {
+        assert_eq!(links(&format!("{}\r\n{}?si=ab\n{}\n", link(1), link(2), link(1))), Some((vec![id(1), id(2)], 0)));
+        let others = format!("https://open.spotify.com/local/a/b/c/200 https://open.spotify.com/episode/{:022} https://open.spotify.com/album/{:022}", 5, 6);
+        assert_eq!(links(&format!("{} {} {others}", id(3), link(4))), Some((vec![id(3), id(4)], 3)));
+        assert_eq!(links(&others), Some((vec![], 3)));
+        for other in ["", "two words", &link(1), &format!("listen {} {}", link(1), link(2)), &format!("{} {} https://evil.example/x", link(1), link(2))] {
             assert_eq!(links(other), None, "{other}");
         }
         let many: String = (0..6000).map(|n| link(n) + "\n").collect();
-        assert_eq!(links(&many).unwrap().len(), playlist::MAX_SONGS);
+        let (v, left) = links(&many).unwrap();
+        assert_eq!((v.len(), left), (playlist::MAX_SONGS, 6000 - playlist::MAX_SONGS));
     }
 
     #[test]
@@ -839,8 +1060,15 @@ mod tests {
         assert_eq!(unzip(bomb).unwrap_err(), TOO_BIG);
         assert_eq!(unzip(zip(&[("Playlist1.json", &huge[..200_000])], 8)).unwrap_err(), TOO_BIG, "long before the size does it");
         assert_eq!(unzip(zip(&[("a.csv", &vec![b'a'; 21 << 20])], 8)).unwrap_err(), TOO_BIG);
-        // Too deep.
-        assert_eq!(unzip(zip(&[("Playlist1.json", "[{\"a\":".repeat(50_000).as_bytes())], 8)).unwrap_err(), DAMAGED);
+        // Very deep, where a value is read past and where it is read.
+        let deep = |n: usize| "[".repeat(n) + &"]".repeat(n);
+        for at in [r#"{"x":DEEP,"tracks":[{"track":"a"}]}"#, r#"{"playlists":[{"y":DEEP,"items":[{"track":{"trackName":"a","z":DEEP},"localTrack":DEEP}]}]}"#] {
+            assert_eq!(unzip(zip(&[("Playlist1.json", at.replace("DEEP", &deep(30_000)).as_bytes())], 8)).unwrap().lists[0].songs.len(), 1);
+            assert_eq!(unzip(zip(&[("Playlist1.json", at.replace("DEEP", &deep(3_000_000)).as_bytes())], 8)).unwrap_err(), TOO_BIG);
+        }
+        for at in ["DEEP", r#"{"playlists":DEEP}"#, r#"{"playlists":[{"items":DEEP}]}"#, r#"{"playlists":[{"items":[{"track":{"trackName":DEEP}}]}]}"#] {
+            assert_eq!(unzip(zip(&[("Playlist1.json", at.replace("DEEP", &deep(30_000)).as_bytes())], 8)).unwrap_err(), DAMAGED, "{at}");
+        }
         // A password, and a table that promises more files than there are.
         let mut b = zip(&[("Playlist1.json", p.as_bytes())], 8);
         let at = b.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
@@ -862,21 +1090,120 @@ mod tests {
     }
 
     #[test]
-    fn files_on_the_disk() {
-        let d = std::env::temp_dir().join(format!("tp-bring-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let put = |n: &str, b: &[u8]| {
-            let p = d.join(n);
-            std::fs::write(&p, b).unwrap();
-            read(&p)
-        };
-        assert_eq!(put("Playlist1 (2).json", playlists().as_bytes()).unwrap().unwrap().lists.len(), 1);
-        assert_eq!(put("a.ZIP", &zip(&[("YourLibrary.json", library().as_bytes())], 8)).unwrap().unwrap().lists[0].name, LIKED);
-        for (n, b) in [("own.json", &br#"{"termiplay":1,"name":"x","tracks":[{"service":"YouTube","id":"a"}]}"#[..]), ("odd.json", b"[1]"), ("cut.json", b"{\"playlists\":[{"), ("x.csv", b"Title\na")] {
-            assert!(put(n, b).unwrap().is_none(), "{n} is for the other reader");
+    fn big_files_end_at_the_limits() {
+        // One that is in order, so that only the size can be what is wrong.
+        let (small, big, most) = (long(1), long(70), long(60));
+        assert_eq!(unzip(zip_of(&[("YourLibrary.json", &most), ("YourLibrary2.json", &most), ("YourLibrary3.json", &most)], false)).unwrap().lists.len(), 3);
+        assert_eq!(unzip(zip_of(&[("YourLibrary.json", &big)], false)).unwrap_err(), TOO_BIG, "one file");
+        let names = ["YourLibrary.json", "YourLibrary2.json", "YourLibrary3.json", "YourLibrary4.json"];
+        assert_eq!(unzip(zip_of(&names.map(|n| (n, &most)), false)).unwrap_err(), TOO_BIG, "all files");
+        assert_eq!(unzip(zip_of(&names.map(|n| (n, &most)), true)).unwrap_err(), TOO_BIG, "the same place four times");
+        assert_eq!(unzip(zip_of(&names.map(|n| (n, &small)), true)).unwrap_err(), TOO_BIG, "also when it is small");
+        // A table of files that is too long, by its names and by their number.
+        let none = (Vec::new(), 0, 0);
+        for (n, name) in [(9_000, "n".repeat(600)), (MAX_ENTRIES, "n".into())] {
+            let mut v = vec![("YourLibrary.json", &small)];
+            v.extend(std::iter::repeat_n((name.as_str(), &none), n));
+            assert_eq!(unzip(zip_of(&v, false)).unwrap_err(), TOO_BIG);
+            v.truncate(5_000);
+            assert_eq!(unzip(zip_of(&v, false)).unwrap().lists.len(), 1);
         }
-        assert!(put("b.zip", b"no").is_err() && read(&d.join("gone.zip")).is_err());
-        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn packed_text_that_holds_nothing_ends() {
+        // Empty blocks, each five bytes, with the same place named twice.
+        let empty = ([0u8, 0, 0, 0xff, 0xff].repeat(200_000), 0, 0);
+        let o = Out::new(&GO);
+        let z = zip_of(&[("Playlist1.json", &empty), ("Playlist2.json", &empty)], true);
+        assert!(read_zip(&mut Cursor::new(z), &o).is_err() && o.over.get());
+    }
+
+    #[test]
+    fn a_stop_ends_the_reading() {
+        let stop = AtomicBool::new(true);
+        let z = zip(&[("Playlist1.json", playlists().as_bytes())], 8);
+        assert_eq!(read_zip(&mut Cursor::new(&z), &Out::new(&stop)).unwrap_err(), STOPPED);
+        // In the middle of a file, packed or not.
+        let o = Out::new(&stop);
+        o.packed.set(100);
+        assert!(Packed { from: &b"abc"[..], o: &o }.read(&mut [0; 9]).is_err() && Guard::new(&b"abc"[..], 9, &o, true).read(&mut [0; 9]).is_err() && !o.over.get());
+        // Nothing arrives afterwards, though everything about the songs is known.
+        let known = || Found { lists: vec![List { name: "A".into(), songs: from_links(vec![track(1)], 0).lists.remove(0).songs }], ..Default::default() };
+        assert_eq!(look(known(), &stop, &named, &|_| Ok(vec![])).unwrap_err(), STOPPED);
+        assert!(look(known(), &GO, &named, &|_| Ok(vec![])).is_ok());
+    }
+
+    #[test]
+    fn the_text_of_an_import_is_limited() {
+        let item = |n: usize| format!(r#"{{"track":{{"trackName":"{}","artistName":"{}","trackUri":"{}"}}}}"#, "夜".repeat(1000), "駆".repeat(1000), id(n));
+        let list = format!(r#"{{"name":"L","items":[{}]}}"#, (0..2000).map(item).collect::<Vec<_>>().join(","));
+        let r = json(&format!(r#"{{"playlists":[{}]}}"#, vec![list; 6].join(","))).unwrap();
+        let songs: Vec<&Wanted> = r.lists.iter().flat_map(|l| &l.songs).collect();
+        assert!(songs.iter().all(|w| w.title.chars().count() == 200 && w.artist.chars().count() == 200));
+        let text: usize = songs.iter().map(|w| w.title.len() + w.artist.len() + w.track.as_ref().unwrap().id.len()).sum();
+        assert!(text <= MAX_TEXT && text > MAX_TEXT - 2000 && songs.len() + r.skipped == 12_000, "{text}");
+    }
+
+    /// Files for one test, gone afterwards.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let d = std::env::temp_dir().join(format!("tp-bring-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&d).unwrap();
+            Dir(d)
+        }
+        fn put(&self, n: &str, b: &[u8]) -> PathBuf {
+            std::fs::write(self.0.join(n), b).unwrap();
+            self.0.join(n)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn other(p: &Path) -> Result<playlist::Import, String> {
+        playlist::import(&std::fs::read(p).unwrap(), &p.file_name().unwrap().to_string_lossy())
+    }
+
+    #[test]
+    fn files_on_the_disk() {
+        let d = Dir::new("disk");
+        let read = |n: &str, b: &[u8]| {
+            let (o, p) = (Out::new(&GO), d.put(n, b));
+            o.read(&p).map(|known| known.then(|| o.done()))
+        };
+        assert_eq!(read("Playlist1 (2).json", playlists().as_bytes()).unwrap().unwrap().lists.len(), 1);
+        assert_eq!(read("a.ZIP", &zip(&[("YourLibrary.json", library().as_bytes())], 8)).unwrap().unwrap().lists[0].name, LIKED);
+        for (n, stem) in [("road_trip (1).csv", "road trip"), ("liked.csv", LIKED), ("Liked_Songs_.csv", LIKED), ("mix_(2).csv", "mix (2)")] {
+            assert_eq!(read(n, format!("{EXPORTIFY}{}", row(1)).as_bytes()).unwrap().unwrap().lists[0].name, stem);
+        }
+        let own = playlist::export(&playlist::Playlist { id: 1, name: "x".into(), tracks: vec![track(1)], from: None }, playlist::Format::Csv);
+        for (n, b) in [("own.json", &br#"{"termiplay":1,"name":"x","tracks":[{"service":"YouTube","id":"a"}]}"#[..]), ("odd.json", b"[1]"), ("cut.json", b"{\"playlists\":[{"), ("x.csv", b"Title\na"), ("own.csv", own.as_bytes())] {
+            assert!(read(n, b).unwrap().is_none(), "{n} is for the other reader");
+        }
+        assert!(read("b.zip", b"no").is_err() && Out::new(&GO).read(&d.0.join("gone.zip")).is_err());
+    }
+
+    #[test]
+    fn files_without_playlists_are_counted() {
+        let d = Dir::new("many");
+        let mut v = vec![d.put("Userdata.json", b"{\"username\":\"x\"}"), d.put("StreamingHistory_music_0.json", b"[{\"msPlayed\":1}]"), d.put("broken.zip", b"no")];
+        assert_eq!(read_all(&v, &GO, &other).unwrap_err(), "There are no playlists in these files.");
+        assert!(read_all(&v[..1], &GO, &other).unwrap_err().contains("isn't a playlist"), "of one file the reason is told");
+        v.push(d.put("Playlist1.json", playlists().as_bytes()));
+        v.extend((0..60).map(|i| d.put(&format!("Other{i}.json"), b"[]")));
+        v.push(d.put("YourLibrary.json", library().as_bytes()));
+        v.push(d.put("mine.txt", b"Band - Song"));
+        let r = read_all(&v, &GO, &other).unwrap();
+        assert_eq!((r.lists.len(), r.files, r.ordinary), (3, 63, true), "the last ones are beyond the 50th");
+        let many = vec![v[0].clone(); MAX_FILES + 7];
+        assert_eq!(read_all(&[&v[3..4], &many].concat(), &GO, &other).unwrap().files, MAX_FILES + 7);
+        assert_eq!(read_all(&v, &AtomicBool::new(true), &other).unwrap_err(), STOPPED);
     }
 
     /// Ask without waiting.
@@ -891,7 +1218,7 @@ mod tests {
     #[test]
     fn only_unknown_songs_are_asked_for_and_only_once() {
         let asked = Mutex::new(Vec::new());
-        let mut r = from_links(pasted(vec![id(1), id(2), id(3)], [track(2)].iter()));
+        let mut r = from_links(pasted(vec![id(1), id(2), id(3)], [track(2)].iter()), 0);
         let again = r.lists[0].songs.clone();
         r.lists.push(List { name: "B".into(), songs: again });
         r.lists[1].songs.push(Wanted { title: "Payphone".into(), artist: "Maroon 5".into(), secs: 0, track: None });
@@ -910,11 +1237,17 @@ mod tests {
     #[test]
     fn a_refusal_ends_it_and_keeps_what_is_there() {
         let asked = AtomicUsize::new(0);
-        let many = || from_links(pasted((0..30).map(id).collect(), [].iter()));
-        let b = look(many(), &AtomicBool::new(false), &|t| if asked.fetch_add(1, Relaxed) < 9 { named(t) } else { Err("The server answered 429.".into()) }, &|_| Ok(vec![])).unwrap();
-        assert_eq!((b.lists[0].1.len(), b.missing), (9, 1));
-        assert!(b.note.contains("Spotify answers no more"), "{}", b.note);
-        assert!(asked.load(Relaxed) <= 15, "it doesn't go on asking");
+        let many = || from_links(pasted((0..30).map(id).collect(), [].iter()), 0);
+        for refusal in ["The server answered 429.", "The server answered 403.", "The server answered 503.", "Spotify is busy with too many requests. Try again in a minute.", "Spotify didn't allow this."] {
+            asked.store(0, Relaxed);
+            // The eleventh is refused while the two beside it are answered.
+            let b = look(many(), &GO, &|t| {
+                asked.fetch_add(1, Relaxed);
+                if *t.id == *id(10) { Err(refusal.into()) } else { named(t) }
+            }, &|_| Ok(vec![])).unwrap();
+            assert_eq!((b.lists[0].1.len(), b.missing, asked.load(Relaxed)), (11, 0, 12), "{refusal}");
+            assert!(b.note.contains("Spotify answers no more") && b.open.len() == 19 && b.open[0] == id(10), "{}", b.note);
+        }
         let e = look(many(), &AtomicBool::new(false), &|_| Err("No connection.".into()), &|_| Ok(vec![])).unwrap_err();
         assert!(e.contains("can't be reached"), "{e}");
         // One failure is tried once more, and a song that is gone isn't a failure.
@@ -930,37 +1263,140 @@ mod tests {
     #[test]
     fn a_stop_keeps_what_is_there() {
         let stop = AtomicBool::new(false);
-        let b = look(from_links(pasted((0..30).map(id).collect(), [].iter())), &stop, &|t| {
+        let b = look(from_links(pasted((0..30).map(id).collect(), [].iter()), 0), &stop, &|t| {
             stop.store(true, Relaxed);
             named(t)
         }, &|_| Ok(vec![])).unwrap();
         assert!(b.lists[0].1.len() == AT_ONCE && b.missing == 0 && b.note.starts_with("Stopped."));
     }
 
+    /// Links to YouTube in a text file are asked for like the others.
     #[test]
-    fn once_more_adds_only_what_is_new() {
-        let mut own = Playlists::default();
-        let list = |name: &str, v: std::ops::Range<usize>| (name.to_string(), v.map(track).collect::<Vec<_>>());
-        let mine = own.create("Rock");
-        own.add(mine, &track(99));
-        let k = keep(&mut own, vec![list("Rock", 0..3), list("Rock", 10..12), list("Jazz", 20..22)], false);
-        assert_eq!((k.made.len(), k.songs, own.get(mine).unwrap().tracks.len()), (3, 7, 1), "a playlist of the same name with other songs stays alone");
-        assert_eq!(own.all.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Rock", "Rock 2", "Rock 3", "Jazz"]);
-        assert_eq!(keep(&mut own, vec![list("Rock", 0..3), list("Rock", 10..12), list("Jazz", 20..22)], false), Kept::default());
-        let k = keep(&mut own, vec![list("Rock", 10..14), list("Rock", 0..4)], false);
-        assert_eq!((k.made.len(), k.songs, own.all.len()), (0, 3, 4));
-        assert_eq!(own.all.iter().map(|p| p.tracks.len()).collect::<Vec<_>>(), [1, 4, 4, 2]);
+    fn bare_youtube_links_are_looked_up() {
+        let t = |i: &str| Wanted { title: String::new(), artist: String::new(), secs: 0, track: Some(Track { service: Service::YouTube, id: i.into(), title: "".into(), artist: "".into(), secs: 0, cover: None }) };
+        let r = Found { lists: vec![List { name: "A".into(), songs: vec![t("aaaaaaaaaaa"), t("bbbbbbbbbbb")] }], ..Default::default() };
+        let asked = AtomicUsize::new(0);
+        let b = look(r, &GO, &|t| {
+            asked.fetch_add(1, Relaxed);
+            if t.id.starts_with('a') { named(t) } else { Err("YouTube doesn't have this song, or it is private.".into()) }
+        }, &|_| Ok(vec![])).unwrap();
+        assert_eq!((b.lists[0].1.len(), b.missing, b.note.as_str(), asked.load(Relaxed)), (1, 1, "", 2));
+    }
+
+    fn songs(name: &str, v: std::ops::Range<usize>) -> (String, Vec<Track>) {
+        (name.to_string(), v.map(track).collect())
+    }
+
+    fn sizes(own: &Playlists) -> Vec<(&str, usize)> {
+        own.all.iter().map(|p| (p.name.as_str(), p.tracks.len())).collect()
     }
 
     #[test]
-    fn pasted_links_find_their_playlist_again() {
+    fn playlists_of_the_user_are_never_touched() {
         let mut own = Playlists::default();
-        let songs = |v: std::ops::Range<usize>| vec![(PASTED.to_string(), v.map(track).collect::<Vec<_>>())];
-        let id = keep(&mut own, songs(0..20), true).made[0];
+        for (name, v) in [("Chill", 0..5), ("Summer 2024", 20..30), ("Favs", 40..60)] {
+            let id = own.create(name);
+            own.add_all(id, &songs("", v).1);
+        }
+        keep(&mut own, bring(vec![songs("Chill", 4..304), songs("Summer", 20..32)], false));
+        keep(&mut own, bring(vec![songs(PASTED, 40..237)], true));
+        assert_eq!(sizes(&own), [("Chill", 5), ("Summer 2024", 10), ("Favs", 20), ("Chill 2", 300), ("Summer", 12), (PASTED, 197)]);
+    }
+
+    #[test]
+    fn once_more_adds_only_what_is_new() {
+        let mut own = Playlists::default();
+        let all = || bring(vec![songs("Rock", 0..3), songs("Rock", 10..12), songs("Jazz", 20..22)], false);
+        let k = keep(&mut own, all());
+        assert_eq!((k.made.len(), k.songs), (3, 7));
+        // Its name here may change; the name there counts.
+        own.rename(k.made[2], "Evenings");
+        assert_eq!(keep(&mut own, all()), Kept::default());
+        // The most songs in common decide, in whatever order they come.
+        let k = keep(&mut own, bring(vec![songs("rock", 2..14), songs("Rock", 0..4), songs("Jazz", 20..23)], false));
+        assert_eq!((k.made.len(), k.songs), (0, 10 + 1 + 1));
+        assert_eq!(sizes(&own), [("Rock", 4), ("Rock 2", 12), ("Evenings", 3)]);
+        // The mark is kept in the file, and older files have none.
+        let read: Playlists = serde_json::from_str(&serde_json::to_string(&own).unwrap()).unwrap();
+        assert_eq!(read.all, own.all);
+        let old: Playlists = serde_json::from_str(r#"{"all":[{"id":1,"name":"x","tracks":[]}]}"#).unwrap();
+        assert!(old.all[0].from.is_none() && !serde_json::to_string(&old).unwrap().contains("from"));
+    }
+
+    #[test]
+    fn songs_that_were_taken_out_stay_out() {
+        let mut own = Playlists::default();
+        let id = keep(&mut own, bring(vec![songs("A", 0..4)], false)).made[0];
+        own.drop_song(id, 1);
+        let (at, t) = (0, own.drop_song(id, 0).unwrap());
+        let k = keep(&mut own, bring(vec![songs("A", 0..5)], false));
+        assert_eq!((k.songs, own.get(id).unwrap().tracks.len()), (1, 3));
+        // Undo makes it an ordinary song again.
+        assert!(own.put_back(id, at, t));
+        own.take_out(id, &[track(0)]);
+        assert_eq!(keep(&mut own, bring(vec![songs("A", 0..5)], false)).songs, 1);
+        let m = own.get(id).unwrap().from.clone().unwrap();
+        assert_eq!(m.gone.len(), 1);
+        let id = keep(&mut own, bring(vec![songs("Long", 0..3000)], false)).made[0];
+        (0..3000).for_each(|_| drop(own.drop_song(id, 0)));
+        assert_eq!(own.get(id).unwrap().from.as_ref().unwrap().gone.len(), 1000, "it stays small");
+    }
+
+    #[test]
+    fn the_same_paste_is_known_again() {
+        let mut own = Playlists::default();
+        let paste = |own: &mut Playlists, v| keep(own, bring(vec![songs(PASTED, v)], true));
+        let id = paste(&mut own, 0..20).made[0];
         own.rename(id, "Summer");
-        assert_eq!(keep(&mut own, songs(0..25), true).added[0].1.len(), 5, "under its new name too");
-        assert_eq!(keep(&mut own, songs(0..4), true).made.len(), 1, "a few songs of a long playlist are a playlist of their own");
-        assert_eq!(keep(&mut own, songs(50..60), true).made.len(), 1);
+        assert_eq!(paste(&mut own, 0..25).added[0].1.len(), 5, "under its new name too");
+        assert_eq!(paste(&mut own, 0..4).made.len(), 1, "a few songs of a long playlist are a playlist of their own");
+        assert_eq!(paste(&mut own, 20..60).made.len(), 1, "another playlist with some of the same songs");
+        assert_eq!(paste(&mut own, 100..110).made.len(), 1);
+        assert_eq!(keep(&mut own, bring(vec![songs("Summer", 0..25)], false)).made.len(), 1, "a file is no paste");
+    }
+
+    #[test]
+    fn a_stopped_paste_goes_on_in_the_same_playlist() {
+        let mut own = Playlists::default();
+        let part = |v: std::ops::Range<usize>| Brought { open: (v.end..100).take(MAX_OPEN).map(id).collect(), ..bring(vec![songs(PASTED, v)], true) };
+        let made = keep(&mut own, part(0..20)).made[0];
+        assert_eq!(keep(&mut own, part(0..60)).added, [(made, songs("", 20..60).1)]);
+        assert_eq!(keep(&mut own, part(0..100)).added.len(), 1);
+        assert!(own.get(made).unwrap().from.as_ref().unwrap().open.is_empty());
+    }
+
+    #[test]
+    fn a_file_fills_in_what_links_do_not_tell() {
+        let mut own = Playlists::default();
+        let bare = |n| Track { artist: "".into(), ..track(n) };
+        keep(&mut own, bring(vec![(PASTED.into(), vec![bare(1), bare(2)])], true));
+        let mine = own.create("Mine");
+        own.add(mine, &bare(1));
+        let k = keep(&mut own, bring(vec![("Zip".into(), vec![Track { secs: 200, ..track(1) }])], false));
+        assert_eq!(k.filled, 1);
+        let t = &own.all[0].tracks;
+        assert_eq!((&*t[0].artist, t[0].secs, &*t[1].artist, &*own.get(mine).unwrap().tracks[0].artist), ("Band", 200, "", ""));
+        // What is known is never written over, and nothing known isn't news.
+        assert_eq!(keep(&mut own, bring(vec![("Zip".into(), vec![bare(1)])], false)), Kept::default());
+        assert_eq!(&*own.all[0].tracks[0].artist, "Band");
+    }
+
+    #[test]
+    fn many_playlists_of_one_name_are_quick() {
+        let all = || bring((0..MAX_LISTS).map(|n| songs("Mix", n * 60..n * 60 + 60)).collect(), false);
+        // The best of three, because the PC may be busy with something else.
+        let took = (0..3).map(|_| {
+            let (mut own, t) = (Playlists::default(), std::time::Instant::now());
+            assert_eq!(keep(&mut own, all()).made.len(), MAX_LISTS);
+            assert_eq!(keep(&mut own, all()), Kept::default());
+            let id = own.all[0].id;
+            own.add_all(id, &songs("", 0..20_000).1);
+            own.take_out(id, &songs("", 0..20_000).1);
+            assert!(own.all[0].tracks.is_empty());
+            t.elapsed()
+        }).min().unwrap();
+        println!("{took:?}");
+        assert!(took < Duration::from_secs(1), "{took:?}");
     }
 
     /// The largest package that is let in. Alone, and with its output: cargo test largest -- --ignored --nocapture
@@ -975,11 +1411,19 @@ mod tests {
         println!("read: {:?}, {before} to {} MB", t.elapsed(), crate::win::memory_mb());
         let b = look(r, &AtomicBool::new(false), &named, &|_| Ok(vec![])).unwrap();
         let (t, mut own) = (std::time::Instant::now(), Playlists::default());
-        assert_eq!(keep(&mut own, b.lists.clone(), false).songs, MAX_ALL);
+        assert_eq!(keep(&mut own, bring(b.lists.clone(), false)).songs, MAX_ALL);
         println!("kept: {:?}", t.elapsed());
         let t = std::time::Instant::now();
-        assert_eq!(keep(&mut own, b.lists, false), Kept::default());
+        assert_eq!(keep(&mut own, bring(b.lists, false)), Kept::default());
         println!("once more: {:?}, {} MB", t.elapsed(), crate::win::memory_mb());
+        drop(own);
+        // The worst that fits into a small zip: long texts, as many as there may be.
+        let item = |n: usize| format!(r#"{{"track":{{"trackName":"{}","artistName":"{}","trackUri":"{}"}}}}"#, "😀".repeat(500), "😀".repeat(500), id(n));
+        let text = (0..14_000).map(|n| (if n == 0 { r#"{"playlists":[{"items":["# } else if n % 4000 == 0 { r#"]},{"items":["# } else { "," }).to_string() + &item(n));
+        let z = zip_of(&[("Playlist1.json", &pack(text.chain(std::iter::once("]}]}".into())).map(String::into_bytes)))], false);
+        let (size, before) = (z.len() >> 10, crate::win::memory_mb());
+        let r = unzip(z).unwrap();
+        println!("hostile zip of {size} KB: {before} to {} MB, {} songs", crate::win::memory_mb(), r.lists.iter().map(|l| l.songs.len()).sum::<usize>());
     }
 
     /// Needs the network: cargo test -- --ignored
@@ -988,7 +1432,7 @@ mod tests {
     fn live_titles() {
         let songs = ["2IZZqH4K02UIYg5EohpNHF", "0eEgMbSzOHmkOeVuNC3E0k", "0cgyeBU54kjmI54TflMANg"].map(|i| format!("spotify:track:{i}")).to_vec();
         let t = std::time::Instant::now();
-        let b = find(from_links(pasted(songs, [].iter())), true, &Ask { stop: &AtomicBool::new(false), tell: &|_| (), title: &title, search: &|_| Ok(vec![]), rest: Duration::from_millis(150) }).unwrap();
+        let b = find(from_links(pasted(songs, [].iter()), 0), true, &Ask { stop: &AtomicBool::new(false), tell: &|_| (), title: &title, search: &|_| Ok(vec![]), rest: Duration::from_millis(150) }).unwrap();
         println!("{:?} in {:?}", b.lists[0].1.iter().map(|t| &*t.title).collect::<Vec<_>>(), t.elapsed());
         assert_eq!(b.lists[0].1.len(), 3);
         // What plays without Premium, known by the title alone.

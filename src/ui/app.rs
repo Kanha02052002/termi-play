@@ -120,8 +120,8 @@ pub enum Cmd {
     Export(Playlist, Format),
     /// Read a playlist from a file.
     Import(PathBuf),
-    /// Make a playlist of these Spotify songs; those without a title are looked up.
-    Links(Vec<Track>),
+    /// Make a playlist of these Spotify songs; those without a title are looked up. Also how many links were left out.
+    Links(Vec<Track>, usize),
     /// Find this playlist's songs on the other service.
     Carry(Playlist, Service),
     /// Save this playlist to the account on this service.
@@ -1434,22 +1434,27 @@ impl App {
 
     /// Playlists from elsewhere. Those that came before get only what is new.
     fn brought(&mut self, b: bring::Brought) {
-        let k = bring::keep(&mut self.own, b.lists, b.pasted);
+        let (missing, skipped, files, note) = (b.missing, b.skipped, b.files, b.note.clone());
+        let k = bring::keep(&mut self.own, b);
         let (made, all) = (k.made.len(), k.made.len() + k.added.len());
         let one = k.made.first().or(k.added.first().map(|a| &a.0)).copied();
         let mut m = match (one.and_then(|id| self.own.get(id)), all) {
             (Some(p), 1) => format!("{} in {}.", count(k.songs, if made == 1 { "song" } else { "new song" }), cut(&p.name, 40)),
             (Some(_), _) => format!("{} in {}.", count(k.songs, "new song"), count(all, "playlist")),
-            _ => "Nothing new: all of these songs are here already.".into(),
+            _ if k.filled > 0 => format!("No new songs, but {} now known better.", if k.filled == 1 { "one is".into() } else { format!("{} are", k.filled) }),
+            _ => "Nothing new: all of these songs are here already, or you took them out.".into(),
         };
-        if b.missing > 0 {
-            m += &format!(" {} could not be found.", count(b.missing, "song"));
+        if missing > 0 {
+            m += &format!(" {} could not be found.", count(missing, "song"));
         }
-        if b.skipped > 0 {
-            m += &format!(" {} left out.", count(b.skipped, "item"));
+        if skipped > 0 {
+            m += &format!(" {} left out.", count(skipped, "item"));
         }
-        if !b.note.is_empty() {
-            m = format!("{m} {}", b.note);
+        if files > 0 {
+            m += &format!(" {} held no playlist.", count(files, "file"));
+        }
+        if !note.is_empty() {
+            m = format!("{m} {note}");
         }
         if all > 0 {
             self.undo.push(Step::Brought(k.made, k.added));
@@ -1457,8 +1462,10 @@ impl App {
             if self.typing == Typing::No {
                 if let (Some(id), 1) = (one, all) { self.open_own(id) } else { self.show_page(Page::Playlists) }
             }
+        } else if k.filled > 0 {
+            self.own_changed();
         }
-        if b.note.is_empty() { self.say(m) } else { self.warn(m) }
+        if note.is_empty() { self.say(m) } else { self.warn(m) }
     }
 
     /// The playlist made here that is open.
@@ -1471,7 +1478,7 @@ impl App {
 
     /// Any open list as a playlist, so that lists of the services can be exported and carried over too.
     fn as_playlist(&self) -> Playlist {
-        self.own_open().cloned().unwrap_or_else(|| Playlist { id: 0, name: self.list.name.clone(), tracks: self.list.tracks.clone() })
+        self.own_open().cloned().unwrap_or_else(|| Playlist { id: 0, name: self.list.name.clone(), tracks: self.list.tracks.clone(), from: None })
     }
 
     fn manage_rows(&self) -> Vec<Row<'_>> {
@@ -1543,7 +1550,7 @@ impl App {
         } else {
             o.push(Row::Do(Job::SpotifyIn, "Sign in to Spotify".into(), None));
         }
-        o.extend([Row::Note(if matches!(self.accounts[0], Account::Busy) { "Finish in the browser page that opened. If it shows your account, just press Agree." } else { "Signing in needs Premium: Spotify plays its own sound in other programs only with that." }.into()), Row::Note("Without it, your Spotify songs play from YouTube. To bring a playlist here: open it in the Spotify app, press ctrl+A and ctrl+C there, then ctrl+V here.".into()), Row::Note("For all of them at once, drop a zip on this window: from exportify.app, or the \"Account data\" that Spotify sends you under Account, Privacy.".into()), Row::Blank, Row::Account(Some(Service::YouTube), "YouTube".into(), state(Service::YouTube))]);
+        o.extend([Row::Note(if matches!(self.accounts[0], Account::Busy) { "Finish in the browser page that opened. If it shows your account, just press Agree." } else { "Signing in needs Premium: Spotify plays its own sound in other programs only with that." }.into()), Row::Note("Without it, your Spotify songs play from YouTube. To bring a playlist here: open it in the Spotify app, press ctrl+A and ctrl+C there, then ctrl+V here.".into()), Row::Note("For all of them at once, drop a zip on this window: from exportify.app, or the \"Account data\" that Spotify sends you under Account, Privacy. That is also more exact: pasted links only tell the title, not the artist.".into()), Row::Blank, Row::Account(Some(Service::YouTube), "YouTube".into(), state(Service::YouTube))]);
         if let Account::Failed(e) = &self.accounts[1] {
             o.push(Row::Warn(e.clone()));
         }
@@ -1918,16 +1925,14 @@ impl App {
                 self.own_changed();
                 self.say("What you brought in is out again.");
             }
-            Some(Step::Song(id, at, t)) => match self.own.all.iter_mut().find(|p| p.id == id) {
-                Some(p) => {
-                    if !p.tracks.contains(&t) {
-                        p.tracks.insert(at.min(p.tracks.len()), t);
-                    }
+            Some(Step::Song(id, at, t)) => {
+                if self.own.put_back(id, at, t) {
                     self.own_changed();
                     self.say("The song is back in the playlist.");
+                } else {
+                    self.say("The playlist this song was in is gone.");
                 }
-                None => self.say("The playlist this song was in is gone."),
-            },
+            }
             Some(Step::Queue) => match self.held(0, |a| a.queue.undo()) {
                 Undone::Nothing => self.say("There is nothing to undo."),
                 Undone::Done(m) => self.say(m),
@@ -2764,13 +2769,18 @@ impl App {
             return self.warn("That couldn't be opened. Drop files from a drive of this PC, or fewer at once.");
         }
         if let Some(l) = bring::links(s).filter(|_| !matches!(self.typing, Typing::Line(_)) && !self.small()) {
+            let (l, left) = l;
+            if l.len() < 2 {
+                let Some(u) = l.first() else { return self.say("Paste the songs of a playlist, or one link at a time.") };
+                return self.paste(&format!("https://open.spotify.com/track/{}", u.rsplit(':').next().unwrap_or("")));
+            }
             if self.work.is_some() {
                 return self.say("Another playlist is still being worked on. Press O to stop it.");
             }
             let songs = bring::pasted(l, self.own.all.iter().flat_map(|p| &p.tracks).chain(&self.library.saved));
             self.close_all();
             self.work = Some(format!("Bringing in {}...", count(songs.len(), "song")));
-            return self.cmds.push(Cmd::Links(songs));
+            return self.cmds.push(Cmd::Links(songs, left));
         }
         let s: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(400).collect();
         let s = s.trim();

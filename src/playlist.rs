@@ -10,7 +10,7 @@ pub const MAX_FILE: u64 = 20 << 20;
 pub const MAX_SONGS: usize = 5000;
 const MAX_NAME: usize = 60;
 /// Longest title or artist kept from a file, in characters.
-const MAX_TEXT: usize = 500;
+const MAX_TEXT: usize = 200;
 /// A damaged table could otherwise fill the memory with cells.
 const MAX_CELLS: usize = 256;
 const MAX_CELL: usize = 8192;
@@ -22,7 +22,27 @@ pub struct Playlist {
     pub name: String,
     /// May come from either service.
     pub tracks: Vec<Track>,
+    /// Where it was brought in from. Only such a playlist is ever added to by an import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Mark>,
 }
+
+/// Remembers an import, so that the next one of the same playlist finds it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mark {
+    /// The name it has where it comes from.
+    pub name: String,
+    /// Made from copied links, which have no name.
+    pub pasted: bool,
+    /// Songs that the user took out; they stay out.
+    pub gone: Vec<std::sync::Arc<str>>,
+    /// A few of the links that weren't looked up yet when it was stopped.
+    pub open: Vec<String>,
+}
+
+/// More songs than this that were taken out aren't remembered; the oldest are forgotten first.
+const MAX_GONE: usize = 1000;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -37,7 +57,20 @@ impl Playlists {
     /// Makes an empty playlist at the end and returns its id. The name may get a number so that no two are the same.
     pub fn create(&mut self, name: &str) -> u64 {
         let (id, name) = (self.new_id(), self.free_name(name, None));
-        self.all.push(Playlist { id, name, tracks: Vec::new() });
+        self.all.push(Playlist { id, name, tracks: Vec::new(), from: None });
+        id
+    }
+
+    /// The names in use, for `create_among`.
+    pub fn names(&self) -> std::collections::HashSet<String> {
+        self.all.iter().map(|p| p.name.to_lowercase()).collect()
+    }
+
+    /// `create` for many at once: it looks the names up in `used`, and puts the new one there.
+    pub fn create_among(&mut self, name: &str, used: &mut std::collections::HashSet<String>) -> u64 {
+        let (id, name) = (self.new_id(), numbered(name, |n| used.contains(&n.to_lowercase())));
+        used.insert(name.to_lowercase());
+        self.all.push(Playlist { id, name, tracks: Vec::new(), from: None });
         id
     }
 
@@ -93,13 +126,33 @@ impl Playlists {
     /// Take these songs out again, for undo.
     pub fn take_out(&mut self, id: u64, songs: &[Track]) {
         if let Some(p) = self.get_mut(id) {
-            p.tracks.retain(|t| !songs.contains(t));
+            let out: std::collections::HashSet<(&str, &str)> = songs.iter().map(|t| (t.service.name(), &*t.id)).collect();
+            p.tracks.retain(|t| !out.contains(&(t.service.name(), &*t.id)));
         }
     }
 
     pub fn drop_song(&mut self, id: u64, at: usize) -> Option<Track> {
         let p = self.get_mut(id)?;
-        (at < p.tracks.len()).then(|| p.tracks.remove(at))
+        let t = (at < p.tracks.len()).then(|| p.tracks.remove(at))?;
+        if let Some(m) = &mut p.from {
+            m.gone.retain(|g| *g != t.id);
+            m.gone.push(t.id.clone());
+            let over = m.gone.len().saturating_sub(MAX_GONE);
+            m.gone.drain(..over);
+        }
+        Some(t)
+    }
+
+    /// Undo `drop_song`. False when the playlist is gone.
+    pub fn put_back(&mut self, id: u64, at: usize, t: Track) -> bool {
+        let Some(p) = self.get_mut(id) else { return false };
+        if let Some(m) = &mut p.from {
+            m.gone.retain(|g| *g != t.id);
+        }
+        if !p.tracks.contains(&t) {
+            p.tracks.insert(at.min(p.tracks.len()), t);
+        }
+        true
     }
 
     /// Move a song up or down. Returns its new place, or None when there is no such place.
@@ -133,15 +186,20 @@ impl Playlists {
     }
 
     fn free_name(&self, name: &str, except: Option<u64>) -> String {
-        let name = Some(tidy_name(name)).filter(|n| !n.is_empty()).unwrap_or_else(|| NEW_NAME.into());
-        if !self.taken(&name, except) {
-            return name;
-        }
-        (2u64..).map(|n| {
-            let end = format!(" {n}");
-            format!("{}{end}", first_chars(&name, MAX_NAME - end.len()).trim_end())
-        }).find(|n| !self.taken(n, except)).unwrap_or(name)
+        numbered(name, |n| self.taken(n, except))
     }
+}
+
+/// The name, with a number behind it when it is taken.
+fn numbered(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let name = Some(tidy_name(name)).filter(|n| !n.is_empty()).unwrap_or_else(|| NEW_NAME.into());
+    if !taken(&name) {
+        return name;
+    }
+    (2u64..).map(|n| {
+        let end = format!(" {n}");
+        format!("{}{end}", first_chars(&name, MAX_NAME - end.len()).trim_end())
+    }).find(|n| !taken(n)).unwrap_or(name)
 }
 
 pub(crate) fn first_chars(s: &str, n: usize) -> &str {
@@ -1126,7 +1184,7 @@ mod tests {
         Wanted { title: title.into(), artist: artist.into(), secs, track: None }
     }
     fn list(name: &str, tracks: Vec<Track>) -> Playlist {
-        Playlist { id: 1, name: name.into(), tracks }
+        Playlist { id: 1, name: name.into(), tracks, from: None }
     }
     fn is_same(w: &Wanted, t: &Track) -> bool {
         let x = w.track.as_ref().unwrap();
@@ -1165,7 +1223,7 @@ mod tests {
         assert_eq!(p.all.iter().map(|x| (x.id, x.name.as_str())).collect::<Vec<_>>(), [(a, "A"), (b, "B 2"), (c, "B")]);
         p.restore(99, gone);
         assert!(p.all[3].id != b && p.remove(12345).is_none());
-        let mut full = Playlists { all: vec![Playlist { id: u64::MAX, name: "x".into(), tracks: vec![] }] };
+        let mut full = Playlists { all: vec![Playlist { id: u64::MAX, name: "x".into(), tracks: vec![], from: None }] };
         assert_ne!(full.create("y"), u64::MAX);
     }
 
