@@ -356,6 +356,68 @@ fn every_beat_can_be_seen_and_none_flickers() {
     assert!(bad.is_empty(), "{bad:?}");
 }
 
+/// When the edge lights up and when the light changes, for a drum hit at these moments (in order), with a picture every `dt` ms.
+fn pulses(hits: &[f64], dt: f64, calm: bool) -> (Vec<f64>, Vec<f64>) {
+    let (mut m, mut t, mut i, mut kick) = (Ambient::default(), 0.0, 0, 0f32);
+    let (mut on, mut all) = (Vec::new(), Vec::new());
+    while t < hits.last().unwrap() + dt {
+        t += dt;
+        kick *= (-dt / 170.0).exp() as f32;
+        while i < hits.len() && hits[i] <= t {
+            kick = 0.8 * (-(t - hits[i]) / 170.0).exp() as f32;
+            i += 1;
+        }
+        let was = m.pulse;
+        m.breathe(Parts { kick, level: 0.8, ..Parts::default() }, dt, t, calm, false);
+        if m.pulse != was {
+            all.push(t);
+            if was == 0 {
+                on.push(t);
+            }
+        }
+    }
+    (on, all)
+}
+
+#[test]
+fn the_edge_keeps_time_at_every_tempo() {
+    let mut bad = Vec::new();
+    for tempo in 60..=180 {
+        let every = 60_000.0 / tempo as f64;
+        for seed in 0..3 {
+            let hits: Vec<f64> = (1..(45_000.0 / every) as usize).map(|i| i as f64 * every + seed as f64 * 7.3 + 16.0 * rnd((i + seed * 1000 + tempo * 77) as f32) as f64 - 8.0).collect();
+            for dt in [1000.0 / 30.0, 1000.0 / 15.0] {
+                for calm in [false, true] {
+                    let (on, all) = pulses(&hits, dt, calm);
+                    let gaps: Vec<f64> = on.windows(2).filter(|p| p[0] > 8000.0).map(|p| p[1] - p[0]).collect();
+                    let (least, most) = gaps.iter().fold((f64::MAX, 0.0f64), |(a, b), g| (a.min(*g), b.max(*g)));
+                    let late = 16.0 + 2.0 * dt + 0.1;
+                    if most - least > late || most > late + if calm { 3300.0 } else { 1500.0 } {
+                        bad.push((tempo, calm, dt as u32, least as u32, most as u32));
+                    }
+                    assert!(all.windows(4).all(|w| w[3] - w[0] >= if calm { 2999.0 } else { 999.0 }), "{tempo}: too fast");
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} uneven, such as {:?}", bad.len(), bad.iter().step_by(bad.len().div_ceil(12)).collect::<Vec<_>>());
+}
+
+#[test]
+fn an_uneven_rhythm_lights_the_edge_in_time() {
+    let of = |gap: &dyn Fn(usize) -> f64| (1..=90).scan(0.0, |t, i| { *t += gap(i); Some(*t) }).collect::<Vec<f64>>();
+    for (name, hits) in [("random", of(&|i| 280.0 + 1100.0 * rnd(i as f32) as f64)), ("3-3-2", of(&|i| [818.0, 818.0, 545.0][i % 3])), ("gallop", of(&|i| [545.0, 273.0, 273.0][i % 3]))] {
+        for dt in [1000.0 / 30.0, 1000.0 / 15.0] {
+            for calm in [false, true] {
+                let (on, _) = pulses(&hits, dt, calm);
+                let dark = on.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+                assert!(dark < if calm { 5000.0 } else { 2600.0 }, "{name}: dark for {dark}");
+                assert!(on.iter().all(|o| hits.iter().any(|h| (0.0..dt + 15.0).contains(&(o - h)))), "{name}: beside the beat");
+            }
+        }
+    }
+}
+
 /// The screen without the light and with it, at its brightest.
 fn both(a: &mut App, how: &str) -> [Screen; 2] {
     let was = a.set.ambient.clone();

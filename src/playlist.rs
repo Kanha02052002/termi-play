@@ -10,7 +10,7 @@ pub const MAX_FILE: u64 = 20 << 20;
 pub const MAX_SONGS: usize = 5000;
 const MAX_NAME: usize = 60;
 /// Longest title or artist kept from a file, in characters.
-const MAX_TEXT: usize = 500;
+const MAX_TEXT: usize = 200;
 /// A damaged table could otherwise fill the memory with cells.
 const MAX_CELLS: usize = 256;
 const MAX_CELL: usize = 8192;
@@ -22,7 +22,36 @@ pub struct Playlist {
     pub name: String,
     /// May come from either service.
     pub tracks: Vec<Track>,
+    /// Where it was brought in from. Only such a playlist is ever added to by an import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Mark>,
 }
+
+/// Remembers an import, so that the next one of the same playlist finds it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mark {
+    /// The name it has where it comes from.
+    pub name: String,
+    /// Made from copied links, which have no name.
+    pub pasted: bool,
+    /// Songs that the user took out; they stay out.
+    pub gone: Vec<std::sync::Arc<str>>,
+    /// A few of the links that weren't looked up yet when it was stopped.
+    pub open: Vec<String>,
+}
+
+impl Mark {
+    fn took_out(&mut self, id: &std::sync::Arc<str>) {
+        self.gone.retain(|g| g != id);
+        self.gone.push(id.clone());
+        let over = self.gone.len().saturating_sub(MAX_GONE);
+        self.gone.drain(..over);
+    }
+}
+
+/// More songs than this that were taken out aren't remembered; the oldest are forgotten first.
+const MAX_GONE: usize = 1000;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -37,7 +66,20 @@ impl Playlists {
     /// Makes an empty playlist at the end and returns its id. The name may get a number so that no two are the same.
     pub fn create(&mut self, name: &str) -> u64 {
         let (id, name) = (self.new_id(), self.free_name(name, None));
-        self.all.push(Playlist { id, name, tracks: Vec::new() });
+        self.all.push(Playlist { id, name, tracks: Vec::new(), from: None });
+        id
+    }
+
+    /// The names in use, for `create_among`.
+    pub fn names(&self) -> std::collections::HashSet<String> {
+        self.all.iter().map(|p| p.name.to_lowercase()).collect()
+    }
+
+    /// `create` for many at once: it looks the names up in `used`, and puts the new one there.
+    pub fn create_among(&mut self, name: &str, used: &mut std::collections::HashSet<String>) -> u64 {
+        let (id, name) = (self.new_id(), numbered(name, |n| used.contains(&n.to_lowercase())));
+        used.insert(name.to_lowercase());
+        self.all.push(Playlist { id, name, tracks: Vec::new(), from: None });
         id
     }
 
@@ -93,13 +135,39 @@ impl Playlists {
     /// Take these songs out again, for undo.
     pub fn take_out(&mut self, id: u64, songs: &[Track]) {
         if let Some(p) = self.get_mut(id) {
-            p.tracks.retain(|t| !songs.contains(t));
+            let out: std::collections::HashSet<(&str, &str)> = songs.iter().map(|t| (t.service.name(), &*t.id)).collect();
+            p.tracks.retain(|t| !out.contains(&(t.service.name(), &*t.id)));
         }
     }
 
     pub fn drop_song(&mut self, id: u64, at: usize) -> Option<Track> {
         let p = self.get_mut(id)?;
-        (at < p.tracks.len()).then(|| p.tracks.remove(at))
+        let t = (at < p.tracks.len()).then(|| p.tracks.remove(at))?;
+        if let Some(m) = &mut p.from {
+            m.took_out(&t.id);
+        }
+        Some(t)
+    }
+
+    /// These songs gave way to other copies, or are back again. An import mustn't bring back those that aren't there.
+    pub fn replaced(&mut self, id: u64, songs: &[Track]) {
+        let Some(p) = self.get_mut(id) else { return };
+        let Some(m) = &mut p.from else { return };
+        for t in songs {
+            if p.tracks.contains(t) { m.gone.retain(|g| *g != t.id) } else { m.took_out(&t.id) }
+        }
+    }
+
+    /// Undo `drop_song`. False when the playlist is gone.
+    pub fn put_back(&mut self, id: u64, at: usize, t: Track) -> bool {
+        let Some(p) = self.get_mut(id) else { return false };
+        if let Some(m) = &mut p.from {
+            m.gone.retain(|g| *g != t.id);
+        }
+        if !p.tracks.contains(&t) {
+            p.tracks.insert(at.min(p.tracks.len()), t);
+        }
+        true
     }
 
     /// Move a song up or down. Returns its new place, or None when there is no such place.
@@ -133,18 +201,23 @@ impl Playlists {
     }
 
     fn free_name(&self, name: &str, except: Option<u64>) -> String {
-        let name = Some(tidy_name(name)).filter(|n| !n.is_empty()).unwrap_or_else(|| NEW_NAME.into());
-        if !self.taken(&name, except) {
-            return name;
-        }
-        (2u64..).map(|n| {
-            let end = format!(" {n}");
-            format!("{}{end}", first_chars(&name, MAX_NAME - end.len()).trim_end())
-        }).find(|n| !self.taken(n, except)).unwrap_or(name)
+        numbered(name, |n| self.taken(n, except))
     }
 }
 
-fn first_chars(s: &str, n: usize) -> &str {
+/// The name, with a number behind it when it is taken.
+fn numbered(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let name = Some(tidy_name(name)).filter(|n| !n.is_empty()).unwrap_or_else(|| NEW_NAME.into());
+    if !taken(&name) {
+        return name;
+    }
+    (2u64..).map(|n| {
+        let end = format!(" {n}");
+        format!("{}{end}", first_chars(&name, MAX_NAME - end.len()).trim_end())
+    }).find(|n| !taken(n)).unwrap_or(name)
+}
+
+pub(crate) fn first_chars(s: &str, n: usize) -> &str {
     s.char_indices().nth(n).map_or(s, |(i, _)| &s[..i])
 }
 
@@ -158,7 +231,7 @@ fn joins(c: char) -> bool {
     matches!(c, '\u{200c}' | '\u{200d}')
 }
 
-fn tidy_name(s: &str) -> String {
+pub(crate) fn tidy_name(s: &str) -> String {
     let s: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).filter(|c| !unseen(*c)).collect();
     first_chars(s.trim_matches(|c: char| c.is_whitespace() || joins(c)), MAX_NAME).trim_end().to_string()
 }
@@ -314,7 +387,7 @@ impl Import {
 
 impl Wanted {
     /// None when there is nothing to find the song by.
-    fn new(title: &str, artist: &str, secs: u32, id: Option<(Service, String)>) -> Option<Wanted> {
+    pub(crate) fn new(title: &str, artist: &str, secs: u32, id: Option<(Service, String)>) -> Option<Wanted> {
         let (title, artist) = (tidy_text(title), tidy_text(artist));
         if title.trim().is_empty() && id.is_none() {
             return None;
@@ -515,7 +588,7 @@ fn read_json(text: &str, mut out: Import) -> Result<Import, String> {
     match serde_json::from_str::<Marker>(text) {
         Ok(Marker { termiplay: Some(v) }) if v > VERSION => return Err("This playlist was made by a newer TermiPlay; update TermiPlay to open it.".into()),
         Ok(Marker { termiplay: Some(_) }) => {}
-        _ => return Err("This JSON file isn't a playlist from TermiPlay, or it is damaged.".into()),
+        _ => return Err("This JSON file isn't a playlist from TermiPlay or Spotify, or it is damaged.".into()),
     }
     let r: Read = serde_json::from_str(text).map_err(|_| "This playlist file is damaged.")?;
     let name = tidy_name(&r.name);
@@ -1126,7 +1199,7 @@ mod tests {
         Wanted { title: title.into(), artist: artist.into(), secs, track: None }
     }
     fn list(name: &str, tracks: Vec<Track>) -> Playlist {
-        Playlist { id: 1, name: name.into(), tracks }
+        Playlist { id: 1, name: name.into(), tracks, from: None }
     }
     fn is_same(w: &Wanted, t: &Track) -> bool {
         let x = w.track.as_ref().unwrap();
@@ -1165,7 +1238,7 @@ mod tests {
         assert_eq!(p.all.iter().map(|x| (x.id, x.name.as_str())).collect::<Vec<_>>(), [(a, "A"), (b, "B 2"), (c, "B")]);
         p.restore(99, gone);
         assert!(p.all[3].id != b && p.remove(12345).is_none());
-        let mut full = Playlists { all: vec![Playlist { id: u64::MAX, name: "x".into(), tracks: vec![] }] };
+        let mut full = Playlists { all: vec![Playlist { id: u64::MAX, name: "x".into(), tracks: vec![], from: None }] };
         assert_ne!(full.create("y"), u64::MAX);
     }
 

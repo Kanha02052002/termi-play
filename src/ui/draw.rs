@@ -13,6 +13,7 @@ use crate::energy;
 use crate::model::{Service, Track, clock};
 use crate::queue::Repeat;
 
+mod focus;
 mod tube;
 
 const TAB: [super::theme::Role; 3] = [H4, H2, H6];
@@ -223,6 +224,7 @@ impl Draw<'_> {
             Mode::Accounts => "Accounts",
             Mode::Equalizer => "Equalizer",
             Mode::Surround => "Surround sound",
+            Mode::Hearing => "Hearing profile",
             Mode::AddTo => "Add to a playlist",
             Mode::Reuse => "Copy a playlist",
             Mode::Manage => "This playlist",
@@ -230,7 +232,9 @@ impl Draw<'_> {
             Mode::Broken => "Songs that no longer play",
             Mode::Best => "Best version",
             Mode::Visualizers => "Visualizers",
+            Mode::Lyrics if a.set.karaoke.on => "Karaoke",
             Mode::Lyrics => "Lyrics",
+            Mode::Focus => "Focus",
             _ => "",
         };
         // The pages side by side, where there is room for their names.
@@ -921,8 +925,12 @@ impl Draw<'_> {
         let (rows, cw) = if p == 5 { (4, 8) } else { (3, 6) };
         let w = if a.trio() { self.zones().0 } else { w };
         let find = Act::Key(Key::Char('w'));
+        let seen = a.trio() || self.controls(cw + 4, top + if p == 5 { 3 } else { 2 }, secs);
+        // Without the place of surround, karaoke stands at the end of the artist's line.
+        let sings = a.set.karaoke.on && !seen;
         match a.now() {
             Some(t) => {
+                let w = w - self.focus_room();
                 if self.s.pics {
                     let (id, old, from) = a.cover;
                     let pic = if id > 0 { Pic::Cover(id, old, (a.ease(from, 500.0) * 24.0).round() as u8) } else { Pic::Logo(t.service) };
@@ -935,7 +943,7 @@ impl Draw<'_> {
                 let k = a.ease(a.changed, 450.0);
                 let n = self.s.text(x, top, w - x - 2, &t.title, th.mix(Accent, Fg, a.ease(a.changed, 600.0)).bold());
                 self.s.hit(x, top, n, find);
-                let n = self.s.text(x, top + 1, w - x - 16, &t.artist, th.pen(H3));
+                let n = self.s.text(x, top + 1, w - x - if sings { 25 } else { 16 }, &t.artist, th.pen(H3));
                 let gap = if n > 0 { 2 } else { 0 };
                 if self.s.pics {
                     let from = if a.borrowed { Service::YouTube } else { t.service };
@@ -960,9 +968,12 @@ impl Draw<'_> {
             self.time(mid + (MID - n) / 2, top + 1, n, secs);
             self.modes(mid, top + 2, MID, 4);
             self.sound(side, top, a.w - 2);
-        } else {
-            self.controls(cw + 4, top + if p == 5 { 3 } else { 2 }, secs);
         }
+        if sings {
+            let from = self.s.right(w - 1, top + 1, "karaoke", th.pen(H5).bold());
+            self.s.hit(from, top + 1, 7, Act::Key(Key::Char('y')));
+        }
+        self.focus_time(top);
     }
 
     /// Where the song ends, the buttons start, and the sound starts.
@@ -1068,14 +1079,26 @@ impl Draw<'_> {
         x + 4
     }
 
+    /// What stands in the place of surround: its name, its value, whether it is on, and its key. Karaoke takes the place while it is on.
+    fn around(&self) -> (&'static str, &'static str, bool, char) {
+        let k = self.a.set.surround.kind;
+        if self.a.set.karaoke.on {
+            ("karaoke", "on", true, 'y')
+        } else if k == Kind::Off {
+            ("surround", "off", false, 'S')
+        } else {
+            ("surround", KINDS.iter().find(|q| q.0 == k).map_or("", |q| q.1), true, 'S')
+        }
+    }
+
     /// Volume, equalizer and surround under each other, from `x` to `end`.
     fn sound(&mut self, x: usize, y: usize, end: usize) {
         let a = self.a;
         let word = if self.s.pics { 3 } else { 4 };
         self.volume(x, y, word, end - x - word - 5);
-        let (k, on) = (a.set.surround.kind, a.set.equalizer.on);
-        let name = KINDS.iter().find(|q| q.0 == k).map_or("", |q| q.1);
-        for (i, (what, value, on, role, key)) in [("equalizer", if on { a.set.equalizer.preset.as_str() } else { "off" }, on, H2, 'E'), ("surround", if k == Kind::Off { "off" } else { name }, k != Kind::Off, H5, 'S')].into_iter().enumerate() {
+        let on = a.set.equalizer.on;
+        let (name, value, lit, key) = self.around();
+        for (i, (what, value, on, role, key)) in [("equalizer", if on { a.set.equalizer.preset.as_str() } else { "off" }, on, H2, 'E'), (name, value, lit, H5, key)].into_iter().enumerate() {
             let y = y + 1 + i;
             self.s.text(x, y, 9, what, self.th.pen(Dim));
             self.s.right(end, y, &cut(value, end - x - 11), if on { self.th.pen(role).bold() } else { self.th.pen(Dim) });
@@ -1083,7 +1106,8 @@ impl Draw<'_> {
         }
     }
 
-    fn controls(&mut self, x: usize, y: usize, secs: u32) {
+    /// The line of buttons. Says whether there was room for surround, or karaoke in its place.
+    fn controls(&mut self, x: usize, y: usize, secs: u32) -> bool {
         let a = self.a;
         let th = self.th.clone();
         let w = a.w - 1;
@@ -1097,7 +1121,7 @@ impl Draw<'_> {
         let cells = if w >= 150 { 20 } else { 10 };
         let long = x + word + cells + 6 <= w;
         if x + word + 5 > w {
-            return;
+            return false;
         }
         x = self.volume(x, y, word, if long { cells } else { 0 });
         x += gap;
@@ -1108,13 +1132,14 @@ impl Draw<'_> {
             self.s.hit(x, y, 23, Act::Key(Key::Char('E')));
             x += 25;
             if x + 22 <= w {
-                let k = a.set.surround.kind;
-                let name = KINDS.iter().find(|q| q.0 == k).map_or("", |q| q.1);
-                self.s.text(x, y, 8, "surround", th.pen(Dim));
-                self.s.text(x + 9, y, 12, if k == Kind::Off { "off" } else { name }, if k == Kind::Off { th.pen(Dim) } else { th.pen(H5).bold() });
-                self.s.hit(x, y, 21, Act::Key(Key::Char('S')));
+                let (name, value, on, key) = self.around();
+                self.s.text(x, y, 8, name, th.pen(Dim));
+                self.s.text(x + 9, y, 12, value, if on { th.pen(H5).bold() } else { th.pen(Dim) });
+                self.s.hit(x, y, 21, Act::Key(Key::Char(key)));
+                return true;
             }
         }
+        false
     }
 
     // ---- the last lines ----
@@ -1206,7 +1231,7 @@ impl Draw<'_> {
                 (0, _) if matches!(r, Some(Row::Fold(_))) => vec![("enter", "fold or unfold", Some(Enter), true), tab],
                 (0, _) => vec![("enter", "play", Some(Enter), song), ("x", "remove", Some(Char('x')), mine), ("J/K or drag", "move", None, mine && a.queue.added.len() > 1), tab],
                 (2, _) => vec![("up/down", "scroll", None, true), ("L", "larger", Some(Char('L')), true), ("click a line", "go there", None, a.lit().is_some()), tab],
-                (_, Mode::Lyrics) => vec![("up/down", "scroll", None, true), ("click a line", "go there", None, a.lit().is_some()), esc],
+                (_, Mode::Lyrics) => vec![("up/down", "scroll", None, true), ("click a line", "go there", None, a.lit().is_some()), ("y", if a.set.karaoke.on { "karaoke off" } else { "karaoke" }, Some(Char('y')), true), esc],
                 (_, Mode::Page(q)) if !song => {
                     let what = match r {
                         Some(Row::Set(s)) if App::steps(*s) => ("left/right", "change", None, true),
@@ -1221,6 +1246,9 @@ impl Draw<'_> {
                 (_, Mode::Surround) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("drag", "place a sound", None, true), esc],
                 (_, Mode::Broken | Mode::Best) => vec![("enter", if song { "play" } else { "choose" }, Some(Enter), true), ("a", "add", Some(Char('a')), song), ("x", "leave out", Some(Char('x')), song && a.mode == Mode::Broken), esc],
                 (_, Mode::AddTo | Mode::Reuse | Mode::Manage | Mode::Link(_)) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
+                (_, Mode::Hearing) if a.testing() => vec![("space", "I hear it", Some(Char(' ')), true), ("any other key", "stop", Some(Esc), true)],
+                (_, Mode::Hearing) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
+                (_, Mode::Focus) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("up/down", "move", None, true), esc],
                 (_, Mode::Accounts) => vec![("enter", "choose", Some(Enter), true), esc],
                 (_, m) => vec![("enter", "play", Some(Enter), song), ("a", "add", Some(Char('a')), song), ("A", "play next", Some(Char('A')), song), ("f", "keep", Some(Char('f')), song), ("d", "save", Some(Char('d')), song), ("o", "to playlist", Some(Char('o')), song), ("O", "copy, export", Some(Char('O')), m == Mode::List), if m == Mode::Search { esc } else { tab }],
             }
