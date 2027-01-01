@@ -4,10 +4,12 @@ use crate::model::Track;
 use crate::stream::Song;
 use crate::{store, win};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Places per song.
 pub const STEPS: usize = 120;
@@ -19,6 +21,8 @@ const FILE: &str = "energy.json";
 /// Loudness at each place: 0 is unknown, then 1 to 26 in steps of 1.5 dB, which the file writes as letters.
 pub type Steps = [u8; STEPS];
 const MOST: u8 = 26;
+#[cfg(test)]
+pub const QUIET: u8 = 1;
 /// The quietest step. The scale is the same for every song, so nothing changes its height while a song plays.
 const FLOOR: f64 = -42.0;
 
@@ -42,8 +46,10 @@ pub fn at(s: &Steps, x: usize, w: usize) -> u8 {
 }
 
 /// Names a song by a number, so the file holds no titles, paths or addresses. It must stay the same for ever (FNV-1a).
-fn key(t: &Track) -> u64 {
-    t.service.name().bytes().chain([0]).chain(t.id.bytes()).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+/// `other` is 0, or tells apart what has the same id: another file at the same path, or a Spotify song played from YouTube.
+fn key(t: &Track, other: u64) -> u64 {
+    let more = if other == 0 { &[][..] } else { &other.to_le_bytes()[..] };
+    t.service.name().bytes().chain([0]).chain(t.id.bytes()).chain(more.iter().copied()).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
 // ---- what is kept ----
@@ -109,8 +115,8 @@ struct Tap {
 
 impl Tap {
     /// None for a song of unknown length: nobody can say where its places are.
-    fn new(t: &Track, at: f64) -> Option<Tap> {
-        (t.secs > 0).then(|| Tap { key: key(t), all: t.secs as u64 * RATE as u64, at: (at.max(0.0) * RATE as f64) as u64, sum: 0.0, n: 0 })
+    fn new(key: u64, secs: u32, at: f64) -> Option<Tap> {
+        (secs > 0).then(|| Tap { key, all: secs as u64 * RATE as u64, at: (at.max(0.0) * RATE as f64) as u64, sum: 0.0, n: 0 })
     }
 
     /// Take in left and right samples. Tells each place that is complete, and how loud it is.
@@ -146,6 +152,23 @@ impl Tap {
     }
 }
 
+/// A song that is read ahead. Its steps are handed over without a lock: Windows may let the reader wait for long, and nobody else may have to wait with it.
+struct Ahead {
+    key: u64,
+    stop: AtomicBool,
+    done: AtomicBool,
+    steps: [AtomicU8; STEPS],
+}
+
+struct Job {
+    file: PathBuf,
+    /// The first step that isn't known, and its second.
+    first: usize,
+    from: f64,
+    tap: Tap,
+    to: Arc<Ahead>,
+}
+
 #[derive(Default)]
 struct Inner {
     book: Book,
@@ -153,8 +176,11 @@ struct Inner {
     fresh: Vec<u64>,
     /// The playing song and the one that fades out, each with its turn.
     taps: Vec<(u64, Tap)>,
-    /// The song that is read ahead, and what ends that.
-    reading: Option<(u64, Arc<AtomicBool>)>,
+    /// The song that plays and the one before, each with its key, which can depend on the file and on where the sound comes from.
+    names: Vec<(Track, u64)>,
+    ahead: Option<Arc<Ahead>>,
+    /// The way to the one thread that reads ahead.
+    reader: Option<Sender<Job>>,
 }
 
 impl Inner {
@@ -174,9 +200,34 @@ impl Inner {
             self.put(k, &new);
         }
     }
+
+    fn key(&self, t: &Track) -> u64 {
+        self.names.iter().rev().find(|n| n.0 == *t).map_or_else(|| key(t, 0), |n| n.1)
+    }
+
+    fn tap(&mut self, turn: u64, t: &Track, k: u64, at: f64) {
+        let extra = self.taps.len().saturating_sub(1);
+        self.taps.drain(..extra);
+        self.taps.extend(Tap::new(k, t.secs, at).map(|t| (turn, t)));
+    }
+
+    /// Take over what was read ahead so far.
+    fn collect(&mut self) {
+        let Some(a) = self.ahead.clone() else { return };
+        // Asked first, so that steps which come in between aren't forgotten.
+        let done = a.done.load(Acquire);
+        let new: Steps = std::array::from_fn(|i| a.steps[i].load(Relaxed));
+        let known = self.book.get(a.key).copied().unwrap_or([0; STEPS]);
+        if new.iter().zip(known).any(|(n, k)| *n > 0 && k == 0) {
+            self.put(a.key, &new);
+        }
+        if done {
+            self.ahead = None;
+        }
+    }
 }
 
-/// Everything about loudness. Cheap to clone: the decoders, the reader and the screen share it.
+/// Everything about loudness. Cheap to clone: the decoders and the screen share it.
 #[derive(Clone, Default)]
 pub struct Energy(Arc<Mutex<Inner>>);
 
@@ -186,28 +237,46 @@ impl Energy {
     }
 
     pub fn load(&self) {
-        let b = store::load(FILE);
+        self.load_from(FILE);
+    }
+
+    /// A whole path instead of a name leads out of the usual folder; the tests use that.
+    fn load_from(&self, name: &str) {
+        let b = store::load(name);
         self.lock().book = b;
     }
 
-    /// What is known of this song.
+    /// What is known of this song. Files on this PC are known once they have begun to play.
     pub fn steps(&self, t: Option<&Track>) -> Steps {
-        t.and_then(|t| self.lock().book.get(key(t)).copied()).unwrap_or([0; STEPS])
+        let mut i = self.lock();
+        i.collect();
+        t.and_then(|t| i.book.get(i.key(t)).copied()).unwrap_or([0; STEPS])
     }
 
-    /// The sound of this turn belongs to this song, from so many seconds on.
-    pub fn begin(&self, turn: u64, t: &Track, at: f64) {
+    /// The sound of this turn belongs to this song, from so many seconds on. `other` tells different sounds of the same song apart.
+    pub fn begin(&self, turn: u64, t: &Track, at: f64, other: u64) {
         let mut i = self.lock();
-        let k = key(t);
-        if let Some((_, stop)) = i.reading.take_if(|r| r.0 != k) {
-            stop.store(true, Relaxed);
+        let k = key(t, other);
+        i.collect();
+        if let Some(a) = i.ahead.take_if(|a| a.key != k) {
+            a.stop.store(true, Relaxed);
         }
         if i.book.get(k).is_some() {
             i.put(k, &[0; STEPS]);
         }
-        let extra = i.taps.len().saturating_sub(1);
-        i.taps.drain(..extra);
-        i.taps.extend(Tap::new(t, at).map(|t| (turn, t)));
+        i.names.retain(|n| n.0 != *t);
+        let extra = i.names.len().saturating_sub(1);
+        i.names.drain(..extra);
+        i.names.push((t.clone(), k));
+        i.tap(turn, t, k, at);
+    }
+
+    /// The song that began last goes on at another place.
+    pub fn jump(&self, turn: u64, at: f64) {
+        let mut i = self.lock();
+        if let Some((t, k)) = i.names.last().cloned() {
+            i.tap(turn, &t, k, at);
+        }
     }
 
     /// Sound of this turn, before volume and equalizer.
@@ -219,69 +288,98 @@ impl Energy {
         self.lock().with(turn, |t, set| t.end(set));
     }
 
-    /// Read a song on this PC ahead of its playing, until another one begins.
+    /// Read a song on this PC ahead of its playing, until another one begins. One thread does this for all songs, so quick switching can't pile up more.
     pub fn read(&self, t: &Track, file: PathBuf) {
-        let k = key(t);
-        let Some(first) = self.steps(Some(t)).iter().position(|v| *v == 0) else { return };
-        let from = first as f64 * t.secs as f64 / STEPS as f64;
-        let Some(mut tap) = Tap::new(t, from) else { return };
-        let stop = Arc::<AtomicBool>::default();
-        {
-            let mut i = self.lock();
-            if i.reading.as_ref().is_some_and(|r| r.0 == k) {
-                return;
-            }
-            i.reading = Some((k, stop.clone()));
+        let mut i = self.lock();
+        let k = i.key(t);
+        if i.ahead.as_ref().is_some_and(|a| a.key == k) {
+            return;
         }
-        let me = self.clone();
-        let work = move || {
-            win::behind();
-            // The song itself starts first, and who only passes by reads nothing.
-            std::thread::sleep(Duration::from_millis(500));
-            let mut go = || -> Result<(), String> {
-                if stop.load(Relaxed) {
-                    return Ok(());
-                }
-                let mut song = Song::open_file(&file)?;
-                if first > 0 {
-                    song.seek(from)?;
-                }
-                let mut set = |i: usize, v: u8| {
-                    let mut new = [0; STEPS];
-                    new[i] = v;
-                    me.lock().put(k, &new);
-                };
-                while !stop.load(Relaxed) && song.next()? {
-                    tap.add(&song.out, &mut set);
-                }
-                tap.end(&mut set);
-                Ok(())
-            };
-            // A file that can't be read shows that when it plays.
-            let _ = go();
-            me.lock().reading.take_if(|r| Arc::ptr_eq(&r.1, &stop));
-        };
-        let _ = std::thread::Builder::new().name("energy".into()).spawn(work);
+        let Some(first) = i.book.get(k).map_or(Some(0), |s| s.iter().position(|v| *v == 0)) else { return };
+        let from = first as f64 * t.secs as f64 / STEPS as f64;
+        let Some(tap) = Tap::new(k, t.secs, from) else { return };
+        let to = Arc::new(Ahead { key: k, stop: AtomicBool::new(false), done: AtomicBool::new(false), steps: std::array::from_fn(|_| AtomicU8::new(0)) });
+        let job = Job { file, first, from, tap, to: to.clone() };
+        if i.reader.is_none() {
+            let (tx, rx) = channel();
+            if std::thread::Builder::new().name("energy".into()).spawn(move || reader(rx)).is_ok() {
+                i.reader = Some(tx);
+            }
+        }
+        if i.reader.as_ref().is_some_and(|r| r.send(job).is_ok()) {
+            i.ahead = Some(to);
+        }
     }
 
-    /// Write what is new. Another window may have written too, so it goes into what the file holds now.
+    /// Write what is new. Takes a moment, so not while drawing.
     pub fn save(&self) {
-        static ONE: Mutex<()> = Mutex::new(());
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_to(FILE);
+    }
+
+    fn save_to(&self, name: &str) {
+        if self.lock().fresh.is_empty() {
+            return;
+        }
+        // Another window may write too: reading its songs, adding ours and writing must not be mixed with that. What can't be written now is written the next time.
+        let Some(_turn) = turn(&store::data_dir().join(name).with_extension("lock")) else { return };
         let (book, fresh) = {
             let mut i = self.lock();
-            if i.fresh.is_empty() {
-                return;
-            }
             (i.book.clone(), std::mem::take(&mut i.fresh))
         };
-        let saved = store::current::<Book>(FILE).and_then(|b| store::save(FILE, &joined(&book, &fresh, b)));
-        if saved.is_err() {
+        if store::current::<Book>(name).and_then(|b| store::save(name, &joined(&book, &fresh, b))).is_err() {
             let mut i = self.lock();
             let new: Vec<u64> = fresh.into_iter().filter(|k| !i.fresh.contains(k)).collect();
             i.fresh.extend(new);
         }
     }
+}
+
+/// The right to change the file, among all windows, until this is dropped or the window ends. None when it isn't to be had within two seconds.
+fn turn(path: &Path) -> Option<File> {
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let f = OpenOptions::new().write(true).create(true).truncate(false).open(path).ok()?;
+    let end = Instant::now() + Duration::from_secs(2);
+    while f.try_lock().is_err() {
+        if Instant::now() > end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    Some(f)
+}
+
+/// Reads one song after the other, always the newest that was asked for.
+fn reader(jobs: Receiver<Job>) {
+    win::behind();
+    while let Ok(mut job) = jobs.recv() {
+        // The song itself starts first, and one that is only passed by isn't read.
+        loop {
+            match jobs.recv_timeout(Duration::from_millis(500)) {
+                Ok(newer) => job = newer,
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        // A file that can't be read shows that when it plays. Over a network reading would fetch the whole song once more.
+        if !job.to.stop.load(Relaxed) && !win::far(&job.file) {
+            let _ = read(&mut job);
+        }
+        job.to.done.store(true, Release);
+    }
+}
+
+fn read(job: &mut Job) -> Result<(), String> {
+    let mut song = Song::open_file(&job.file)?;
+    if job.first > 0 {
+        song.seek(job.from)?;
+    }
+    let to = job.to.clone();
+    let mut set = |i: usize, v: u8| to.steps[i].store(v, Relaxed);
+    while !to.stop.load(Relaxed) && song.next()? {
+        job.tap.add(&song.out, &mut set);
+    }
+    job.tap.end(&mut set);
+    Ok(())
 }
 
 /// The file's songs with the new ones of this window.
@@ -316,7 +414,7 @@ mod tests {
     #[test]
     fn a_song_is_measured_while_it_plays() {
         let (e, t) = (Energy::default(), song("a", 24));
-        e.begin(1, &t, 0.0);
+        e.begin(1, &t, 0.0, 0);
         // Steps of 0.2 seconds: half of the song quiet, a quarter loud.
         feed(&e, 1, &tone(12.0, 0.03));
         let half = e.steps(Some(&t));
@@ -334,17 +432,17 @@ mod tests {
     #[test]
     fn a_jump_fills_only_what_was_heard() {
         let (e, t) = (Energy::default(), song("a", 120));
-        e.begin(1, &t, 0.0);
+        e.begin(1, &t, 0.0, 0);
         feed(&e, 1, &tone(3.2, 0.5));
-        e.begin(2, &t, 60.7);
+        e.jump(2, 60.7);
         // Less than half of second 60, then whole ones.
         feed(&e, 2, &tone(2.35, 0.5));
         let known: Vec<usize> = e.steps(Some(&t)).iter().enumerate().filter(|s| *s.1 > 0).map(|s| s.0).collect();
         assert_eq!(known, [0, 1, 2, 61, 62]);
         // The song before is still measured while it fades out; the one before that isn't.
-        e.begin(3, &song("b", 120), 0.0);
+        e.begin(3, &song("b", 120), 0.0, 0);
         feed(&e, 2, &tone(1.0, 0.5));
-        e.begin(4, &song("c", 120), 0.0);
+        e.begin(4, &song("c", 120), 0.0, 0);
         feed(&e, 2, &tone(1.0, 0.5));
         let s = e.steps(Some(&t));
         assert!(s[63] > 0 && s[64] == 0);
@@ -354,20 +452,20 @@ mod tests {
     fn odd_lengths_and_odd_sound_do_no_harm() {
         let e = Energy::default();
         let live = song("live", 0);
-        e.begin(1, &live, 0.0);
+        e.begin(1, &live, 0.0, 0);
         feed(&e, 1, &tone(1.0, 0.5));
         e.end(1);
         assert_eq!(e.steps(Some(&live)), [0; STEPS]);
         // Longer than it says, started behind its end, no number at all, silence.
         let t = song("short", 2);
-        e.begin(2, &t, 0.0);
+        e.begin(2, &t, 0.0, 0);
         feed(&e, 2, &tone(3.0, 0.5));
         e.end(2);
         assert!(e.steps(Some(&t)).iter().all(|v| *v > 0));
-        e.begin(3, &t, 99.0);
+        e.begin(3, &t, 99.0, 0);
         feed(&e, 3, &tone(1.0, 0.5));
         let t = song("bad", 2);
-        e.begin(4, &t, 0.0);
+        e.begin(4, &t, 0.0, 0);
         feed(&e, 4, &[f32::NAN; RATE as usize]);
         feed(&e, 4, &vec![0.0; RATE as usize]);
         feed(&e, 4, &[f32::INFINITY; RATE as usize]);
@@ -375,7 +473,7 @@ mod tests {
         assert!(e.steps(Some(&t)).iter().all(|v| *v <= MOST));
         // A song that ends in the middle of a step.
         let t = song("ends", 120);
-        e.begin(5, &t, 118.0);
+        e.begin(5, &t, 118.0, 0);
         feed(&e, 5, &tone(1.8, 0.5));
         e.end(5);
         assert!(e.steps(Some(&t))[118..].iter().all(|v| *v > 0));
@@ -446,7 +544,8 @@ mod tests {
 
     fn wait(e: &Energy) {
         for _ in 0..600 {
-            if e.lock().reading.is_none() {
+            e.steps(None);
+            if e.lock().ahead.is_none() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -458,27 +557,122 @@ mod tests {
     fn a_file_is_read_ahead_and_another_song_stops_it() {
         let p = wav("ahead", 30);
         let (e, t) = (Energy::default(), song("file", 30));
-        e.begin(1, &t, 0.0);
+        e.begin(1, &t, 0.0, 0);
         e.read(&t, p.clone());
         e.read(&t, p.clone());
         // A jump in the song doesn't end it.
-        e.begin(2, &t, 9.0);
+        e.jump(2, 9.0);
         wait(&e);
         let s = e.steps(Some(&t));
         assert!(s.iter().all(|v| *v > 0) && level(s[10]) + 4 <= level(s[100]), "{s:?}");
         // Known songs aren't read again, and the next song ends the reading of this one.
         e.read(&t, p.clone());
-        assert!(e.lock().reading.is_none());
+        assert!(e.lock().ahead.is_none());
         let u = song("other", 30);
-        e.begin(3, &u, 0.0);
+        e.begin(3, &u, 0.0, 0);
         e.read(&u, p.clone());
-        e.begin(4, &t, 0.0);
-        assert!(e.lock().reading.is_none());
+        e.begin(4, &t, 0.0, 0);
+        assert!(e.lock().ahead.is_none());
         std::thread::sleep(Duration::from_millis(900));
         assert_eq!(e.steps(Some(&u)), [0; STEPS]);
         // A file that isn't there.
         e.read(&u, p.with_extension("gone"));
         wait(&e);
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// An empty folder for the files of one test.
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tp-energy-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn what_was_learned_is_there_after_a_restart() {
+        let d = folder("restart");
+        let (e, t, name) = (Energy::default(), song("a", 24), d.join("energy.json").display().to_string());
+        e.save_to(&name);
+        assert!(!d.exists(), "nothing new, nothing written");
+        e.begin(1, &t, 0.0, 0);
+        feed(&e, 1, &tone(6.0, 0.5));
+        e.save_to(&name);
+        let next = Energy::default();
+        next.load_from(&name);
+        assert!(next.steps(Some(&t)) == e.steps(Some(&t)) && next.steps(Some(&t))[20] > 0);
+        // While another window holds the file, nothing is lost and nobody waits for long.
+        feed(&e, 1, &tone(6.0, 0.5));
+        let held = turn(&d.join("energy.lock")).unwrap();
+        let at = Instant::now();
+        e.save_to(&name);
+        assert!(at.elapsed() < Duration::from_secs(4));
+        drop(held);
+        e.save_to(&name);
+        next.load_from(&name);
+        assert!(next.steps(Some(&t))[50] > 0);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn two_windows_that_write_at_once_lose_nothing() {
+        let d = folder("two");
+        let name = d.join("energy.json").display().to_string();
+        std::thread::scope(|all| {
+            for window in 0..2u64 {
+                let name = &name;
+                all.spawn(move || {
+                    let e = Energy::default();
+                    for i in 0..25 {
+                        e.lock().put(window * 100 + i, &[5; STEPS]);
+                        e.save_to(name);
+                    }
+                    assert!(e.lock().fresh.is_empty());
+                });
+            }
+        });
+        let e = Energy::default();
+        e.load_from(&name);
+        let lost: Vec<u64> = (0..25).chain(100..125).filter(|k| e.lock().book.get(*k).is_none()).collect();
+        assert!(lost.is_empty(), "{lost:?}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn another_sound_of_the_same_song_has_its_own_values() {
+        let (e, t) = (Energy::default(), song("same", 24));
+        e.begin(1, &t, 0.0, 7);
+        feed(&e, 1, &tone(6.0, 0.9));
+        let loud = e.steps(Some(&t));
+        e.begin(2, &t, 0.0, 8);
+        assert_eq!(e.steps(Some(&t)), [0; STEPS]);
+        e.jump(3, 6.0);
+        feed(&e, 3, &tone(6.0, 0.03));
+        assert!(e.steps(Some(&t))[40] > 0 && e.steps(Some(&t))[10] == 0);
+        e.begin(4, &t, 0.0, 7);
+        assert_eq!(e.steps(Some(&t)), loud);
+        // A file that was replaced is noticed.
+        let p = wav("stamp", 1);
+        let (one, again) = (Song::open_file(&p).unwrap().stamp, Song::open_file(&p).unwrap().stamp);
+        std::fs::copy(wav("stamp2", 2), &p).unwrap();
+        let two = Song::open_file(&p).unwrap().stamp;
+        assert!(one == again && one != two && one != 0);
+        let _ = (std::fs::remove_file(&p), std::fs::remove_file(wav("stamp2", 2)));
+    }
+
+    #[test]
+    fn quick_switching_reads_only_the_last_song_and_nothing_far_away() {
+        let p = wav("quick", 10);
+        let e = Energy::default();
+        for n in 0..50 {
+            let t = song(&format!("s{n}"), 10);
+            e.begin(n, &t, 0.0, 0);
+            e.read(&t, p.clone());
+        }
+        wait(&e);
+        let known = (0..50).filter(|n| e.steps(Some(&song(&format!("s{n}"), 10))) != [0; STEPS]).collect::<Vec<_>>();
+        assert_eq!(known, [49]);
+        assert!(!win::far(&p) && !win::far(&std::fs::canonicalize(&p).unwrap()));
+        assert!(win::far(Path::new(r"\\server\music\a.mp3")) && win::far(Path::new(r"\\?\UNC\server\music\a.mp3")) && win::far(Path::new("//server/music/a.mp3")));
         let _ = std::fs::remove_file(p);
     }
 
@@ -488,7 +682,7 @@ mod tests {
     fn live_energy_cost() {
         let sound = tone(240.0, 0.5);
         let (e, t) = (Energy::default(), song("a", 240));
-        e.begin(1, &t, 0.0);
+        e.begin(1, &t, 0.0, 0);
         let at = std::time::Instant::now();
         feed(&e, 1, &sound);
         println!("measuring 4 minutes of sound: {:?}", at.elapsed());

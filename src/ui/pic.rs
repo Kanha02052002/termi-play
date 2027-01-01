@@ -264,13 +264,11 @@ impl Pictures {
         }
         if let Pic::Line(n, rest, level) = p {
             let (thick, thin) = weight(level, h);
-            // Quiet parts are a little darker.
-            let k = if level == 0 { 1.0 } else { 0.7 + 0.3 * level as f32 / LEVELS as f32 };
             for y in 0..h {
                 let near = |t: usize| (h - t) / 2 <= y && y < (h - t) / 2 + t;
                 for x in 0..w {
                     let (on, c) = if x < n as usize { (near(thick), fg) } else { (near(thin), rest) };
-                    dots[y * w + x] = on.then(|| [0, 1, 2].map(|m| c[m] as f32 * k + bg[m] as f32 * (1.0 - k)));
+                    dots[y * w + x] = on.then(|| c.map(|v| v as f32));
                 }
             }
             return encode(&dots, w, h, 4);

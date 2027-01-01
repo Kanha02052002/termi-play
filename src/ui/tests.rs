@@ -535,7 +535,17 @@ fn the_progress_line_shows_how_loud_the_song_is() {
             _ => panic!("no line at {x}"),
         }).collect();
         assert!(cells[0].0 == 0 && cells[119].0 == crate::energy::LEVELS && cells[4..].windows(2).all(|w| w[0].0 <= w[1].0));
-        assert!(cells[10].1 != cells[110].1);
+        // The same place at another loudness, so the colours along the line can't be what differs.
+        a.energy = [crate::energy::QUIET; crate::energy::STEPS];
+        let quiet = draw(&a, true);
+        for x in [50, 110] {
+            let (mut o, c) = (String::new(), &quiet.cells[y * 120 + x]);
+            let Glyph::Pic(pic, ..) = c.glyph else { panic!("no line at {x}") };
+            p.row(&mut o, pic, 1, 1, 0, c.pen);
+            let dots = |s: &str| s.matches('#').count();
+            assert!(o != cells[x].1 && dots(&o) > 0, "{part} {x}");
+        }
+        a.energy = std::array::from_fn(|i| (i * 27 / 120) as u8);
         // The place that is clicked stays the same.
         assert!(matches!(s.act_at(70, y), Some((Act::Seek, 70, 120))));
     }

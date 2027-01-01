@@ -876,13 +876,14 @@ impl Draw<'_> {
         let whole = full as usize;
         self.s.fill(0, y, w, '─', th.pen(Track));
         let level = |x: usize| if secs > 0 { energy::at(&a.energy, x, w) } else { 0 };
-        if let (true, Some(rest)) = (self.s.pics, th.get(Track)) {
+        if self.s.pics && !th.own {
             // Drawn in dots, so the line grows evenly instead of cell by cell.
             let played = (full * a.dots as f32).round() as usize;
             for x in 0..w {
                 let n = played.saturating_sub(x * a.dots).min(a.dots);
-                let pen = if n > 0 { th.rainbow(x as f32 / w as f32) } else { th.pen(Track) };
-                self.s.pic(x, y, 1, 1, Pic::Line(n as u8, rest, level(x)), pen);
+                let (l, hue) = (level(x), th.rainbow(x as f32 / w as f32));
+                let pen = if n > 0 { hue.fg(th.loud(Some(hue.fg), l)) } else { th.pen(Track) };
+                self.s.pic(x, y, 1, 1, Pic::Line(n as u8, th.loud(None, l).unwrap_or_default(), l), pen);
             }
         } else {
             // Quiet, middle and loud, in light signs for the rest and heavy ones for what was played.

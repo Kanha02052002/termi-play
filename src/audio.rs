@@ -427,6 +427,23 @@ mod tests {
     }
 
     #[test]
+    fn each_song_gets_the_loudness_of_its_own_sound() {
+        let song = |id: &str| crate::model::Track { service: crate::model::Service::YouTube, id: id.into(), title: "".into(), artist: "".into(), secs: 2, cover: None };
+        let (o, a, b) = (Output::new(), song("a"), song("b"));
+        let (f, e) = (o.feed(), o.energy());
+        let one = o.start(0.0);
+        e.begin(one, &a, 0.0, 0);
+        assert!(f.push(one, &[0.5; RATE as usize]));
+        let two = o.start_over(0.0, 5.0);
+        e.begin(two, &b, 0.0, 0);
+        // Both decode at once while the first fades out.
+        assert!(f.push(two, &[0.02; RATE as usize]) && f.push(one, &[0.5; RATE as usize / 2]));
+        let (a, b) = (e.steps(Some(&a)), e.steps(Some(&b)));
+        assert!(a[..40].iter().all(|v| *v == a[0]) && b[..28].iter().all(|v| *v == b[0]) && a[0] > b[0] && b[0] > 0, "{a:?} {b:?}");
+        assert!(a[50] == 0 && b[35] == 0);
+    }
+
+    #[test]
     fn one_song_fades_into_the_next() {
         let o = Output::new();
         let f = o.feed();

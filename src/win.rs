@@ -1,4 +1,5 @@
 //! The few things asked of Windows directly: memory limits and figures, hidden helper windows, stored logins.
+use std::path::{Component, Path, Prefix};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
@@ -24,6 +25,21 @@ fn limit(process: HANDLE, mb: usize) {
 /// Let everything else go before this thread.
 pub fn behind() {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
+}
+
+/// Whether a file is on another computer. May ask the disk, so not while drawing.
+pub fn far(file: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const REMOTE: u32 = 4;
+    let there = |p: &Path| match p.components().next() {
+        Some(Component::Prefix(d)) => match d.kind() {
+            Prefix::Disk(c) | Prefix::VerbatimDisk(c) => unsafe { GetDriveTypeW([c as u16, b':' as u16, b'\\' as u16, 0].as_ptr()) == REMOTE },
+            _ => true,
+        },
+        _ => false,
+    };
+    // A link on this PC can lead away from it.
+    there(file) || std::fs::canonicalize(file).is_ok_and(|p| there(&p))
 }
 
 /// Give memory that is no longer used back to Windows.
