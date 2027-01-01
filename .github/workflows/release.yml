@@ -52,7 +52,7 @@ jobs:
           if ($code) {
             $said = Get-Content "$env:RUNNER_TEMP\tests.txt"
             $said | Select-String '^test .+ FAILED$|^error' | Select-Object -First 5 | ForEach-Object { "::error::$($_.Line)" }
-            $said | Select-String 'panicked at' -Context 0, 2 | Select-Object -First 4 | ForEach-Object { "::error::$(($_.Line, $_.Context.PostContext) -join ' ')" }
+            $said | Select-String 'panicked at' -Context 0, 2 | Select-Object -First 4 | ForEach-Object { "::error::$((@($_.Line) + $_.Context.PostContext) -join ' ')" }
           }
           exit $code
       - name: Build
