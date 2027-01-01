@@ -64,7 +64,7 @@ pub(crate) fn text(v: &Value) -> String {
     v["runs"].as_array().map(|r| r.iter().filter_map(|x| x["text"].as_str()).collect()).unwrap_or_default()
 }
 
-fn seconds(s: &str) -> Option<u32> {
+pub(crate) fn seconds(s: &str) -> Option<u32> {
     let p: Vec<&str> = s.split(':').collect();
     if !(2..=3).contains(&p.len()) {
         return None;
@@ -266,9 +266,16 @@ impl Cookies {
         let key = ["SAPISID", "__Secure-3PAPISID"].iter().find_map(|k| jar.iter().find(|(n, _)| n == k)).map(|(_, v)| v.to_string()).ok_or("No YouTube login was found there. Sign in to YouTube first, then try again.")?;
         Ok(Cookies { header: jar.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("; "), key })
     }
+    pub(crate) fn header(&self) -> &str {
+        &self.header
+    }
     fn sign(&self) -> String {
+        self.sign_for(ORIGIN)
+    }
+    /// The signature is only good for one of YouTube's addresses.
+    pub(crate) fn sign_for(&self, origin: &str) -> String {
         let t = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let h: String = Sha1::digest(format!("{t} {} {ORIGIN}", self.key)).iter().map(|b| format!("{b:02x}")).collect();
+        let h: String = Sha1::digest(format!("{t} {} {origin}", self.key)).iter().map(|b| format!("{b:02x}")).collect();
         format!("SAPISIDHASH {t}_{h}")
     }
 }

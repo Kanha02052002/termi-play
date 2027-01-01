@@ -54,11 +54,24 @@ pub struct Settings {
     pub lyrics: bool,
     /// Folders with the user's own music.
     pub folders: Vec<PathBuf>,
+    pub tube: Tube,
+}
+
+/// How the YouTube page is used.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tube {
+    /// All of YouTube instead of its music.
+    pub all: bool,
+    /// Shorts are shown too.
+    pub shorts: bool,
+    /// It was said that videos are only heard.
+    pub told: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new() }
+        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), tube: Tube::default() }
     }
 }
 
@@ -68,6 +81,8 @@ impl Default for Settings {
 pub struct Library {
     pub saved: Vec<Track>,
     pub playlists: Vec<(String, String)>,
+    /// YouTube channels followed here: (id, name).
+    pub channels: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

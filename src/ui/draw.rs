@@ -12,6 +12,8 @@ use crate::dsp::{BandWidth, MAX_VOLUME};
 use crate::model::{Service, Track, clock};
 use crate::queue::Repeat;
 
+mod tube;
+
 const TAB: [super::theme::Role; 3] = [H4, H2, H6];
 const HZ: [&str; 10] = ["31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz"];
 
@@ -361,6 +363,9 @@ impl Draw<'_> {
         for (i, r) in rows.iter().enumerate() {
             let Some(l) = at[i].checked_sub(off).filter(|l| *l < v) else {
                 // The empty line under a song that has scrolled out still belongs to it.
+                if at[i] + 1 == off {
+                    self.tube_below(r, x, y + 1, w, bg);
+                }
                 continue;
             };
             let line = y + 1 + l;
@@ -650,6 +655,8 @@ impl Draw<'_> {
             }
             Row::Eq(e) => self.eq_row(*e, i, from, y, room, bg, sel),
             Row::Sur(e) => self.surround_row(*e, i, from, y, room, bg, sel),
+            Row::Song(t, From::Tube(n)) => self.tube_song(p, i, t, *n, x, y, w, bg, sel),
+            Row::Tube(e) => self.tube_row(*e, i, x, y, w, bg, sel),
             Row::Song(t, f) => self.song(p, i, t, *f, x, y, w, bg, sel),
         }
     }
@@ -1188,7 +1195,7 @@ impl Draw<'_> {
                         Some(Row::Save(_)) => ("x", "stop or remove", Some(Char('x')), true),
                         _ => ("enter", "open", Some(Enter), true),
                     };
-                    vec![what, ("[ ]", "other pages", Some(Char(']')), true), ("/", "search", Some(Char('/')), true), if q == Page::Home { tab } else { ("esc", "Home", Some(Esc), true) }]
+                    vec![what, ("[ ]", "other pages", Some(Char(']')), true), ("/", "search", Some(Char('/')), true), if q == Page::Home { tab } else { ("esc", if a.tube_deep() { "back" } else { "Home" }, Some(Esc), true) }]
                 }
                 (_, Mode::Themes | Mode::Visualizers) => vec![("up/down", "try", None, true), ("enter", "keep", Some(Enter), true), esc],
                 (_, Mode::Help) => vec![("up/down", "scroll", None, true), esc],

@@ -27,7 +27,7 @@ type Shot = Vec<(f32, char)>;
 impl Play {
     fn new() -> Play {
         let t = Track { service: Service::YouTube, id: "a".into(), title: "Paper Lanterns".into(), artist: "The Night Ferry".into(), secs: 200, cover: None };
-        let mut app = App::new(Settings::default(), Library { saved: vec![t], playlists: vec![] }, 7);
+        let mut app = App::new(Settings::default(), Library { saved: vec![t], ..Library::default() }, 7);
         app.open_list(0);
         app.resize(W, H);
         app.key(Key::Enter);

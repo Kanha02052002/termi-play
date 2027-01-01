@@ -21,7 +21,7 @@ fn t(s: Service, i: usize) -> Track {
 
 fn app() -> App {
     let saved = (0..40).map(|i| t(if i % 3 == 0 { Service::Spotify } else { Service::YouTube }, i)).collect();
-    let mut a = App::new(Settings::default(), Library { saved, playlists: vec![("PLx".into(), "Mix".into())] }, 7);
+    let mut a = App::new(Settings::default(), Library { saved, playlists: vec![("PLx".into(), "Mix".into())], ..Library::default() }, 7);
     a.open_list(0);
     a
 }
@@ -55,6 +55,7 @@ fn answer(a: &mut App) {
                 a.hear(Event::Moods((0..30).map(|i| crate::explore::Mood { name: format!("Mood {i}"), key: format!("k{i}") }).collect()));
             }
             Cmd::Front(s, _) => a.hear(Event::Front(s, Ok(fresh()))),
+            Cmd::Tube(n, what, more) => a.hear(Event::Tube(n, super::app::tube::made_up(&what, more.as_deref()))),
             Cmd::Explore(Some(k)) => a.hear(Event::Explore(Some(k), Ok(fresh()))),
             Cmd::Lyrics(t) => {
                 let l = match t.secs % 4 {
@@ -129,6 +130,8 @@ fn nothing_breaks_or_moves_over_many_actions() {
 fn many_actions(pics: bool, w: usize, h: usize) {
     const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGP/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}R";
     let mut a = app();
+    // Half of the runs show all of YouTube on its page.
+    a.set.tube.all = pics;
     let id = a.own.create("Road trip 夜");
     (0..9).for_each(|i| assert!(a.own.add(id, &t(if i % 2 == 0 { Service::Spotify } else { Service::YouTube }, i))));
     a.show_own();
@@ -1606,7 +1609,7 @@ fn export_screens() {
         Track { service: if i % 3 == 1 { Service::Spotify } else { Service::YouTube }, id: format!("song{i}").into(), title: title.into(), artist: artist.into(), secs, cover: None }
     };
     let make = |which: usize| {
-        let mut a = App::new(Settings::default(), Library { saved: (0..14).map(song).collect(), playlists: vec![("PLa".into(), "Rainy evenings".into()), ("PLb".into(), "Focus".into())] }, 7);
+        let mut a = App::new(Settings::default(), Library { saved: (0..14).map(song).collect(), playlists: vec![("PLa".into(), "Rainy evenings".into()), ("PLb".into(), "Focus".into())], ..Library::default() }, 7);
         a.resize(160, 42);
         let id = a.own.create("Road trip");
         (0..14).for_each(|i| assert!(a.own.add(id, &song(i))));

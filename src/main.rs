@@ -22,6 +22,7 @@ mod spotify;
 mod store;
 mod stream;
 mod tab;
+mod tube;
 mod ui;
 mod update;
 mod win;
@@ -799,6 +800,10 @@ impl Main {
                 let login = self.login.lock().unwrap().clone();
                 self.aside(move |tx| _ = tx.send(Msg::App(Event::Front(s, explore::home(login.as_deref())))));
             }
+            Cmd::Tube(n, what, more) => {
+                let login = self.login.lock().unwrap().clone();
+                self.aside(move |tx| _ = tx.send(Msg::App(Event::Tube(n, tube::get(&what, more.as_deref(), login.as_deref())))));
+            }
             Cmd::Explore(None) => self.aside(|tx| {
                 let _ = tx.send(Msg::App(Event::Explore(None, explore::front())));
                 if let Ok(v) = explore::moods() {
@@ -1187,6 +1192,7 @@ impl Main {
         if let Some(l) = store::news("library.json", base) {
             store::merge(&mut mine.saved, &base.saved, l.saved, |a, b| a == b, |_, _| true);
             store::merge(&mut mine.playlists, &base.playlists, l.playlists, |a, b| a.0 == b.0, |a, b| a.1 == b.1);
+            store::merge(&mut mine.channels, &base.channels, l.channels, |a, b| a.0 == b.0, |a, b| a.1 == b.1);
         }
         match store::save("library.json", mine) {
             Ok(()) => self.kept.1 = mine.clone(),
