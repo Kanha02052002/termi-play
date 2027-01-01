@@ -856,6 +856,73 @@ fn a_finished_import_does_not_end_typing() {
     assert_eq!(a.own.all[1].tracks.len(), 5);
 }
 
+fn links(v: std::ops::Range<usize>) -> String {
+    v.map(|i| format!("https://open.spotify.com/track/{i:022}\n")).collect()
+}
+
+/// What the program would find for these links.
+fn brought(songs: &[Track], note: &str) -> Event {
+    let songs = songs.iter().map(|t| Track { title: format!("Song {}", t.id).into(), ..t.clone() }).collect();
+    Event::Brought(crate::bring::Brought { lists: vec![("Spotify songs".into(), songs)], pasted: true, note: note.into(), ..Default::default() })
+}
+
+#[test]
+fn many_spotify_links_become_a_playlist() {
+    let (mut a, _) = with_list();
+    a.paste(&links(0..3));
+    let Some(Cmd::Links(v)) = a.cmds.pop() else { panic!("no links") };
+    assert!(v.len() == 3 && v.iter().all(|t| t.title.is_empty()) && a.work.is_some() && a.mode == Mode::List);
+    // A second paste waits, and the work can be stopped.
+    a.paste(&links(5..9));
+    assert!(!a.cmds.iter().any(|c| matches!(c, Cmd::Links(_))) && a.msg.contains("Press O"));
+    a.hear(Event::Work(None));
+    a.hear(brought(&v, ""));
+    assert!(a.own.all.len() == 2 && a.own.all[1].tracks.len() == 3 && a.list.name == "Spotify songs" && !a.bad, "{}", a.msg);
+    // The same links and two more: only those two are unknown, and only they are added.
+    a.paste(&links(0..5));
+    let Some(Cmd::Links(v)) = a.cmds.pop() else { panic!("no links") };
+    assert_eq!(v.iter().filter(|t| t.title.is_empty()).count(), 2);
+    a.hear(Event::Work(None));
+    a.hear(brought(&v, "Spotify answers no more for now."));
+    assert!(a.own.all.len() == 2 && a.own.all[1].tracks.len() == 5 && a.msg.starts_with("2 new songs in Spotify songs.") && a.bad, "{}", a.msg);
+    keys(&mut a, "u");
+    assert_eq!(a.own.all[1].tracks.len(), 3);
+    keys(&mut a, "u");
+    assert_eq!(a.own.all.len(), 1);
+}
+
+#[test]
+fn one_link_and_a_name_stay_what_they_were() {
+    let mut a = app();
+    a.paste(links(0..1).trim());
+    assert!(a.mode == Mode::Search && a.is_link() && a.work.is_none());
+    let mut a = app();
+    a.show_page(Page::Playlists);
+    choose(&mut a, "New playlist");
+    a.key(Key::Enter);
+    a.paste(&links(0..3));
+    assert!(a.work.is_none() && !a.cmds.iter().any(|c| matches!(c, Cmd::Links(_))), "the line asks for a name");
+}
+
+#[test]
+fn many_playlists_come_in_at_once() {
+    let mut a = app();
+    let lists = || (0..40).map(|n| (format!("List {}", (b'a' + n as u8 % 26) as char), (0..3).map(|i| t(Service::Spotify, n * 3 + i)).collect())).collect();
+    let b = |missing| Event::Brought(crate::bring::Brought { lists: lists(), missing, skipped: 2, ..Default::default() });
+    a.hear(b(1));
+    assert_eq!(a.msg, "120 new songs in 40 playlists. 1 song could not be found. 2 items left out.");
+    assert!(a.own.all.len() == 40 && a.mode == Mode::Page(Page::Playlists));
+    a.hear(b(0));
+    assert!(a.own.all.len() == 40 && a.msg.starts_with("Nothing new"), "{}", a.msg);
+    keys(&mut a, "u");
+    assert!(a.own.all.is_empty());
+    // Typing goes on.
+    keys(&mut a, "/ab");
+    a.hear(b(0));
+    keys(&mut a, "c");
+    assert_eq!(a.text, "abc");
+}
+
 #[test]
 fn a_song_that_was_not_put_anywhere_is_forgotten() {
     let (mut a, _) = with_list();

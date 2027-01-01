@@ -4,6 +4,7 @@ use super::paint::{cut, width};
 use super::theme::{self, THEMES};
 use super::vis::{self, BANDS};
 mod pages;
+use crate::bring;
 use crate::explore;
 use crate::history::{self, History};
 use crate::link;
@@ -119,6 +120,8 @@ pub enum Cmd {
     Export(Playlist, Format),
     /// Read a playlist from a file.
     Import(PathBuf),
+    /// Make a playlist of these Spotify songs; those without a title are looked up.
+    Links(Vec<Track>),
     /// Find this playlist's songs on the other service.
     Carry(Playlist, Service),
     /// Save this playlist to the account on this service.
@@ -173,6 +176,8 @@ pub enum Event {
     Work(Option<String>),
     /// A playlist that was read or carried over, and how many songs weren't found.
     NewList(String, Vec<Track>, usize),
+    /// Playlists from copied links or from Spotify's files.
+    Brought(bring::Brought),
     Linked(Service, Result<(), String>),
     /// The service ended this link.
     LinkEnded(Service),
@@ -303,7 +308,7 @@ impl Ask {
             Ask::Cookies => "Path of your cookies file, then enter",
             Ask::NewList => "Name of the new playlist, then enter",
             Ask::Rename => "New name of this playlist, then enter",
-            Ask::Import => "Path of a .json, .m3u8, .csv or .txt file, then enter",
+            Ask::Import => "Path of a .zip, .json, .m3u8, .csv or .txt file, then enter",
             Ask::Folder => "Path of a folder with music, then enter",
             Ask::SaveDir => "Path of the folder for downloads, then enter",
             Ask::SaveName => "File name, made of {artist} {title} {list}, then enter",
@@ -494,6 +499,8 @@ enum Step {
     Equalizer(Equalizer),
     List(usize, Playlist),
     Song(u64, usize, Track),
+    /// Playlists that were made, and songs that came into others, all at once.
+    Brought(Vec<u64>, Vec<(u64, Vec<Track>)>),
 }
 
 /// The list that is copied, where to, and the songs that go in with it.
@@ -1404,6 +1411,35 @@ impl App {
         self.say(if missing == 0 { format!("{} in {name}.", count(n, "song")) } else { format!("{} in {name}. {} could not be found.", count(n, "song"), count(missing, "song")) });
     }
 
+    /// Playlists from elsewhere. Those that came before get only what is new.
+    fn brought(&mut self, b: bring::Brought) {
+        let k = bring::keep(&mut self.own, b.lists, b.pasted);
+        let (made, all) = (k.made.len(), k.made.len() + k.added.len());
+        let one = k.made.first().or(k.added.first().map(|a| &a.0)).copied();
+        let mut m = match (one.and_then(|id| self.own.get(id)), all) {
+            (Some(p), 1) => format!("{} in {}.", count(k.songs, if made == 1 { "song" } else { "new song" }), cut(&p.name, 40)),
+            (Some(_), _) => format!("{} in {}.", count(k.songs, "new song"), count(all, "playlist")),
+            _ => "Nothing new: all of these songs are here already.".into(),
+        };
+        if b.missing > 0 {
+            m += &format!(" {} could not be found.", count(b.missing, "song"));
+        }
+        if b.skipped > 0 {
+            m += &format!(" {} left out.", count(b.skipped, "item"));
+        }
+        if !b.note.is_empty() {
+            m = format!("{m} {}", b.note);
+        }
+        if all > 0 {
+            self.undo.push(Step::Brought(k.made, k.added));
+            self.own_changed();
+            if self.typing == Typing::No {
+                if let (Some(id), 1) = (one, all) { self.open_own(id) } else { self.show_page(Page::Playlists) }
+            }
+        }
+        if b.note.is_empty() { self.say(m) } else { self.warn(m) }
+    }
+
     /// The playlist made here that is open.
     fn own_open(&self) -> Option<&Playlist> {
         match self.shelves.get(self.open)?.id {
@@ -1486,7 +1522,7 @@ impl App {
         } else {
             o.push(Row::Do(Job::SpotifyIn, "Sign in to Spotify".into(), None));
         }
-        o.extend([Row::Note(if matches!(self.accounts[0], Account::Busy) { "Finish in the browser page that opened. If it shows your account, just press Agree." } else { "Signing in needs Premium: Spotify plays its own sound in other programs only with that." }.into()), Row::Note("Without it, your Spotify songs play from YouTube: paste a link, or import your playlists from a file.".into()), Row::Blank, Row::Account(Some(Service::YouTube), "YouTube".into(), state(Service::YouTube))]);
+        o.extend([Row::Note(if matches!(self.accounts[0], Account::Busy) { "Finish in the browser page that opened. If it shows your account, just press Agree." } else { "Signing in needs Premium: Spotify plays its own sound in other programs only with that." }.into()), Row::Note("Without it, your Spotify songs play from YouTube. To bring a playlist here: open it in the Spotify app, press ctrl+A and ctrl+C there, then ctrl+V here.".into()), Row::Note("For all of them at once, drop a zip on this window: from exportify.app, or the \"Account data\" that Spotify sends you under Account, Privacy.".into()), Row::Blank, Row::Account(Some(Service::YouTube), "YouTube".into(), state(Service::YouTube))]);
         if let Account::Failed(e) = &self.accounts[1] {
             o.push(Row::Warn(e.clone()));
         }
@@ -1843,6 +1879,12 @@ impl App {
                 self.own.take_out(id, &songs);
                 self.own_changed();
                 self.say(format!("Took {} out again.", count(songs.len(), "song")));
+            }
+            Some(Step::Brought(made, added)) => {
+                made.iter().for_each(|id| drop(self.own.remove(*id)));
+                added.iter().for_each(|(id, songs)| self.own.take_out(*id, songs));
+                self.own_changed();
+                self.say("What you brought in is out again.");
             }
             Some(Step::Song(id, at, t)) => match self.own.all.iter_mut().find(|p| p.id == id) {
                 Some(p) => {
@@ -2680,6 +2722,15 @@ impl App {
         if pages::has_path(s) && !matches!(self.typing, Typing::Line(_)) {
             return self.warn("That couldn't be opened. Drop files from a drive of this PC, or fewer at once.");
         }
+        if let Some(l) = bring::links(s).filter(|_| !matches!(self.typing, Typing::Line(_)) && !self.small()) {
+            if self.work.is_some() {
+                return self.say("Another playlist is still being worked on. Press O to stop it.");
+            }
+            let songs = bring::pasted(l, self.own.all.iter().flat_map(|p| &p.tracks).chain(&self.library.saved));
+            self.close_all();
+            self.work = Some(format!("Bringing in {}...", count(songs.len(), "song")));
+            return self.cmds.push(Cmd::Links(songs));
+        }
         let s: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(400).collect();
         let s = s.trim();
         if s.is_empty() || self.small() {
@@ -3412,6 +3463,7 @@ impl App {
                 self.work = None;
                 self.make(&name, &tracks, missing);
             }
+            Event::Brought(b) => self.brought(b),
             Event::LinkEnded(s) => {
                 self.linked[slot(s)] = false;
                 self.fix(1);
@@ -3688,7 +3740,7 @@ impl App {
 const HELP_A: &[(&str, &str)] = &[
     ("FIND", ""),
     ("/  ctrl+E", "search everything"),
-    ("ctrl+V", "paste a song or playlist link"),
+    ("ctrl+V", "paste a link, or many Spotify songs"),
     ("enter", "play the selected song"),
     ("w", "go to the playing song"),
     ("1  2  3", "queue, browse, lyrics"),

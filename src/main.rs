@@ -1,5 +1,6 @@
 //! TermiPlay: Spotify and YouTube in one small terminal player.
 mod audio;
+mod bring;
 mod browser;
 mod dsp;
 mod engine;
@@ -702,11 +703,8 @@ impl Main {
                 Ok(to) => self.app.say(format!("Saved as {}", to.display())),
                 Err(e) => self.app.warn(e),
             },
-            Cmd::Import(path) => self.work(move |w| {
-                let i = read_list(&path)?;
-                let (tracks, missing) = w.find(i.songs, None, "Importing")?;
-                Ok(Some((i.name, tracks, missing + i.skipped)))
-            }),
+            Cmd::Import(path) => self.import(vec![path]),
+            Cmd::Links(songs) => self.work(move |w| w.bring(bring::from_links(songs), true)),
             Cmd::Carry(p, s) => self.work(move |w| {
                 let (tracks, missing) = w.find(wanted(&p), Some(s), "Finding")?;
                 Ok(Some((format!("{} ({})", p.name, s.name()), tracks, missing)))
@@ -940,13 +938,14 @@ impl Main {
 
     /// Files and folders that were dropped on the window.
     fn dropped(&mut self, paths: Vec<std::path::PathBuf>) {
-        let list = |p: &std::path::PathBuf| p.extension().is_some_and(|e| ["json", "m3u8", "m3u", "csv", "txt"].iter().any(|k| e.eq_ignore_ascii_case(k)));
-        if let Some(p) = paths.iter().find(|p| list(p)) {
+        let list = |p: &std::path::PathBuf| p.extension().is_some_and(|e| ["zip", "json", "m3u8", "m3u", "csv", "txt"].iter().any(|k| e.eq_ignore_ascii_case(k)));
+        let lists: Vec<_> = paths.iter().filter(|p| list(p)).take(50).cloned().collect();
+        if !lists.is_empty() {
             if self.app.work.is_some() {
                 return self.app.say("Another playlist is still being worked on. Press O to stop it.");
             }
             self.app.work = Some("Reading the file...".into());
-            return self.command(Cmd::Import(p.clone()));
+            return self.import(lists);
         }
         let (stop, play) = (Arc::<AtomicBool>::default(), !self.app.means_to_play());
         self.aside(move |tx| {
@@ -1046,6 +1045,30 @@ impl Main {
         });
     }
 
+    /// Read playlists from files. Spotify's own files and Exportify's zip hold many.
+    fn import(&mut self, paths: Vec<std::path::PathBuf>) {
+        self.work(move |w| {
+            let mut all = bring::Found::default();
+            for p in &paths {
+                if let Some(mut f) = bring::read(p)? {
+                    all.lists.append(&mut f.lists);
+                    (all.skipped, all.broken) = (all.skipped + f.skipped, all.broken + f.broken);
+                    continue;
+                }
+                let i = read_list(p)?;
+                // Without Spotify, its bare links are looked up as pasted ones are.
+                let bare = w.session.is_none() && i.songs.iter().any(|s| s.title.is_empty() && s.track.as_ref().is_some_and(|t| t.service == Service::Spotify));
+                if paths.len() == 1 && !bare {
+                    let (tracks, missing) = w.find(i.songs, None, "Importing")?;
+                    return Ok(Some((i.name, tracks, missing + i.skipped)));
+                }
+                all.skipped += i.skipped;
+                all.lists.push(bring::List { name: i.name, songs: i.songs });
+            }
+            w.bring(all, false)
+        });
+    }
+
     /// Connect to Spotify: with the kept login, or through the browser.
     fn spotify_in(&mut self) {
         self.spotify_try.1.store(true, Relaxed);
@@ -1108,7 +1131,7 @@ impl Main {
             let r: Result<List, String> = match &id {
                 ListId::YouTube(l) => youtube::playlist(l, login.as_deref()),
                 ListId::Spotify(l) if session.is_some() => spotify::list(session.as_ref().unwrap(), l),
-                _ => Err("Spotify only opens this with Premium. Without it: save the playlist as a file with Exportify, then choose Import a playlist.".into()),
+                _ => Err("Spotify only opens this with Premium. Without it: in the Spotify app, press ctrl+A and ctrl+C in the playlist, then ctrl+V here.".into()),
             };
             let _ = tx.send(Msg::App(Event::Loaded(id, r)));
         });
@@ -1256,7 +1279,7 @@ fn read_list(path: &std::path::Path) -> Result<playlist::Import, String> {
     let f = std::fs::File::open(path).map_err(|_| "This file can't be opened. Check its path.")?;
     let mut b = Vec::new();
     f.take(playlist::MAX_FILE + 1).read_to_end(&mut b).map_err(|_| "This file can't be read.")?;
-    playlist::import(&b, &path.file_name().unwrap_or_default().to_string_lossy())
+    playlist::import(&bring::heading(&b), &path.file_name().unwrap_or_default().to_string_lossy())
 }
 
 fn wanted(p: &playlist::Playlist) -> Vec<playlist::Wanted> {
@@ -1274,6 +1297,19 @@ impl Work {
         if !self.stop.load(Relaxed) {
             let _ = self.tx.send(Msg::App(Event::Work(Some(s))));
         }
+    }
+
+    /// Look up what is still unknown about these playlists, and hand them over.
+    fn bring(&self, found: bring::Found, pasted: bool) -> Result<Option<(String, Vec<Track>, usize)>, String> {
+        let one = |v: Vec<Track>| v.into_iter().next().ok_or_else(|| "Spotify doesn't have this song.".to_string());
+        let title = |t: &Track| match (&self.session, t.service) {
+            (_, Service::YouTube) => youtube::one(&t.id).and_then(one),
+            (Some(s), _) => spotify::one(s, &t.id).and_then(one),
+            _ => bring::title(t),
+        };
+        let b = bring::find(found, pasted, &bring::Ask { stop: &self.stop, tell: &|s| self.tell(s), title: &title, search: &youtube::search, rest: Duration::from_millis(150) })?;
+        let _ = self.tx.send(Msg::App(Event::Brought(b)));
+        Ok(None)
     }
 
     /// Turn what is wanted into songs, on `only` this service if given. Also says how many weren't found.

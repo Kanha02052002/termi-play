@@ -203,7 +203,7 @@ pub fn clipboard() -> Option<String> {
         let p: *const u16 = if h.is_null() { std::ptr::null() } else { GlobalLock(h).cast() };
         let mut out = None;
         if !p.is_null() {
-            let all = std::slice::from_raw_parts(p, (GlobalSize(h) / 2).min(4000));
+            let all = std::slice::from_raw_parts(p, (GlobalSize(h) / 2).min(500_000));
             out = Some(String::from_utf16_lossy(&all[..all.iter().position(|c| *c == 0).unwrap_or(all.len())]));
             GlobalUnlock(h);
         }

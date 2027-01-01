@@ -135,7 +135,7 @@ impl Playlists {
     }
 }
 
-fn first_chars(s: &str, n: usize) -> &str {
+pub(crate) fn first_chars(s: &str, n: usize) -> &str {
     s.char_indices().nth(n).map_or(s, |(i, _)| &s[..i])
 }
 
@@ -149,7 +149,7 @@ fn joins(c: char) -> bool {
     matches!(c, '\u{200c}' | '\u{200d}')
 }
 
-fn tidy_name(s: &str) -> String {
+pub(crate) fn tidy_name(s: &str) -> String {
     let s: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).filter(|c| !unseen(*c)).collect();
     first_chars(s.trim_matches(|c: char| c.is_whitespace() || joins(c)), MAX_NAME).trim_end().to_string()
 }
@@ -305,7 +305,7 @@ impl Import {
 
 impl Wanted {
     /// None when there is nothing to find the song by.
-    fn new(title: &str, artist: &str, secs: u32, id: Option<(Service, String)>) -> Option<Wanted> {
+    pub(crate) fn new(title: &str, artist: &str, secs: u32, id: Option<(Service, String)>) -> Option<Wanted> {
         let (title, artist) = (tidy_text(title), tidy_text(artist));
         if title.trim().is_empty() && id.is_none() {
             return None;
@@ -506,7 +506,7 @@ fn read_json(text: &str, mut out: Import) -> Result<Import, String> {
     match serde_json::from_str::<Marker>(text) {
         Ok(Marker { termiplay: Some(v) }) if v > VERSION => return Err("This playlist was made by a newer TermiPlay; update TermiPlay to open it.".into()),
         Ok(Marker { termiplay: Some(_) }) => {}
-        _ => return Err("This JSON file isn't a playlist from TermiPlay, or it is damaged.".into()),
+        _ => return Err("This JSON file isn't a playlist from TermiPlay or Spotify, or it is damaged.".into()),
     }
     let r: Read = serde_json::from_str(text).map_err(|_| "This playlist file is damaged.")?;
     let name = tidy_name(&r.name);
