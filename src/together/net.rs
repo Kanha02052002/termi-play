@@ -22,6 +22,8 @@ const HELLO: usize = 32 + SEAL;
 const SEAL: usize = 16;
 /// How long a caller may take to prove the code and say hello.
 const PROVE: Duration = Duration::from_secs(3);
+/// Looking for a room takes no longer than this in all, whoever answers.
+const SEARCH: Duration = Duration::from_secs(15);
 /// Callers that haven't proven the code yet: in all, and from one address. The one that waits longest makes room for a new one.
 const KNOCKING: usize = 16;
 const KNOCKING_ONE: usize = 2;
@@ -122,9 +124,8 @@ impl Wire {
     }
 
     /// The side that calls speaks first.
-    fn call(stream: TcpStream, key: &[u8; 32]) -> std::io::Result<Wire> {
+    fn call(stream: TcpStream, key: &[u8; 32], end: Instant) -> std::io::Result<Wire> {
         let stream = Arc::new(stream);
-        let end = Instant::now() + PROVE;
         let _ = stream.set_nodelay(true);
         stream.set_write_timeout(Some(SLOW))?;
         let mut h = noise(key, true).map_err(bad)?;
@@ -610,18 +611,22 @@ impl Visit {
         Visit { tell, stop: AtomicBool::new(false), from: Instant::now(), clock: Mutex::default(), wire: Mutex::default(), latest: Arc::default(), why: Mutex::default() }
     }
 
-    fn connect(&self, to: Vec<(SocketAddr, Card)>, key: &[u8; 32]) -> Result<(Wire, Card), String> {
+    /// Until `end` at the latest. Each address gets a fair part of that, so false answers don't use up the time of the room.
+    fn connect(&self, to: Vec<(SocketAddr, Card)>, key: &[u8; 32], end: Instant) -> Result<(Wire, Card), String> {
         let mut why = "The room couldn't be reached. Windows' firewall on the PC with the room may keep you out; that PC's page says where to allow it.";
-        for (a, card) in to {
-            if self.stop.load(Relaxed) {
+        let n = to.len();
+        for (i, (a, card)) in to.into_iter().enumerate() {
+            let now = Instant::now();
+            let part = end.saturating_duration_since(now) / (n - i) as u32;
+            if self.stop.load(Relaxed) || part.is_zero() {
                 break;
             }
-            let Ok(s) = TcpStream::connect_timeout(&a, PROVE) else { continue };
+            let Ok(s) = TcpStream::connect_timeout(&a, part.min(PROVE)) else { continue };
             // Windows chooses the way, and it has to be this network.
             if s.local_addr().is_ok_and(|l| l.ip().to_canonical() != card.home.ip) {
                 continue;
             }
-            match Wire::call(s, key) {
+            match Wire::call(s, key, (now + part).min(Instant::now() + PROVE)) {
                 Ok(w) => return Ok((w, card)),
                 Err(_) => why = WRONG,
             }
@@ -782,10 +787,10 @@ impl Room {
         let room = v.clone();
         spawn("room", move || {
             let v = room;
-            let key = code.key();
+            let (key, end) = (code.key(), Instant::now() + SEARCH);
             let wire = if let To::Bluetooth(a) = to {
                 #[cfg(windows)]
-                let r = super::bluetooth::connect(a).and_then(|s| Wire::call(s, &key).map(|w| (w, None)).map_err(|_| WRONG.into()));
+                let r = super::bluetooth::connect(a).and_then(|s| Wire::call(s, &key, Instant::now() + PROVE).map(|w| (w, None)).map_err(|_| WRONG.into()));
                 #[cfg(not(windows))]
                 let r = Err(format!("Bluetooth isn't available here ({a})."));
                 r
@@ -813,7 +818,7 @@ impl Room {
                         found.into_iter().filter_map(|(a, h)| Some((a, cards.iter().find(|c| c.home == h)?.clone()))).collect()
                     }
                 };
-                if all.is_empty() { Err(NONE.into()) } else { v.connect(all, &key).map(|(w, c)| (w, Some(c))) }
+                if all.is_empty() { Err(NONE.into()) } else { v.connect(all, &key, end).map(|(w, c)| (w, Some(c))) }
             };
             let why = match wire {
                 Ok((w, card)) => v.stay(w, card, home::cards, &name, rx),
@@ -931,7 +936,7 @@ mod tests {
         let v = Arc::new(Visit { from: Instant::now() - Duration::from_secs(777), ..Visit::new(tell.clone()) });
         let (a, key, name) = (v.clone(), t.code.key(), name.to_string());
         std::thread::spawn(move || {
-            let why = a.connect(vec![(at, card())], &key).map_or_else(|e| e, |(w, c)| a.stay(w, Some(c), look, &name, rx));
+            let why = a.connect(vec![(at, card())], &key, Instant::now() + SEARCH).map_or_else(|e| e, |(w, c)| a.stay(w, Some(c), look, &name, rx));
             if !a.stop.load(Relaxed) {
                 tell(News::Over(why));
             }
@@ -1045,10 +1050,10 @@ mod tests {
         assert_eq!(said(&s), 0);
         std::thread::sleep(Duration::from_millis(100));
         // Now even the right code isn't listened to for a second.
-        assert!(Wire::call(raw(&t), &t.code.key()).is_err());
+        assert!(Wire::call(raw(&t), &t.code.key(), Instant::now() + PROVE).is_err());
         assert!(lock(&t.host.guests).is_empty());
         forgive(&t);
-        assert!(Wire::call(raw(&t), &t.code.key()).is_ok());
+        assert!(Wire::call(raw(&t), &t.code.key(), Instant::now() + PROVE).is_ok());
     }
 
     #[test]
@@ -1105,7 +1110,7 @@ mod tests {
 
     /// A guest by hand.
     fn guest(t: &Test) -> Wire {
-        let w = Wire::call(raw(t), &t.code.key()).unwrap();
+        let w = Wire::call(raw(t), &t.code.key(), Instant::now() + PROVE).unwrap();
         w.send(&write(&Up::Hello("M".into()), MAX_UP).unwrap()).unwrap();
         wait(&t.news, |n| matches!(n, News::Joined(_)).then_some(()));
         w
@@ -1212,6 +1217,20 @@ mod tests {
     }
 
     #[test]
+    fn false_answers_dont_use_up_the_time_for_the_room() {
+        let t = open();
+        // They take the connection and say nothing.
+        let false_ones: Vec<TcpListener> = (0..11).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+        let mut all: Vec<_> = false_ones.iter().map(|l| (l.local_addr().unwrap(), card())).collect();
+        let v = Visit::new(Arc::new(|_| ()));
+        let (from, long) = (Instant::now(), Duration::from_secs(3));
+        assert!(v.connect(all.clone(), &t.code.key(), from + long).is_err());
+        assert!(from.elapsed() < long + Duration::from_secs(1), "{:?}", from.elapsed());
+        all.push((t.at, card()));
+        assert!(v.connect(all, &t.code.key(), Instant::now() + long).is_ok(), "the room is the last one");
+    }
+
+    #[test]
     fn strangers_and_a_ninth_are_turned_away() {
         // 127.0.0.1 is outside of this network of one address, as a public address would be outside of a home.
         let t = open_for(Home { ip: [127, 0, 0, 2].into(), bits: 32, ..me(32) });
@@ -1265,7 +1284,7 @@ mod tests {
         for i in 0..40 {
             let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
             t.host.greet(l.accept().unwrap().0, Who::Ip([10, 0, 0, i % 4].into()), None);
-            let w = Wire::call(s, &t.code.key()).unwrap();
+            let w = Wire::call(s, &t.code.key(), Instant::now() + PROVE).unwrap();
             w.send(&write(&Up::Hello("M".into()), MAX_UP).unwrap()).unwrap();
             wait(&t.news, |n| matches!(n, News::Joined(_)).then_some(()));
             w.close();

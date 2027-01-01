@@ -160,7 +160,7 @@ The volume goes up to 200%. 100% is the sound as recorded. Above that, a limiter
 | `M` | A mix from a YouTube song |
 | `d` | Save the song to this PC |
 | `L` | Lyrics in the middle |
-| `t` | Themes: 8 of our own, and 31 with the colours of [Omarchy](https://github.com/omacom/omarchy) |
+| `t` | Themes: 9 of our own, and 31 with the colours of [Omarchy](https://github.com/omacom/omarchy) |
 
 The play, pause and skip keys on your keyboard work too, also when TermiPlay is in the background.
 

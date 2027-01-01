@@ -54,6 +54,18 @@ pub struct Pick {
     how: How,
 }
 
+impl Pick {
+    /// The list that was chosen with this song.
+    pub fn list(&self) -> Option<&Arc<List>> {
+        if let How::List(l, _) = &self.how { Some(l) } else { None }
+    }
+
+    /// The added song this is.
+    pub fn uid(&self) -> Option<u64> {
+        if let How::Added(u) = self.how { Some(u) } else { None }
+    }
+}
+
 #[derive(Clone)]
 struct Before {
     uid: u64,
@@ -91,13 +103,6 @@ pub struct Queue {
     undo: Vec<Undo>,
     uid: u64,
     seed: u64,
-}
-
-impl Pick {
-    /// Which added song it is.
-    pub fn added(&self) -> Option<u64> {
-        if let How::Added(uid) = self.how { Some(uid) } else { None }
-    }
 }
 
 impl Queue {

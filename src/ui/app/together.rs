@@ -42,6 +42,8 @@ struct Kept {
     playing: bool,
     ended: bool,
     undo: Vec<Step>,
+    /// How much of its song was heard, and whether that counted.
+    heard: (f64, bool),
 }
 
 /// Milliseconds between two songs that start, and until a song that didn't is tried once more.
@@ -160,6 +162,20 @@ impl App {
         self.together.kept.is_some()
     }
 
+    /// Others hear what plays here, or the other way round.
+    pub(super) fn in_room(&self) -> bool {
+        matches!(self.together.part, Part::Host | Part::Guest)
+    }
+
+    /// What a hearing test does to the room.
+    pub(super) fn room_test(&self) -> Option<&'static str> {
+        match self.together.part {
+            Part::Host => Some("In this room the test pauses the music for everybody. It stays quiet until you press space."),
+            Part::Guest => Some("The test pauses the room only here. It stays quiet here until you press space."),
+            _ => None,
+        }
+    }
+
     /// Whether the user wants something that the room decides. Says so.
     pub(super) fn room_decides(&mut self) -> bool {
         let no = self.follows() && !self.together.own;
@@ -186,6 +202,17 @@ impl App {
             self.together.away = to;
             self.together.keeper.soon();
             self.together.on_at = None;
+            if to {
+                // At once: a hearing test begins right after this.
+                if let Some(p) = &mut self.pending {
+                    p.hold = true;
+                }
+                if self.sounding() {
+                    self.paused = true;
+                    self.cmds.push(Cmd::Pause(true));
+                    self.together.keeper.pause();
+                }
+            }
             self.say(if self.together.away { "Paused here only. Press space to go on with the room." } else { "Back with the room." });
         }
         self.follows()
@@ -232,7 +259,7 @@ impl App {
     }
 
     fn left_song(&self, p: &Pick) -> Option<usize> {
-        self.together.left.iter().position(|l| Some(l.0) == p.added() && l.1 == p.track)
+        self.together.left.iter().position(|l| Some(l.0) == p.uid() && l.1 == p.track)
     }
 
     /// It has started, so its place needn't be kept any longer.
@@ -623,6 +650,10 @@ impl App {
     }
 
     fn follow(&mut self, now: Instant, at: f64) {
+        // Nothing may disturb a hearing test. Afterwards it is where the room is.
+        if self.testing() {
+            return;
+        }
         let Some(m) = self.together.moment.clone() else { return };
         if !self.follows() {
             self.put_aside();
@@ -635,8 +666,13 @@ impl App {
 
     /// The guest's own queue waits until the room is left.
     fn put_aside(&mut self) {
-        let kept = Kept { at: self.at, playing: self.means_to_play(), ended: self.ended, undo: std::mem::take(&mut self.undo), queue: std::mem::take(&mut self.queue) };
+        let (playing, heard) = self.focus_yields();
+        let kept = Kept { at: self.at, playing, heard, ended: self.ended, undo: std::mem::take(&mut self.undo), queue: std::mem::take(&mut self.queue) };
         self.together.kept = Some(Box::new(kept));
+        if self.just_tested() {
+            self.together.away = true;
+            self.warn("Set the volume back after the hearing test. Then press space to hear the room.");
+        }
         if self.pending.take().is_some() {
             self.cmds.push(Cmd::Cancel);
         }
@@ -813,10 +849,18 @@ impl App {
 
     // ---- leaving ----
 
-    /// The session to keep on the disk: the guest's own, never the room's.
-    pub(super) fn room_session(&self) -> Option<Session> {
-        let k = self.together.kept.as_ref()?;
-        Some(Session { added: k.queue.added.clone(), context: k.queue.context.clone(), now: k.queue.playing().cloned(), at: k.at, shuffle: k.queue.shuffle, repeat: k.queue.repeat, looped: true })
+    /// The guest's own queue and its place, for the session on the disk.
+    pub(super) fn room_kept(&self) -> Option<(&Queue, f64)> {
+        self.together.kept.as_ref().map(|k| (&k.queue, k.at))
+    }
+
+    /// The songs of this queue that were left in the middle.
+    pub(super) fn room_left(&self, q: &Queue) -> Vec<(u64, Track, f64)> {
+        self.together.left.iter().filter(|l| q.added.iter().any(|e| e.uid == l.0 && e.track == l.1)).cloned().collect()
+    }
+
+    pub(super) fn room_restore(&mut self, left: Vec<(u64, Track, f64)>) {
+        self.together.left.extend(left.into_iter().filter(|l| l.2.is_finite() && l.2 > 0.0));
     }
 
     /// Out of any room. The guest's own queue is back, and the song that is heard plays on before it. True when there is music.
@@ -828,11 +872,16 @@ impl App {
         self.together = Together { n: g.n + 1, radio: g.radio, copy: g.copy, left: g.left, ..Together::default() };
         self.nudge(1.0);
         let Some(k) = g.kept else {
+            if matches!(g.part, Part::Host | Part::Guest) {
+                self.focus_after_room();
+            }
             self.fix(1);
             return self.means_to_play();
         };
+        // In a break the room's song doesn't go on, and the own music waits or the break's playlist plays.
+        let rest = self.resting();
         // At its end, or while the next one is looked for, the room's song is nothing to go on with.
-        let heard = self.now().cloned().filter(|_| self.sounding() && !self.over && self.pending.is_none());
+        let heard = self.now().cloned().filter(|_| !rest && self.sounding() && !self.over && self.pending.is_none());
         let goes = k.playing && !g.away && (self.pending.as_ref().is_some_and(|p| !p.hold) || g.moment.is_some_and(|m| m.playing || m.loads));
         if self.pending.take().is_some() {
             self.cmds.push(Cmd::Cancel);
@@ -854,18 +903,25 @@ impl App {
                 }
             }
         } else {
+            if rest { self.silence() } else { self.cmds.push(Cmd::Pause(true)) }
             (self.loaded, self.paused, self.ended, self.at) = (false, true, k.ended, k.at);
             (self.lyrics, self.shown) = (None, k.at);
-            self.cmds.push(Cmd::Pause(true));
+            (self.listened, self.counted) = k.heard;
             if let Some(o) = own {
                 self.cmds.push(Cmd::Cover(o.clone()));
-                if goes {
+                if k.at > 0.0 {
+                    self.focus_heard(o.id.clone(), k.heard);
+                }
+                if goes && !rest {
                     self.launch(None, o, k.at, false);
                 }
             }
         }
         let here: Vec<u64> = self.queue.added.iter().map(|e| e.uid).collect();
         self.together.left.retain(|l| here.contains(&l.0));
+        if goes && rest {
+            self.focus_rests();
+        }
         self.fix(0);
         self.fix(1);
         self.means_to_play()
@@ -1523,5 +1579,227 @@ mod tests {
             news(&mut a, News::People(vec!["Ana".into(), "Bo".into()], 1));
             print(&a);
         }
+    }
+
+    // ---- rounds of work and breaks ----
+
+    /// Time goes by in the whole program, and every song that is asked for starts. Returns them, and the volumes.
+    fn live(a: &mut App, secs: f64) -> (Vec<(usize, i64)>, Vec<u16>) {
+        let (mut all, mut loud) = (Vec::new(), Vec::new());
+        for _ in 0..(secs * 20.0) as usize {
+            a.advance(50.0, &[0.0; BANDS]);
+            a.together_step(Instant::now(), None);
+            for c in std::mem::take(&mut a.cmds) {
+                match c {
+                    Cmd::Start(t, at) => {
+                        all.push((t.id.parse().unwrap(), at.round() as i64));
+                        a.hear(Event::Started(t));
+                    }
+                    Cmd::Volume(v) => loud.push(v),
+                    _ => {}
+                }
+            }
+        }
+        (all, loud)
+    }
+
+    /// Song 2 plays at 33 seconds, and a round of 25 minutes of work has begun. Breaks have songs 91 to 93, or silence.
+    fn working(list: bool) -> App {
+        let mut a = app();
+        a.clock = 1_800_000_000;
+        if list {
+            let id = a.own.create("Calm");
+            (91..94).for_each(|i| assert!(a.own.add(id, &t(i))));
+            a.set.focus.list = Some(id);
+        }
+        a.focus_job(focus::FocusJob::Turn);
+        live(&mut a, 1.0);
+        a.at = 33.0;
+        a
+    }
+
+    fn minutes(a: &mut App, n: u64) -> Vec<(usize, i64)> {
+        a.clock += n * 60;
+        live(a, 6.0).0
+    }
+
+    fn enter_room(a: &mut App) -> Vec<(usize, i64)> {
+        join(a);
+        news(a, News::Now(moment(1, 70, 60.0, &[71, 72])));
+        live(a, 3.0).0
+    }
+
+    #[test]
+    fn joining_and_leaving_in_a_break_with_a_playlist() {
+        let mut a = working(true);
+        assert_eq!(minutes(&mut a, 25), [(91, 0)]);
+        assert_eq!(enter_room(&mut a), [(70, 60)], "nothing of the work is started on the way");
+        // The work queue is what waits, not the one of the break.
+        let s = a.session();
+        assert_eq!((s.now, s.at, s.added.len(), s.work.is_none()), (Some(t(2)), 33.0, 1, true));
+        a.together_job(Near::Leave);
+        assert_eq!(live(&mut a, 3.0).0, [(92, 0)], "the break's playlist goes on");
+        assert_eq!(a.session().now, Some(t(2)));
+        assert_eq!(minutes(&mut a, 5), [(2, 33)]);
+        assert_eq!(added(&a), [50]);
+    }
+
+    #[test]
+    fn joining_in_a_break_and_leaving_at_work() {
+        for list in [true, false] {
+            let mut a = working(list);
+            minutes(&mut a, 25);
+            assert_eq!((a.sounding(), enter_room(&mut a)), (list, vec![(70, 60)]));
+            assert_eq!(minutes(&mut a, 5), [], "the end of the break changes nothing in the room");
+            assert!(a.msg.contains("The music is the room's.") && !a.resting() && a.sounding(), "{}", a.msg);
+            a.together_job(Near::Leave);
+            assert_eq!(live(&mut a, 3.0).0, []);
+            assert!(a.sounding() && a.now() == Some(&t(70)));
+            assert_eq!(added(&a), [2, 50]);
+            a.key(Key::Char('n'));
+            assert_eq!(live(&mut a, 1.0).0, [(2, 33)]);
+        }
+    }
+
+    #[test]
+    fn leaving_in_a_silent_break_stays_quiet_until_work() {
+        // The break began before the room, or in it.
+        for before in [true, false] {
+            let mut a = working(false);
+            if before {
+                minutes(&mut a, 25);
+            }
+            enter_room(&mut a);
+            if !before {
+                assert_eq!(minutes(&mut a, 25), []);
+                assert!(a.sounding() && a.now() == Some(&t(70)) && a.msg.contains("The music is the room's."), "{}", a.msg);
+            }
+            a.together_job(Near::Leave);
+            assert_eq!(live(&mut a, 3.0).0, []);
+            assert!(!a.sounding() && a.now() == Some(&t(2)) && a.at == 33.0);
+            assert_eq!(minutes(&mut a, 5), [(2, 33)]);
+            assert!(a.sounding());
+        }
+    }
+
+    #[test]
+    fn a_fade_ends_when_a_room_is_joined() {
+        let mut a = working(true);
+        a.clock += 25 * 60;
+        assert!(live(&mut a, 2.0).1.last().is_some_and(|v| *v < 80));
+        join(&mut a);
+        news(&mut a, News::Now(moment(1, 70, 60.0, &[71])));
+        let (songs, loud) = live(&mut a, 6.0);
+        assert_eq!((songs, loud.last()), (vec![(70, 60)], Some(&100)));
+    }
+
+    #[test]
+    fn the_hosts_break_leaves_the_room_its_music() {
+        let mut a = working(true);
+        a.together_job(Near::Open);
+        news(&mut a, News::Open("X".into(), vec![]));
+        assert_eq!(minutes(&mut a, 25), []);
+        assert!(a.resting() && a.sounding() && a.now() == Some(&t(2)) && a.msg.contains("The music is the room's."), "{}", a.msg);
+        // Closed in the break: now it begins for the music too.
+        a.together_job(Near::Leave);
+        assert_eq!(live(&mut a, 6.0).0, [(91, 0)]);
+        // Opened in the break: its playlist plays on for the room, also when work begins, and then until the room is closed.
+        a.together_job(Near::Open);
+        news(&mut a, News::Open("X".into(), vec![]));
+        assert_eq!(minutes(&mut a, 5), []);
+        assert!(!a.resting() && a.sounding() && a.now() == Some(&t(91)));
+        a.focus_job(focus::FocusJob::Turn);
+        assert!(a.msg.contains("The music is the room's."), "{}", a.msg);
+        assert_eq!((live(&mut a, 6.0).0, a.focus_now()), (vec![], None));
+        a.together_job(Near::Leave);
+        assert_eq!(live(&mut a, 6.0).0.iter().map(|s| s.0).collect::<Vec<_>>(), [2]);
+        assert_eq!(added(&a), [50]);
+    }
+
+    #[test]
+    fn queues_that_wait_survive_a_crash_in_a_room() {
+        let mut a = working(true);
+        minutes(&mut a, 25);
+        // Something else is chosen in the break, and stays when work begins.
+        let l = Arc::new(List { from: "own:77".into(), name: "Mine".into(), tracks: (30..35).map(t).collect() });
+        let p = a.queue.pick_in_list(&l, 1).unwrap();
+        a.play(p);
+        live(&mut a, 1.0);
+        minutes(&mut a, 5);
+        a.at = 12.0;
+        enter_room(&mut a);
+        // It can't be asked for now.
+        a.focus_job(focus::FocusJob::Back);
+        assert!(a.msg.contains("the room's"), "{}", a.msg);
+        assert!(live(&mut a, 6.0).0.is_empty() && a.now() == Some(&t(70)));
+        let kept = serde_json::to_string(&a.session()).unwrap();
+        let mut b = App::new(Settings::default(), Library::default(), 7);
+        b.restore(serde_json::from_str(&kept).unwrap());
+        assert_eq!((b.now(), b.at), (Some(&t(31)), 12.0));
+        let w = b.session().work.expect("the work queue");
+        assert_eq!((w.now, w.at, w.added.len()), (Some(t(2)), 33.0, 1));
+    }
+
+    #[test]
+    fn the_place_of_an_interrupted_song_survives_closing() {
+        let mut a = guest();
+        a.together_job(Near::Leave);
+        let kept = serde_json::to_string(&a.session()).unwrap();
+        let mut b = App::new(Settings::default(), Library::default(), 7);
+        b.restore(serde_json::from_str(&kept).unwrap());
+        b.cmds.clear();
+        b.key(Key::Char('n'));
+        assert_eq!(starts(&b), [(2, 33)]);
+        // A session from before has no such places.
+        assert!(serde_json::from_str::<Session>("{}").unwrap().left.is_empty());
+    }
+
+    #[test]
+    fn a_hearing_test_pauses_the_room_and_it_stays_quiet() {
+        for guest in [true, false] {
+            let mut a = app();
+            if guest {
+                enter_room(&mut a);
+            } else {
+                a.together_job(Near::Open);
+                news(&mut a, News::Open("X".into(), vec![]));
+                live(&mut a, 1.0);
+            }
+            a.hear_job(HearJob::Open);
+            let says = if guest { "only here" } else { "for everybody" };
+            let page: Vec<String> = a.rows(1).iter().filter_map(|r| if let Row::Note(t) = r { Some(t.trim().to_string()) } else { None }).collect();
+            assert!(page.join(" ").contains(says), "{page:?}");
+            a.hear_job(HearJob::Start);
+            assert!(a.cmds.iter().any(|c| matches!(c, Cmd::Pause(true))));
+            live(&mut a, 0.5);
+            assert!(a.testing() && !a.sounding());
+            if guest {
+                news(&mut a, News::Now(moment(2, 71, 0.0, &[72])));
+                assert!(live(&mut a, 0.5).0.is_empty() && a.testing(), "the room's next song disturbs nothing");
+            }
+            // A key that the room would take for itself ends the test first.
+            a.key(Key::Char('s'));
+            assert!(!a.testing());
+            live(&mut a, 5.0);
+            assert!(!a.sounding(), "quiet until space");
+            a.key(Key::Char(' '));
+            live(&mut a, 2.0);
+            assert!(a.sounding());
+        }
+    }
+
+    #[test]
+    fn a_room_joined_after_a_hearing_test_waits_for_space() {
+        let mut a = app();
+        a.hear_job(HearJob::Open);
+        a.hear_job(HearJob::Start);
+        live(&mut a, 0.5);
+        a.key(Key::Esc);
+        assert!(!a.testing());
+        enter_room(&mut a);
+        assert!(!a.sounding() && a.msg.contains("press space"), "{}", a.msg);
+        a.key(Key::Char(' '));
+        live(&mut a, 2.0);
+        assert!(a.sounding());
     }
 }

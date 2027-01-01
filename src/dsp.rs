@@ -1,5 +1,6 @@
 //! What happens to the sound between the decoder and the speakers:
-//! preamp, equalizer, width and balance, volume, limiter. Also the levels the visualizers draw.
+//! karaoke, preamp, equalizer, width and balance, volume, limiter. Also the levels the visualizers draw.
+use crate::karaoke::Karaoke;
 use crate::limiter::Limiter;
 use crate::spatial::{Kind, Spatial, Surround};
 use serde::{Deserialize, Serialize};
@@ -64,14 +65,22 @@ impl Default for Equalizer {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Filter {
+pub(crate) struct Filter {
     c: [f32; 5],
     s: [[f32; 2]; 2],
 }
 
 impl Filter {
+    pub(crate) fn of(c: [f32; 5]) -> Filter {
+        Filter { c, s: [[0.0; 2]; 2] }
+    }
+    /// Forget the sound so far; or only what is too small to hear, which is slow to calculate with.
+    pub(crate) fn rest(&mut self, all: bool) {
+        self.s.iter_mut().flatten().filter(|s| all || s.abs() < 1e-15).for_each(|s| *s = 0.0);
+    }
+
     /// A bell-shaped boost or cut (from the well-known Audio EQ Cookbook).
-    fn bell(hz: f32, rate: f32, db: f32, q: f32) -> [f32; 5] {
+    pub(crate) fn bell(hz: f32, rate: f32, db: f32, q: f32) -> [f32; 5] {
         let a = 10f32.powf(db / 40.0);
         let w = 2.0 * PI * (hz / rate).min(0.49);
         let (sin, cos) = w.sin_cos();
@@ -79,7 +88,7 @@ impl Filter {
         let a0 = 1.0 + al / a;
         [(1.0 + al * a) / a0, -2.0 * cos / a0, (1.0 - al * a) / a0, -2.0 * cos / a0, (1.0 - al / a) / a0]
     }
-    fn run(&mut self, ch: usize, x: f32) -> f32 {
+    pub(crate) fn run(&mut self, ch: usize, x: f32) -> f32 {
         let [b0, b1, b2, a1, a2] = self.c;
         let s = &mut self.s[ch];
         let y = b0 * x + s[0];
@@ -106,13 +115,16 @@ pub struct Dsp {
     goal: f32,
     limiter: Limiter,
     spatial: Spatial,
+    pub karaoke: Karaoke,
     /// Surround is on, so peaks can rise above the input's.
     around: bool,
+    /// The hearing profile.
+    pub ears: crate::hearing::Ears,
 }
 
 impl Dsp {
     pub fn new(rate: u32) -> Dsp {
-        Dsp { rate: rate as f32, filters: [Filter::default(); 10], used: [false; 10], pre: 1.0, eq: Equalizer::default(), volume: 1.0, goal: 1.0, limiter: Limiter::new(rate as f32), spatial: Spatial::new(rate), around: false }
+        Dsp { rate: rate as f32, filters: [Filter::default(); 10], used: [false; 10], pre: 1.0, eq: Equalizer::default(), volume: 1.0, goal: 1.0, limiter: Limiter::new(rate as f32), spatial: Spatial::new(rate), karaoke: Karaoke::new(rate as f32), around: false, ears: crate::hearing::Ears::new(rate as f32) }
     }
 
     pub fn set_equalizer(&mut self, eq: &Equalizer) {
@@ -137,6 +149,10 @@ impl Dsp {
         self.spatial.set(s);
     }
 
+    pub fn set_karaoke(&mut self, k: crate::karaoke::Settings) {
+        self.karaoke.set(k);
+    }
+
     /// Seconds the surround movement has run.
     pub fn clock(&self) -> f32 {
         self.spatial.clock()
@@ -152,12 +168,17 @@ impl Dsp {
         self.goal = goal;
     }
 
-    /// Interleaved left and right samples. `heard` sees the sound after the equalizer and before the volume.
     /// Frames between in and out.
     pub fn delay(&self) -> usize {
+        self.karaoke.delay() + self.limiter.delay()
+    }
+
+    /// Frames between what `heard` sees and out.
+    pub fn rest(&self) -> usize {
         self.limiter.delay()
     }
 
+    /// Interleaved left and right samples. `heard` sees the sound after karaoke and the equalizer, and before the volume.
     pub fn process(&mut self, buf: &mut [f32], mut heard: impl FnMut(f32)) {
         let on = self.eq.on;
         let side = self.eq.width.min(200) as f32 / 100.0;
@@ -165,7 +186,7 @@ impl Dsp {
         let (gl, gr) = (1.0 - bal.max(0.0), 1.0 + bal.min(0.0));
         let glide = 1.0 - (-1.0 / (0.015 * self.rate)).exp();
         for f in buf.chunks_exact_mut(2) {
-            let (mut l, mut r) = (f[0], f[1]);
+            let (mut l, mut r) = self.karaoke.run(f[0], f[1]);
             if on {
                 l *= self.pre;
                 r *= self.pre;
@@ -184,6 +205,7 @@ impl Dsp {
             }
             heard((l + r) * 0.5);
             (l, r) = self.spatial.process(l, r);
+            (l, r) = self.ears.run(l, r);
             self.volume += (self.goal - self.volume) * glide;
             if (self.goal - self.volume).abs() < 1e-4 {
                 self.volume = self.goal;
@@ -194,7 +216,7 @@ impl Dsp {
             // Sound that isn't boosted in any way passes unchanged.
             let loud = self.volume > 1.0;
             let more = (self.volume.cbrt() - 1.0).clamp(0.0, 1.0);
-            let top = if !self.eq.limiter { None } else if loud { Some(1.0 + more * 0.6) } else if on || self.around { Some(0.98) } else { None };
+            let top = if !self.eq.limiter { None } else if loud { Some(1.0 + more * 0.6) } else if on || self.around || self.ears.on() || self.karaoke.works() { Some(0.98) } else { None };
             (l, r) = self.limiter.run(l, r, top);
             if self.eq.limiter && loud {
                 // Not all at once just above 100.
