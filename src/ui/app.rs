@@ -3,6 +3,7 @@
 use super::paint::{cut, width};
 use super::theme::{self, THEMES};
 use super::vis::{self, BANDS};
+mod mend;
 mod pages;
 pub mod tube;
 use crate::explore;
@@ -141,6 +142,11 @@ pub enum Cmd {
     StopDownload(u64),
     /// Find these Spotify songs on YouTube, to save them.
     Versions(Vec<Track>, String),
+    /// Find the songs of this playlist that no longer play.
+    /// The number comes back with the answer. With an earlier result, go on from there.
+    Repair(u64, Playlist, Option<crate::repair::Found>),
+    /// Find the best copy of this song.
+    Best(Track),
     /// Look through the music folders.
     Scan,
     /// Files and folders dropped on the window.
@@ -189,11 +195,16 @@ pub enum Event {
     Download(u64, save::State),
     /// YouTube's versions of Spotify songs, for which list, and how many weren't found.
     Versions(Vec<Track>, String, usize),
+    Repaired(u64, crate::repair::Found),
+    /// Copies of this song, best first.
+    Best(Track, Result<crate::repair::Copies, String>),
     /// Songs found so far in the music folders, then all of them.
     Scanned(usize),
     Music(Vec<local::Song>),
     /// Songs from outside, with a name for them, and whether they should play at once.
     Bring(String, Vec<Track>, bool),
+    /// The colours of a song's cover.
+    Tones(Track, super::ambient::Tones),
     Tube(u64, Result<crate::tube::Answer, String>),
 }
 
@@ -243,6 +254,7 @@ pub enum SetRow {
     Density,
     Effects,
     Turns,
+    Ambient,
 }
 
 /// A song held by the mouse.
@@ -284,6 +296,10 @@ pub enum Mode {
     /// What to do with the open playlist.
     Manage,
     Link(Service),
+    /// Songs of a playlist that no longer play, with what can take their place.
+    Broken,
+    /// The copies of a song, best first.
+    Best,
 }
 
 /// What the line at the top asks for when it isn't a search.
@@ -392,6 +408,13 @@ pub enum Job {
     Carry(Service),
     Upload(Service),
     DeleteList,
+    Repair,
+    ShowBroken,
+    GoOn,
+    SwapAll,
+    SwapOne(usize),
+    KeepAll,
+    UseCopy(usize),
     StopWork,
     LinkPage(Service),
     LinkId(Service),
@@ -504,6 +527,8 @@ enum Step {
     Equalizer(Equalizer),
     List(usize, Playlist),
     Song(u64, usize, Track),
+    /// Songs that gave way to other copies.
+    Swap(mend::Home, Vec<crate::repair::Change>),
 }
 
 /// The list that is copied, where to, and the songs that go in with it.
@@ -605,6 +630,7 @@ pub struct App {
     copying: Vec<Copying>,
     /// What the work on a playlist is doing.
     pub work: Option<String>,
+    mend: mend::Mend,
     pub linked: [bool; 2],
     client: String,
     /// The sound that is being placed on the map, and whether the arrow keys move it.
@@ -630,6 +656,8 @@ pub struct App {
     pub accounts: [Account; 2],
     /// Width of a cell in dots.
     pub dots: usize,
+    /// How loud the playing song is at each place.
+    pub energy: crate::energy::Steps,
     pub memory: u32,
 
     pub msg: String,
@@ -719,6 +747,8 @@ pub struct App {
     pub wave: [f32; crate::dsp::WAVE],
     /// Runs faster the more the music does.
     pub travel: f64,
+    /// The colours of the cover, and the light around the edges.
+    pub ambient: super::ambient::Ambient,
 }
 
 fn count(n: usize, one: &str) -> String {
@@ -787,6 +817,7 @@ impl App {
             muted: false,
             accounts: [Account::Out, Account::Out],
             dots: 10,
+            energy: [0; crate::energy::STEPS],
             memory: 0,
             msg: String::new(),
             bad: false,
@@ -855,6 +886,7 @@ impl App {
             hits: VecDeque::new(),
             wave: [0.0; crate::dsp::WAVE],
             travel: 0.0,
+            ambient: Default::default(),
             own: Playlists::default(),
             adding: Vec::new(),
             start_all: None,
@@ -862,6 +894,7 @@ impl App {
             copy_to: None,
             copying: Vec::new(),
             work: None,
+            mend: mend::Mend::default(),
             linked: [false; 2],
             client: String::new(),
             spot: 0,
@@ -1083,6 +1116,8 @@ impl App {
                 Mode::Reuse => self.reuse_rows(),
                 Mode::Manage => self.manage_rows(),
                 Mode::Link(s) => self.link_rows(s),
+                Mode::Broken => self.broken_rows(),
+                Mode::Best => self.best_rows(),
             }),
         }
     }
@@ -1483,7 +1518,8 @@ impl App {
             Row::Do(Job::NewList, "New playlist".into(), None),
             Row::Do(Job::ImportList, "Import a playlist".into(), None),
         ]);
-        if self.own_open().is_some() {
+        if let Some(p) = self.own_open() {
+            o.append(&mut self.repair_rows(p.id));
             o.extend([Row::Do(Job::Rename, "Rename this playlist".into(), None), Row::Do(Job::DeleteList, "Delete this playlist".into(), None)]);
         }
         o
@@ -1889,6 +1925,7 @@ impl App {
                 self.own_changed();
                 self.say(format!("Took {} out again.", count(songs.len(), "song")));
             }
+            Some(Step::Swap(h, done)) => self.swap_back(h, done),
             Some(Step::Song(id, at, t)) => match self.own.all.iter_mut().find(|p| p.id == id) {
                 Some(p) => {
                     if !p.tracks.contains(&t) {
@@ -2023,6 +2060,7 @@ impl App {
         if i != self.theme {
             self.fade = (self.set.effects != "off").then_some((self.theme, self.t));
             self.theme = i;
+            self.tint_wanted();
         }
     }
     fn show_vis(&mut self, i: usize) {
@@ -2611,7 +2649,9 @@ impl App {
                 let p = self.as_playlist();
                 self.cmds.push(Cmd::Upload(p, s));
             }
+            Job::Repair | Job::ShowBroken | Job::GoOn | Job::SwapAll | Job::SwapOne(_) | Job::KeepAll | Job::UseCopy(_) => self.mend_job(j),
             Job::StopWork => {
+                self.stop_check();
                 self.work = None;
                 self.cmds.push(Cmd::StopWork);
                 self.fix(1);
@@ -2869,6 +2909,10 @@ impl App {
         if self.wide && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Enter | Key::Tab | Key::BackTab | Key::PageUp | Key::PageDown | Key::Home | Key::End | Key::Delete | Key::Char('j' | 'k' | 'h' | 'l' | 'a' | 'A' | 'x' | 'J' | 'K' | 'g' | 'G' | 'c' | 'f')) {
             return;
         }
+        // The second enter of two, on a row that wasn't there for the first. What the first one did stays told.
+        if k == Key::Enter && self.focus == 1 && self.settling() {
+            return;
+        }
         let asked = self.ask == Some(k);
         self.hush();
         let p = self.focus;
@@ -2988,6 +3032,7 @@ impl App {
             Key::Char('E') => self.overlay(Mode::Equalizer),
             Key::Char('S') => self.overlay(Mode::Surround),
             Key::Char('O') => self.overlay(Mode::Manage),
+            Key::Char('B') => self.find_best(),
             Key::Char('o') => match self.song() {
                 Some((t, _)) => {
                     self.adding = vec![t];
@@ -3077,6 +3122,7 @@ impl App {
                     self.drop_item(i);
                 }
             }
+            Key::Char('x') | Key::Delete if self.leave_out() => {}
             Key::Char('x') | Key::Delete => match self.song() {
                 Some((t, From::Recent(_) | From::Most(_))) => {
                     self.history.forget(&t);
@@ -3157,6 +3203,9 @@ impl App {
 
     /// A click on something: what, and how far along it from 0 to 1.
     pub fn click(&mut self, act: Act, along: f32) {
+        if matches!(act, Act::Pick(1, _) | Act::Start(1, _) | Act::Button(1, _)) && self.settling() {
+            return;
+        }
         let again = self.clicked.1 == Some(act) && self.t - self.clicked.0 < 450.0;
         self.clicked = (self.t, Some(act));
         if !matches!(act, Act::Key(_)) {
@@ -3305,6 +3354,7 @@ impl App {
                 if p.at == 0.0 || self.lyrics.is_none() {
                     self.fresh_song(&t);
                 }
+                self.tint_song(&t);
                 self.cmds.push(Cmd::Cover(t));
             }
             Event::Failed(t, why, gone) => {
@@ -3489,11 +3539,15 @@ impl App {
                     self.cover = (id, self.cover.0, self.t);
                 }
             }
+            // Progress of work that was stopped meanwhile.
+            Event::Work(Some(_)) if self.work.is_none() => {}
             Event::Work(w) => self.held(1, |a| a.work = w),
             Event::NewList(name, tracks, missing) => {
                 self.work = None;
                 self.make(&name, &tracks, missing);
             }
+            Event::Repaired(n, b) => self.broken_news(n, b),
+            Event::Best(t, r) => self.best_news(t, r),
             Event::LinkEnded(s) => {
                 self.linked[slot(s)] = false;
                 self.fix(1);
@@ -3508,6 +3562,7 @@ impl App {
             Event::Say(m, bad) => {
                 if bad { self.warn(m) } else { self.say(m) }
             }
+            Event::Tones(t, c) => self.tint_news(&t, c),
             e => self.page_news(e),
         }
     }
@@ -3531,6 +3586,7 @@ impl App {
     fn moving(&self) -> bool {
         let soon = |from: f64, ms: f64| self.t - from < ms;
         self.fade.is_some_and(|f| soon(f.1, 400.0))
+            || self.tinting()
             || soon(self.changed, 700.0)
             || self.flash.is_some_and(|f| soon(f.1, 900.0))
             || soon(self.view, 120.0)
@@ -3565,6 +3621,7 @@ impl App {
         // The progress line moves one dot at a time.
         let secs = self.now().map_or(0, |t| t.secs).max(1);
         let line = if self.sounding() { ((self.w * self.dots) as u32).div_ceil(secs).clamp(1, 30) } else { 0 };
+        let line = if self.breathing() { line.max(15) } else { line };
         if self.pending.is_some() || self.waiting() { line.max(12) } else { line }
     }
 
@@ -3612,6 +3669,7 @@ impl App {
     pub fn beat(&mut self, parts: Parts, hit: [bool; 3], ms: f64) {
         self.parts = parts;
         self.parts.light = self.glow.step(parts.level, (ms.min(200.0) * self.tempo()) as f32, !self.sounding());
+        self.tint_time(parts, ms);
         for (i, _) in hit.iter().enumerate().filter(|h| *h.1) {
             // Drawings take a random place from this moment, in steps of 40 ms. Between two steps they would jump.
             self.hits.push_front((i as u8, (self.vt / 40.0).floor() * 40.0, [parts.kick, parts.snare, parts.hat][i]));
@@ -3759,8 +3817,8 @@ impl App {
 
     pub fn colours(&self) -> super::theme::Theme {
         match self.fade {
-            Some((from, t)) => THEMES[from].between(&THEMES[self.theme], self.ease(t, 400.0)),
-            None => THEMES[self.theme].clone(),
+            Some((from, t)) => self.look(from).between(&self.look(self.theme), self.ease(t, 400.0)),
+            None => self.look(self.theme),
         }
     }
 
@@ -3811,7 +3869,8 @@ const HELP_B: &[(&str, &str)] = &[
     ("PLAYLISTS", ""),
     ("P", "play a playlist from the start"),
     ("o", "put the song into a playlist"),
-    ("O", "copy, export, rename, delete"),
+    ("O", "copy, export, repair, delete"),
+    ("B", "the best version of a song"),
     ("M", "a mix from a YouTube song"),
     ("d", "save the song to this PC"),
     ("", ""),
