@@ -4,11 +4,12 @@ use super::app::{Ask, MAP, PAGES, SurRow, Act, App, EqRow, From, Key, Mode, Page
 use crate::explore::Item;
 use crate::lyrics::Lyrics;
 use crate::save::State;
-use super::paint::{Screen, cut, width};
+use super::paint::{Left, Screen, cut, width};
 use super::pic::{Icon, Pic};
-use super::theme::{Color, HUES, Pen, Role::*, THEMES, Theme};
+use super::theme::{Color, HUES, Pen, Role::*, Theme};
 use super::vis::{self, Scene};
 use crate::dsp::{BandWidth, MAX_VOLUME};
+use crate::energy;
 use crate::model::{Service, Track, clock};
 use crate::queue::Repeat;
 
@@ -31,6 +32,7 @@ pub fn draw(a: &App, pics: bool) -> Screen {
     let s = Screen::new(a.w, a.h, th.pen(Fg), pics && !th.own);
     let mut d = Draw { a, s, th };
     if a.small() { d.tiny() } else { d.all() }
+    super::ambient::shine(a, &mut d.s, &d.th);
     d.s
 }
 
@@ -225,6 +227,8 @@ impl Draw<'_> {
             Mode::Reuse => "Copy a playlist",
             Mode::Manage => "This playlist",
             Mode::Link(_) => "Link an account",
+            Mode::Broken => "Songs that no longer play",
+            Mode::Best => "Best version",
             Mode::Visualizers => "Visualizers",
             Mode::Lyrics => "Lyrics",
             Mode::Focus => "Focus",
@@ -445,12 +449,16 @@ impl Draw<'_> {
         let tint = matches!(r, Row::Song(..)) && !a.set.roomy && i % 2 == 1;
         let ground = bg;
         let bg = if tint { super::theme::blend(bg, th.get(Fg), 0.05) } else { bg };
+        let under = bg;
         let bg = if sel { th.get(Sel) } else if trail > 0.0 { super::theme::blend(bg, th.get(Sel), trail) } else { bg };
         let ink = |role| if sel { th.pen(SelFg).on(bg).bold() } else { th.pen(role).on(bg) };
         // The map is tall, so a bar over its first line would look broken. Its rings show the choice.
         let map = matches!(r, Row::Sur(SurRow::Map));
         let bg = if map { ground } else { bg };
         let ink = |role| if sel && !map { ink(role) } else { th.pen(role).on(bg) };
+        if let (true, Some(bg), Some(ground)) = (!map && trail > 0.0, bg, under) {
+            self.s.left.push(Left { x, y, w, bg, ground, k: trail });
+        }
         if !map && (sel || tint || trail > 0.0) {
             self.s.fill(x, y, w, ' ', ink(Fg));
         }
@@ -561,7 +569,7 @@ impl Draw<'_> {
                 self.s.text(at, y, end.saturating_sub(at), t, ink(Accent));
             }
             Row::Theme(n) => {
-                let t = &THEMES[*n];
+                let t = &a.look(*n);
                 self.s.text(from, y, 18, t.name, ink(Fg));
                 let dots = if w >= 60 { 14 } else { 0 };
                 self.s.text(from + 19, y, room.saturating_sub(20 + dots), t.note, ink(Dim));
@@ -877,17 +885,27 @@ impl Draw<'_> {
         let full = f * w as f32;
         let whole = full as usize;
         self.s.fill(0, y, w, '─', th.pen(Track));
-        if let (true, Some(rest)) = (self.s.pics, th.get(Track)) {
+        let level = |x: usize| if secs > 0 { energy::at(&a.energy, x, w) } else { 0 };
+        if self.s.pics && !th.own {
             // Drawn in dots, so the line grows evenly instead of cell by cell.
             let played = (full * a.dots as f32).round() as usize;
             for x in 0..w {
                 let n = played.saturating_sub(x * a.dots).min(a.dots);
-                let pen = if n > 0 { th.rainbow(x as f32 / w as f32) } else { th.pen(Track) };
-                self.s.pic(x, y, 1, 1, Pic::Line(n as u8, rest), pen);
+                let (l, hue) = (level(x), th.rainbow(x as f32 / w as f32));
+                let pen = if n > 0 { hue.fg(th.loud(Some(hue.fg), l)) } else { th.pen(Track) };
+                self.s.pic(x, y, 1, 1, Pic::Line(n as u8, th.loud(None, l).unwrap_or_default(), l), pen);
             }
         } else {
+            // Quiet, middle and loud, in light signs for the rest and heavy ones for what was played.
+            let sign = |x: usize, signs: [char; 3]| match level(x) {
+                0 => signs[1],
+                l => signs[(l as usize - 1) * 3 / energy::LEVELS as usize],
+            };
+            for x in whole..w {
+                self.s.fill(x, y, 1, sign(x, ['╌', '─', '═']), th.pen(Track));
+            }
             for x in 0..whole.min(w) {
-                self.s.fill(x, y, 1, '━', th.rainbow(x as f32 / w as f32).bold());
+                self.s.fill(x, y, 1, sign(x, ['╍', '━', '■']), th.rainbow(x as f32 / w as f32).bold());
             }
             if whole < w && full - whole as f32 >= 0.5 {
                 self.s.fill(whole, y, 1, '╸', th.rainbow(f).bold());
@@ -1199,6 +1217,7 @@ impl Draw<'_> {
                 (_, Mode::Help) => vec![("up/down", "scroll", None, true), esc],
                 (_, Mode::Equalizer) => vec![("left/right", "change", None, true), ("enter", "back to normal", Some(Enter), true), ("up/down", "next line", None, true), esc],
                 (_, Mode::Surround) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("drag", "place a sound", None, true), esc],
+                (_, Mode::Broken | Mode::Best) => vec![("enter", if song { "play" } else { "choose" }, Some(Enter), true), ("a", "add", Some(Char('a')), song), ("x", "leave out", Some(Char('x')), song && a.mode == Mode::Broken), esc],
                 (_, Mode::AddTo | Mode::Reuse | Mode::Manage | Mode::Link(_)) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
                 (_, Mode::Focus) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("up/down", "move", None, true), esc],
                 (_, Mode::Accounts) => vec![("enter", "choose", Some(Enter), true), esc],

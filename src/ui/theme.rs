@@ -91,6 +91,15 @@ impl Theme {
         let i = (p as usize).min(4);
         self.mix(HUES[i], HUES[i + 1], p - i as f32)
     }
+    /// The colour of the progress line at a place this loud (see energy::LEVELS), for a played place its hue. Loud places stand out more; quiet ones can still be seen.
+    pub fn loud(&self, played: Option<Color>, level: u8) -> Color {
+        let k = level as f32 / crate::energy::LEVELS as f32;
+        match played {
+            _ if level == 0 => played.unwrap_or(self.get(Track)),
+            Some(hue) => blend(self.get(Bg), hue, 0.85 + 0.15 * k),
+            None => blend(self.get(Track), self.get(Dim), k),
+        }
+    }
     pub fn between(&self, to: &Theme, k: f32) -> Theme {
         if self.own || to.own {
             return to.clone();
@@ -100,6 +109,10 @@ impl Theme {
             *r = blend(Some(self.roles[i]), Some(to.roles[i]), k).unwrap_or(*r);
         }
         t
+    }
+    /// The same theme in other colours.
+    pub fn with(&self, roles: [Rgb; 16]) -> Theme {
+        Theme { roles, ..self.clone() }
     }
     pub fn hues(&self) -> Option<[Color; 6]> {
         (!self.own).then(|| HUES.map(|h| self.get(h)))
@@ -121,7 +134,7 @@ const fn theme(name: &'static str, note: &'static str, quiet: bool, c: [u32; 16]
 }
 
 /// bg, pane, fg, dim, line, track, accent, warn, sel, selfg, then six hues
-pub static THEMES: [Theme; 39] = [
+pub static THEMES: [Theme; 40] = [
     theme("Festival", "Bright and colourful", false, [0x10121c, 0x151827, 0xeef0fa, 0x9a9fbb, 0x484e69, 0x6e759c, 0xffc247, 0xff9d57, 0x4e5287, 0xffffff, 0xff7a6b, 0xffc247, 0xb5e04b, 0x45e0c0, 0x6db8ff, 0xd99bff]),
     theme("Mist", "Clean and quiet", true, [0x141517, 0x18191c, 0xe9e9eb, 0x9fa0a7, 0x3c3d43, 0x6d6e77, 0xa5cfbd, 0xe5b183, 0x494c56, 0xffffff, 0x8db3a3, 0x9ac0af, 0xa5cfbd, 0xb4d7c8, 0xc3dfd3, 0xd3e8df]),
     theme("Amber", "Warm charcoal", false, [0x16130f, 0x1c1814, 0xece3d4, 0xa3968a, 0x554c44, 0x837669, 0xffc35c, 0xf5a35a, 0x645645, 0xfff6e6, 0xff8f73, 0xffc35c, 0xc3cf6a, 0x7fcfae, 0x8fb8e0, 0xd6a0d6]),
@@ -130,6 +143,8 @@ pub static THEMES: [Theme; 39] = [
     theme("Paper", "Light, bright room", false, [0xf6f4ee, 0xeeebe2, 0x26241f, 0x656056, 0xa9a497, 0x7a7465, 0x7a3f00, 0x8a3d00, 0xac9970, 0x14120e, 0xa0200f, 0x7a4d00, 0x3a5f00, 0x005f55, 0x0b4f94, 0x762b9c]),
     theme("High contrast", "Strongest text", false, [0x000000, 0x000000, 0xffffff, 0xd0d0d0, 0x8c8c8c, 0x8c8c8c, 0xffe500, 0xffb84d, 0xffffff, 0x000000, 0xff9c8f, 0xffe500, 0xb8ff4d, 0x4dffe1, 0x8fcaff, 0xe9b3ff]),
     Theme { name: "Terminal", note: "Your own colours", roles: [[0; 3]; 16], quiet: false, own: true },
+    // Its colours come from the cover, see ambient.rs. These are for songs without one.
+    theme("Cover", "Colours of the cover", false, [0x10121c, 0x151827, 0xeef0fa, 0x9a9fbb, 0x484e69, 0x6e759c, 0xffc247, 0xff9d57, 0x4e5287, 0xffffff, 0xff7a6b, 0xffc247, 0xb5e04b, 0x45e0c0, 0x6db8ff, 0xd99bff]),
     // The colours of Omarchy's themes (MIT, see docs/third-party.md). Those too faint for text are lifted until they can be read.
     theme("Tokyo Night", "Neon blue and violet", false, [0x1a1b26, 0x1e202d, 0xa9b1d6, 0x858caa, 0x454c6b, 0x676d86, 0x7aa2f7, 0xeb927b, 0x414557, 0xffffff, 0xf7768e, 0xe0af68, 0x9ece6a, 0x449dab, 0x7aa2f7, 0xad8ee6]),
     theme("Catppuccin", "Soft pastels on dark", false, [0x1e1e2e, 0x252536, 0xcdd6f4, 0x8e91a2, 0x585b70, 0x6f7284, 0x89b4fa, 0xf6b6ab, 0x47495c, 0xffffff, 0xf38ba8, 0xf9e2af, 0xa6e3a1, 0x94e2d5, 0x89b4fa, 0xf5c2e7]),
@@ -165,7 +180,7 @@ pub static THEMES: [Theme; 39] = [
 ];
 
 /// So many themes are our own; the rest comes from Omarchy.
-pub const OURS: usize = 8;
+pub const OURS: usize = 9;
 
 pub fn find(name: &str) -> usize {
     THEMES.iter().position(|t| t.name == name).unwrap_or(0)
@@ -203,6 +218,12 @@ mod tests {
                     assert!(c >= 4.5, "{} {r:?} on {g:?}: {c:.2}", t.name);
                 }
                 assert!(contrast(t.get(Track), t.get(g)) >= 3.0, "{} track", t.name);
+                for level in 0..=crate::energy::LEVELS {
+                    for c in [None].into_iter().chain((0..=10).map(|i| Some(t.rainbow(i as f32 / 10.0).fg))) {
+                        let c = contrast(t.loud(c, level), t.get(g));
+                        assert!(c >= 3.0, "{} line, level {level}, on {g:?}: {c:.2}", t.name);
+                    }
+                }
             }
             assert!(contrast(t.get(SelFg), t.get(Sel)) >= 4.5, "{} selection", t.name);
         }
