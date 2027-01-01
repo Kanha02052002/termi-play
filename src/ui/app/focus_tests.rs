@@ -836,3 +836,78 @@ fn a_gap_is_left_before_the_volume() {
         assert_eq!(sound.x - time.x - time.w, gap);
     }
 }
+
+// ---- after the second review ----
+
+#[test]
+fn similar_songs_are_nobodys_choice() {
+    let mut d = Desk::resting(true);
+    d.a.queue.repeat = Repeat::Off;
+    d.a.queue.go_on("Similar songs", songs("like", 3));
+    d.a.key(Key::Char('n'));
+    d.answer();
+    assert_eq!(d.now(), "like0");
+    d.clock(5 * MIN);
+    d.pass(6.0);
+    assert!(d.now() == "own2" && d.a.sounding(), "{} {}", d.now(), d.a.msg);
+}
+
+#[test]
+fn an_added_song_that_is_still_loading_comes_once() {
+    let mut d = Desk::resting(true);
+    d.a.add(&song("later"), false);
+    d.a.add(&song("one"), false);
+    d.p.slow = true;
+    let uid = d.a.queue.added[1].uid;
+    let pick = d.a.queue.pick_added(uid).unwrap();
+    d.a.play(pick);
+    d.answer();
+    let kept = |v: &[crate::queue::Entry]| v.iter().map(|e| e.track.id.to_string()).collect::<Vec<_>>();
+    assert_eq!(kept(&d.a.session().added), ["one", "added", "later"]);
+    d.clock(5 * MIN);
+    d.pass(6.0);
+    assert_eq!(d.queue()[..4], ["one", "added", "later", "own3"]);
+}
+
+#[test]
+fn a_song_chosen_in_a_break_is_kept_when_the_program_closes() {
+    let mut d = Desk::resting(true);
+    let pick = d.a.queue.pick_single(&song("one"));
+    d.a.play(pick);
+    d.answer();
+    let s = d.a.session();
+    assert_eq!(s.added.iter().map(|e| (e.uid, &*e.track.id)).collect::<Vec<_>>(), [(2, "one"), (1, "added")]);
+}
+
+#[test]
+fn the_message_names_the_list_that_was_chosen() {
+    let mut d = Desk::resting(true);
+    d.p.slow = true;
+    d.choose("mine");
+    d.clock(5 * MIN);
+    assert!(d.a.msg.contains("Mine mine stays"), "{}", d.a.msg);
+}
+
+#[test]
+fn a_whole_list_that_waits_goes_on_waiting_past_a_broken_song() {
+    for whole in [true, false] {
+        let mut d = Desk::new();
+        d.press("Start");
+        d.p.slow = true;
+        if whole {
+            d.a.play_all(Arc::new(List { from: "mine".into(), name: "Mine".into(), tracks: songs("mine", 3) }));
+        } else {
+            d.a.advance_song(true);
+        }
+        d.answer();
+        d.clock(25 * MIN);
+        d.pass(5.0);
+        // Stopped by hand too, so only the song itself knows that it has to wait.
+        d.a.set_playing(false);
+        d.p.slow = false;
+        let t = d.a.pending.as_ref().unwrap().track.clone();
+        d.a.hear(Event::Failed(t, "It is gone.".into(), true));
+        d.answer();
+        assert!(!d.a.sounding() && d.now() == if whole { "mine1" } else { "own3" }, "{whole} {}", d.now());
+    }
+}

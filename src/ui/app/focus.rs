@@ -377,11 +377,30 @@ impl App {
         self.rounds.aside.last().is_some_and(|a| !a.stays)
     }
 
-    /// The user has chosen another list than the one of the break.
+    /// The list that plays, or the one just chosen that is still getting ready.
+    fn chosen(&self) -> Option<&Arc<List>> {
+        let coming = self.pending.as_ref().filter(|p| !p.auto).and_then(|p| p.pick.as_ref()?.list());
+        coming.or(self.queue.context.as_ref().map(|c| &c.list))
+    }
+
+    /// The user has chosen another list than the one of the break. Similar songs come by themselves.
     fn picked(&self) -> bool {
         let Some(a) = self.rounds.aside.last() else { return false };
-        let chosen = self.pending.as_ref().filter(|p| !p.auto).and_then(|p| p.pick.as_ref()?.list());
-        chosen.or(self.queue.context.as_ref().map(|c| &c.list)).is_none_or(|l| l.from != a.key)
+        self.chosen().is_none_or(|l| l.from != a.key && l.from != crate::queue::SIMILAR)
+    }
+
+    /// The songs the user added in the break, without the one that is about to play: `extra` has that.
+    fn added_here(&self) -> Vec<Track> {
+        let coming = self.pending.as_ref().filter(|p| !p.auto).and_then(|p| p.pick.as_ref()?.uid());
+        self.queue.added.iter().filter(|e| Some(e.uid) != coming || self.extra().as_ref() != Some(&e.track)).map(|e| e.track.clone()).collect()
+    }
+
+    /// The song after a broken one waits if that one had to.
+    pub(super) fn still_held(&mut self, hold: bool) {
+        if let Some(p) = self.pending.as_mut().filter(|_| hold) {
+            p.hold = true;
+            self.cmds.push(Cmd::Fade(0.0));
+        }
     }
 
     /// A single song the user chose, which isn't of the break's list.
@@ -398,7 +417,7 @@ impl App {
     }
 
     fn offer(&self) -> String {
-        let name = self.queue.context.as_ref().map_or(String::new(), |c| cut(&c.list.name, 24));
+        let name = self.chosen().map_or(String::new(), |l| cut(&l.name, 24));
         format!(" {} stays. Press N for \"Back to your work queue\".", if name.is_empty() { "What you chose".into() } else { name })
     }
 
@@ -448,7 +467,7 @@ impl App {
     }
 
     fn bring_back_now(&mut self, play: bool) -> bool {
-        let one = if self.lent() && !self.picked() { self.extra() } else { None };
+        let (one, added) = if self.lent() && !self.picked() { (self.extra(), self.added_here()) } else { (None, self.queue.added.iter().map(|e| e.track.clone()).collect()) };
         let Some(own) = self.rounds.aside.pop() else { return false };
         // Paused by hand in the break: it stays quiet. A song that didn't start is no reason for that.
         let by_hand = own.stopped || self.pending.as_ref().map_or(self.loaded && self.paused && !self.ended, |p| p.hold);
@@ -458,10 +477,10 @@ impl App {
             self.rounds.last = self.now().map(|t| t.id.clone());
             self.rounds.modes = Some((own.key, self.queue.shuffle, self.queue.repeat));
         }
-        let theirs = std::mem::replace(&mut self.queue, own.queue);
+        self.queue = own.queue;
         let since = std::mem::replace(&mut self.undo, own.undo);
         self.undo.extend(since.into_iter().filter(|s| !matches!(s, Step::Queue)));
-        for (t, first) in theirs.added.iter().map(|e| (&e.track, false)).chain(one.iter().map(|t| (t, true))) {
+        for (t, first) in added.iter().map(|t| (t, false)).chain(one.iter().map(|t| (t, true))) {
             self.queue.add(t, first);
             self.undo.push(Step::Queue);
         }
@@ -505,7 +524,11 @@ impl App {
             Some((own, rest)) if self.lent() && !self.picked() => {
                 let mut s = part(&own.queue, own.at);
                 let uid = s.added.iter().map(|e| e.uid).max().unwrap_or(0);
-                s.added.extend(self.queue.added.iter().zip(uid + 1..).map(|(e, uid)| crate::queue::Entry { uid, track: e.track.clone() }));
+                let mut here: Vec<_> = self.added_here().into_iter().chain(self.extra()).zip(uid + 1..).map(|(track, uid)| crate::queue::Entry { uid, track }).collect();
+                if self.extra().is_some() {
+                    s.added.splice(0..0, here.pop());
+                }
+                s.added.extend(here);
                 (s, rest)
             }
             _ => (part(&self.queue, self.at), &self.rounds.aside[..]),

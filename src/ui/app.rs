@@ -3445,11 +3445,13 @@ impl App {
                 let title = cut(&t.title, 30);
                 if let Some(l) = self.whole.take().filter(|_| gone && self.misses < 4) {
                     self.play_all(l);
+                    self.still_held(p.hold);
                     return self.warn(format!("Skipped {title}. {why}"));
                 }
                 // Carry on past a broken song, but not for ever.
                 if p.auto && gone && self.misses < 4 {
                     self.advance_song(true);
+                    self.still_held(p.hold);
                     return self.warn(format!("Skipped {title}. {why}"));
                 }
                 // While songs fade into each other the one before still plays, and ends by itself.
