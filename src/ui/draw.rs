@@ -221,6 +221,7 @@ impl Draw<'_> {
             Mode::Accounts => "Accounts",
             Mode::Equalizer => "Equalizer",
             Mode::Surround => "Surround sound",
+            Mode::Hearing => "Hearing profile",
             Mode::AddTo => "Add to a playlist",
             Mode::Reuse => "Copy a playlist",
             Mode::Manage => "This playlist",
@@ -1223,6 +1224,8 @@ impl Draw<'_> {
                 (_, Mode::Surround) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("drag", "place a sound", None, true), esc],
                 (_, Mode::Broken | Mode::Best) => vec![("enter", if song { "play" } else { "choose" }, Some(Enter), true), ("a", "add", Some(Char('a')), song), ("x", "leave out", Some(Char('x')), song && a.mode == Mode::Broken), esc],
                 (_, Mode::AddTo | Mode::Reuse | Mode::Manage | Mode::Link(_)) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
+                (_, Mode::Hearing) if a.testing() => vec![("space", "I hear it", Some(Char(' ')), true), ("any other key", "stop", Some(Esc), true)],
+                (_, Mode::Hearing) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
                 (_, Mode::Accounts) => vec![("enter", "choose", Some(Enter), true), esc],
                 (_, Mode::Practice) if matches!(r, Some(Row::Set(SetRow::Loop))) => {
                     let what = match a.practice.part {

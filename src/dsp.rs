@@ -64,14 +64,22 @@ impl Default for Equalizer {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Filter {
+pub(crate) struct Filter {
     c: [f32; 5],
     s: [[f32; 2]; 2],
 }
 
 impl Filter {
+    pub(crate) fn of(c: [f32; 5]) -> Filter {
+        Filter { c, s: [[0.0; 2]; 2] }
+    }
+    /// Forget the sound so far; or only what is too small to hear, which is slow to calculate with.
+    pub(crate) fn rest(&mut self, all: bool) {
+        self.s.iter_mut().flatten().filter(|s| all || s.abs() < 1e-15).for_each(|s| *s = 0.0);
+    }
+
     /// A bell-shaped boost or cut (from the well-known Audio EQ Cookbook).
-    fn bell(hz: f32, rate: f32, db: f32, q: f32) -> [f32; 5] {
+    pub(crate) fn bell(hz: f32, rate: f32, db: f32, q: f32) -> [f32; 5] {
         let a = 10f32.powf(db / 40.0);
         let w = 2.0 * PI * (hz / rate).min(0.49);
         let (sin, cos) = w.sin_cos();
@@ -79,7 +87,7 @@ impl Filter {
         let a0 = 1.0 + al / a;
         [(1.0 + al * a) / a0, -2.0 * cos / a0, (1.0 - al * a) / a0, -2.0 * cos / a0, (1.0 - al / a) / a0]
     }
-    fn run(&mut self, ch: usize, x: f32) -> f32 {
+    pub(crate) fn run(&mut self, ch: usize, x: f32) -> f32 {
         let [b0, b1, b2, a1, a2] = self.c;
         let s = &mut self.s[ch];
         let y = b0 * x + s[0];
@@ -108,11 +116,13 @@ pub struct Dsp {
     spatial: Spatial,
     /// Surround is on, so peaks can rise above the input's.
     around: bool,
+    /// The hearing profile.
+    pub ears: crate::hearing::Ears,
 }
 
 impl Dsp {
     pub fn new(rate: u32) -> Dsp {
-        Dsp { rate: rate as f32, filters: [Filter::default(); 10], used: [false; 10], pre: 1.0, eq: Equalizer::default(), volume: 1.0, goal: 1.0, limiter: Limiter::new(rate as f32), spatial: Spatial::new(rate), around: false }
+        Dsp { rate: rate as f32, filters: [Filter::default(); 10], used: [false; 10], pre: 1.0, eq: Equalizer::default(), volume: 1.0, goal: 1.0, limiter: Limiter::new(rate as f32), spatial: Spatial::new(rate), around: false, ears: crate::hearing::Ears::new(rate as f32) }
     }
 
     pub fn set_equalizer(&mut self, eq: &Equalizer) {
@@ -184,6 +194,7 @@ impl Dsp {
             }
             heard((l + r) * 0.5);
             (l, r) = self.spatial.process(l, r);
+            (l, r) = self.ears.run(l, r);
             self.volume += (self.goal - self.volume) * glide;
             if (self.goal - self.volume).abs() < 1e-4 {
                 self.volume = self.goal;
@@ -194,7 +205,7 @@ impl Dsp {
             // Sound that isn't boosted in any way passes unchanged.
             let loud = self.volume > 1.0;
             let more = (self.volume.cbrt() - 1.0).clamp(0.0, 1.0);
-            let top = if !self.eq.limiter { None } else if loud { Some(1.0 + more * 0.6) } else if on || self.around { Some(0.98) } else { None };
+            let top = if !self.eq.limiter { None } else if loud { Some(1.0 + more * 0.6) } else if on || self.around || self.ears.on() { Some(0.98) } else { None };
             (l, r) = self.limiter.run(l, r, top);
             if self.eq.limiter && loud {
                 // Not all at once just above 100.

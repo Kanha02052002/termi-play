@@ -133,6 +133,13 @@ impl App {
         }
     }
 
+    /// A playlist that was brought in remembers which songs gave way.
+    fn note_replaced(&mut self, h: Home, done: &[Change]) {
+        if let Home::Own(id) = h {
+            self.own.replaced(id, &done.iter().map(|c| c.was.clone()).collect::<Vec<_>>());
+        }
+    }
+
     fn songs_changed(&mut self, h: Home) {
         match h {
             Home::Saved => {
@@ -149,6 +156,7 @@ impl App {
         if done.is_empty() {
             return self.say("Nothing was changed: the song is no longer there, or this copy already is.");
         }
+        self.note_replaced(h, &done);
         self.songs_changed(h);
         self.say(format!("Replaced {}. Press u to undo.", if done.len() == 1 { cut(&done[0].was.title, 40) } else { count(done.len(), "song") }));
         self.undo.push(Step::Swap(h, done));
@@ -158,6 +166,7 @@ impl App {
         let Some(songs) = self.songs_of(h) else { return self.say("The playlist these songs were in is gone.") };
         let (back, there) = restore(songs, &done);
         if back > 0 {
+            self.note_replaced(h, &done);
             self.songs_changed(h);
         }
         let title = cut(&done[0].was.title, 40);
