@@ -183,6 +183,8 @@ pub enum Down {
     People(Vec<String>, usize),
     Full,
     Bye,
+    /// A song of the reader was one too many.
+    Enough,
 }
 
 /// What the room plays. `when` is the room's clock at the moment the song was at `at`.
@@ -385,16 +387,30 @@ impl Keeper {
 
     /// Somebody set by ear how late the speakers are, and wants to hear it.
     pub fn tune(&mut self) {
-        self.pause();
+        self.soon();
         self.tuned = true;
     }
 
-    /// A pause, or the end of one: the next jump needn't wait long.
+    /// A pause, or the end of one. However often that happens, jumps keep their distance.
     pub fn pause(&mut self) {
         (self.way, self.paced) = (None, false);
+    }
+
+    /// The user did something here, so the next jump needn't wait long.
+    pub fn soon(&mut self) {
+        self.pause();
         if self.wrong == 0 {
             self.rest = self.jumped.map_or(0.0, |j| j + 1000.0);
         }
+    }
+
+    /// Whether the paused player may go to another place now. It counts as a jump.
+    pub fn park(&mut self, t: f64) -> bool {
+        let yes = t >= self.rest;
+        if yes {
+            (self.jumped, self.rest) = (Some(t), t + REST);
+        }
+        yes
     }
 }
 
@@ -437,6 +453,8 @@ pub enum News {
     Left(String),
     /// Somebody adds a song.
     Added(String, Song),
+    /// The room left songs out that were sent from here.
+    Enough,
     Now(Moment),
     /// It didn't work, or it is over, and why.
     Over(String),
@@ -728,7 +746,7 @@ mod tests {
     #[test]
     fn no_message_makes_it_stumble() {
         let n = Now { turn: 7, song: Some(song(1)), at: 1.5, when: 2.5, playing: true, loads: false, next: vec![song(2), Song { at: At::Elsewhere, id: String::new(), ..song(3) }] };
-        let down: Vec<Vec<u8>> = [Down::Now(n), Down::People(vec!["Ana".into(), "Bo 夜".into()], 1), Down::Pong(1.0, 2.0), Down::Full, Down::Bye].iter().map(|d| write(d, MAX_DOWN).unwrap()).collect();
+        let down: Vec<Vec<u8>> = [Down::Now(n), Down::People(vec!["Ana".into(), "Bo 夜".into()], 1), Down::Pong(1.0, 2.0), Down::Full, Down::Bye, Down::Enough].iter().map(|d| write(d, MAX_DOWN).unwrap()).collect();
         let up: Vec<Vec<u8>> = [Up::Hello("Bo".into()), Up::Ping(3.0), Up::Add(song(4)), Up::Bye].iter().map(|u| write(u, MAX_UP).unwrap()).collect();
         let (mut r, mut clock, mut good) = (Dice(11), Clock::default(), [0, 0]);
         let now = Instant::now();

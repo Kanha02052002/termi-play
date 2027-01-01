@@ -548,11 +548,9 @@ impl Main {
             self.news();
             self.commands();
             self.news();
-            if urgent {
-                // A pause or a jump is told, and followed, at once and not with the next picture.
-                self.together();
-                self.commands();
-            }
+            // A pause, a jump or a song that is ready is told, and followed, at once and not with the next picture.
+            self.together();
+            self.commands();
             pace.step("commands");
             if self.app.quit {
                 return;

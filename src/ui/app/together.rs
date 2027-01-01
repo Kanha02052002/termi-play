@@ -49,6 +49,8 @@ const CALM: f64 = 700.0;
 const AGAIN: f64 = 5000.0;
 /// Milliseconds between two searches for songs that only their titles tell.
 const LOOK: f64 = 1500.0;
+/// Milliseconds between two times that the room lets the music here go on. A pause always comes at once.
+const AGAIN_ON: f64 = 3000.0;
 /// Songs that a room can start here in a minute, and searches it can cause. After too many it waits until the room holds still for a while.
 const STARTS: usize = 15;
 const LOOKS: usize = 10;
@@ -129,6 +131,8 @@ pub struct Together {
     keeper: Keeper,
     /// The place it was put to while it is paused.
     parked: Option<f64>,
+    /// When the room last let the music go on here.
+    on_at: Option<f64>,
     /// The room's turn, and since when.
     turned: (u64, f64),
     starts: VecDeque<f64>,
@@ -180,7 +184,8 @@ impl App {
                 return true;
             }
             self.together.away = to;
-            self.together.keeper.pause();
+            self.together.keeper.soon();
+            self.together.on_at = None;
             self.say(if self.together.away { "Paused here only. Press space to go on with the room." } else { "Back with the room." });
         }
         self.follows()
@@ -215,19 +220,28 @@ impl App {
         let g = &self.together;
         let soon = match g.part {
             Part::Host => self.sounding() && !g.flow.on,
-            Part::Guest => g.moment.as_ref().is_some_and(|m| g.begun != Some(m.turn)),
+            Part::Guest => g.moment.as_ref().is_some_and(|m| g.begun != Some(m.turn) || (m.playing && !g.away && self.loaded && self.paused)),
             _ => false,
         };
         if soon { 50.0 } else { 1000.0 }
     }
 
     /// Where a song starts: one that was left in the middle goes on there.
-    pub(super) fn room_left_at(&mut self, pick: Option<&Pick>, at: f64) -> f64 {
-        let Some(p) = pick.filter(|_| at == 0.0) else { return at };
-        let Some(i) = self.together.left.iter().position(|l| Some(l.0) == p.added() && l.1 == p.track) else { return at };
-        // Its own lyrics are fetched when it starts.
-        self.lyrics = None;
-        self.together.left.remove(i).2
+    pub(super) fn room_left_at(&self, pick: Option<&Pick>, at: f64) -> f64 {
+        pick.filter(|_| at == 0.0).and_then(|p| self.left_song(p)).map_or(at, |i| self.together.left[i].2)
+    }
+
+    fn left_song(&self, p: &Pick) -> Option<usize> {
+        self.together.left.iter().position(|l| Some(l.0) == p.added() && l.1 == p.track)
+    }
+
+    /// It has started, so its place needn't be kept any longer.
+    pub(super) fn room_song_is_back(&mut self, pick: Option<&Pick>) {
+        if let Some(i) = pick.and_then(|p| self.left_song(p)) {
+            self.together.left.remove(i);
+            // It gets its own lyrics, though it doesn't start at its beginning.
+            self.lyrics = None;
+        }
     }
 
     // ---- the page ----
@@ -457,6 +471,7 @@ impl App {
             }
             News::Left(name) => self.say(format!("{} left the room.", who(&name))),
             News::Added(name, s) => self.wish(name, s),
+            News::Enough => self.warn("The room takes no more songs just now, so some of yours were left out. Try again in a minute."),
             News::Now(m) => {
                 if self.together.part == Part::Guest {
                     self.together.moment = Some(m);
@@ -562,7 +577,8 @@ impl App {
     fn flows(&mut self, at: f64) -> bool {
         let (t, f) = (self.t, &mut self.together.flow);
         let (by, long) = (at - f.at, (t - f.seen) / 1000.0);
-        if by != 0.0 {
+        // Measured anew it may be a little earlier than before, which is no jump.
+        if by > 0.0 || by <= -0.05 {
             f.on = by > 0.0 && by < long * 1.5 + 0.3;
             f.moved = t;
         } else if t - f.moved > 400.0 {
@@ -730,6 +746,12 @@ impl App {
             return self.try_again(want, play);
         }
         if self.paused == play {
+            if play && self.together.on_at.is_some_and(|o| self.t - o < AGAIN_ON) {
+                return;
+            }
+            if play {
+                self.together.on_at = Some(self.t);
+            }
             self.paused = !play;
             self.cmds.push(Cmd::Pause(!play));
             self.together.keeper.pause();
@@ -741,7 +763,7 @@ impl App {
         }
         if !play {
             // Once is enough: what the speakers say about a place they don't play yet may differ.
-            if (want - self.together.parked.unwrap_or(at)).abs() > 0.3 {
+            if (want - self.together.parked.unwrap_or(at)).abs() > 0.3 && self.together.keeper.park(self.t) {
                 self.together.parked = Some(want);
                 self.seek(want);
             }
@@ -974,6 +996,11 @@ mod tests {
         assert_eq!(added(&a), [2, 50]);
         assert_eq!(a.queue.upcoming().map(|u| u.1.id.parse::<usize>().unwrap()).collect::<Vec<_>>(), (3..10).collect::<Vec<_>>());
         // The own song was left at 33 seconds, and goes on there.
+        a.key(Key::Char('n'));
+        assert_eq!(starts(&a), [(2, 33)]);
+        // Not if it never started.
+        a.cancel();
+        a.cmds.clear();
         a.key(Key::Char('n'));
         assert_eq!(starts(&a), [(2, 33)]);
         // Only this once, and only this one.
@@ -1304,6 +1331,45 @@ mod tests {
         // However fast it changes, a guest isn't flooded.
         let n = (0..100).filter(|i| told(&mut a, 10.0, *i as f64 * 1.7).is_some()).count();
         assert!(n <= TELLS, "{n}");
+    }
+
+    #[test]
+    fn a_room_that_pauses_and_jumps_wildly_moves_little_here() {
+        for (i, flips) in [false, true].into_iter().enumerate() {
+            let mut a = guest();
+            let (mut seeks, mut ons, mut last) = (0, 0, 0.0);
+            for n in 0..600 {
+                last = 10.0 + (n * 37 % 170) as f64;
+                news(&mut a, News::Now(Moment { playing: flips && n % 2 == 1, ..moment(1, 70, last, &[]) }));
+                a.cmds.clear();
+                step(&mut a, 100.0);
+                seeks += a.cmds.iter().filter(|c| matches!(c, Cmd::Seek(_))).count();
+                ons += a.cmds.iter().filter(|c| matches!(c, Cmd::Pause(false))).count();
+            }
+            assert!((10..=21).contains(&seeks) && ons <= 21 && (i == 0 || ons > 10), "{seeks} jumps, {ons} times on in a minute");
+            // What counts in the end is the newest place.
+            news(&mut a, News::Now(Moment { playing: false, ..moment(1, 70, last, &[]) }));
+            (0..4).for_each(|_| step(&mut a, 1000.0));
+            assert!((a.at - last).abs() < 0.31, "{} {last}", a.at);
+        }
+        // A pause comes at once, also right after the music went on.
+        let mut a = guest();
+        for playing in [false, true, false] {
+            news(&mut a, News::Now(Moment { playing, ..moment(1, 70, 60.0, &[]) }));
+            step(&mut a, 30.0);
+            assert_eq!(a.paused, !playing);
+        }
+    }
+
+    #[test]
+    fn a_tiny_step_back_is_no_loading() {
+        let mut a = host();
+        told(&mut a, 30.0, 33.0);
+        told(&mut a, 30.0, 33.03);
+        for p in [33.029, 33.06, 33.02, 33.05, 33.09] {
+            assert!(told(&mut a, 30.0, p).is_none_or(|m| m.playing && !m.loads), "{p}");
+        }
+        assert!(told(&mut a, 30.0, 32.9).is_some_and(|m| m.loads), "a real jump");
     }
 
     #[test]

@@ -3343,6 +3343,7 @@ impl App {
         match e {
             Event::Started(t) => {
                 let Some(p) = self.pending.take_if(|p| p.track == t) else { return };
+                self.room_song_is_back(p.pick.as_ref());
                 let skipped = self.held(0, |a| p.pick.map_or(0, |k| a.queue.commit(k)));
                 // Songs from the quick answers learn their length when they start.
                 if let Some(n) = self.queue.now.as_mut().filter(|n| n.track.secs == 0) {

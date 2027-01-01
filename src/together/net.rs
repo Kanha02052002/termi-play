@@ -39,8 +39,14 @@ const MANY: usize = 40;
 const SONGS: usize = 30;
 const SONGS_ALL: usize = 60;
 const LOGINS: usize = 10;
+/// So many times an address comes in without counting for all, so that one who comes and goes keeps nobody else out.
+const LOGINS_FREE: usize = 2;
 const LOGINS_ALL: usize = 40;
+/// That songs are left out is said once in this time.
+const ENOUGH: Duration = Duration::from_secs(5);
 const MINUTE: Duration = Duration::from_secs(60);
+/// Who is in the room is told at most this often.
+const NAMES: Duration = Duration::from_millis(500);
 /// How often it is looked whether the network is still the same.
 const LOOK: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 3000 });
 
@@ -245,7 +251,8 @@ impl Book {
     }
 
     fn login(&mut self, who: Who, now: Instant) -> bool {
-        self.of(who).0.may(now, MINUTE, LOGINS) && self.logins.may(now, MINUTE, LOGINS_ALL)
+        let own = &mut self.of(who).0;
+        own.may(now, MINUTE, LOGINS) && (own.0.len() <= LOGINS_FREE || self.logins.may(now, MINUTE, LOGINS_ALL))
     }
 
     fn song(&mut self, who: Who, now: Instant) -> bool {
@@ -272,6 +279,8 @@ struct Host {
     stop: AtomicBool,
     from: Instant,
     guests: Mutex<Vec<Guest>>,
+    /// When everybody was told who is here, and whether that changed since.
+    named: Mutex<(Option<Instant>, bool)>,
     knocking: Mutex<Vec<Knocking>>,
     slow: Mutex<Slow>,
     book: Mutex<Book>,
@@ -347,15 +356,28 @@ impl Host {
         }
     }
 
+    /// Somebody came or went.
     fn people(&self) {
+        lock(&self.named).1 = true;
+        self.names();
+    }
+
+    /// Tell everybody who is here, if that is new. What changes too soon after the last time waits for the next look at the doors.
+    fn names(&self) {
         let all = lock(&self.guests);
+        {
+            let mut n = lock(&self.named);
+            if !n.1 || n.0.is_some_and(|t| t.elapsed() < NAMES) {
+                return;
+            }
+            *n = (Some(Instant::now()), false);
+        }
         let names: Vec<String> = std::iter::once(self.name.clone()).chain(all.iter().map(|g| g.name.clone())).collect();
         for (i, g) in all.iter().enumerate() {
             if let Some(b) = write(&Down::People(names.clone(), i + 1), MAX_DOWN) {
                 let _ = g.line.try_send(Arc::new(b));
             }
         }
-        drop(all);
         (self.tell)(News::People(names, 0));
     }
 
@@ -412,6 +434,11 @@ impl Host {
             }
             let names: Vec<String> = std::iter::once(&self.name).chain(all.iter().map(|g| &g.name)).cloned().collect();
             let name = another(&name, &names);
+            // The new one learns at once that it is in.
+            let names = names.into_iter().chain([name.clone()]).collect();
+            if let Some(b) = write(&Down::People(names, all.len() + 1), MAX_DOWN) {
+                let _ = line.try_send(Arc::new(b));
+            }
             all.push(Guest { id, who, door, name: name.clone(), line, wire: wire.clone() });
             name
         };
@@ -422,7 +449,7 @@ impl Host {
         }
         self.people();
         (self.tell)(News::Joined(name.clone()));
-        let mut few = Few::default();
+        let (mut few, mut enough) = (Few::default(), Few::default());
         while let Ok(b) = wire.read(MAX_UP, Instant::now() + SILENT) {
             let got = self.clock();
             if !few.messages() {
@@ -438,6 +465,8 @@ impl Host {
                 Some(Up::Add(s)) => {
                     if lock(&self.book).song(who, Instant::now()) {
                         (self.tell)(News::Added(name.clone(), s));
+                    } else if enough.may(Instant::now(), ENOUGH, 1) && write(&Down::Enough, MAX_DOWN).is_some_and(|b| wire.send(&b).is_err()) {
+                        break;
                     }
                 }
                 _ => break,
@@ -543,6 +572,7 @@ fn doors(h: &Arc<Host>, mut doors: Vec<Door>, mut bell: Option<(Bell, u16)>, car
                 (h.tell)(News::Where(shown(&cards.iter().map(|c| c.home).collect::<Vec<_>>(), *port)));
             }
         }
+        h.names();
         for d in &doors {
             for _ in 0..AT_ONCE {
                 let Some((s, who)) = d.caller() else { break };
@@ -610,7 +640,7 @@ impl Visit {
         }
         let (v, out) = (self.clone(), w.clone());
         spawn("room writer", move || v.speak(&out, &rx, card, look));
-        let (mut inside, mut few) = (false, Few::default());
+        let (mut inside, mut few, mut enough) = (false, Few::default(), Few::default());
         let why = loop {
             let Ok(b) = w.read(MAX_DOWN, Instant::now() + SILENT) else { break if inside { LOST } else { WRONG } };
             let got = self.clock();
@@ -620,6 +650,11 @@ impl Visit {
             match read_down(&b) {
                 Some(Down::Full) => break "The room is full, or you came in too often. Wait a minute, then try again.",
                 Some(Down::Bye) => break "The room is closed.",
+                Some(Down::Enough) => {
+                    if enough.may(Instant::now(), ENOUGH, 1) {
+                        (self.tell)(News::Enough);
+                    }
+                }
                 Some(Down::Pong(sent, theirs)) => lock(&self.clock).heard(sent, theirs, got),
                 Some(Down::People(v, you)) => {
                     if !std::mem::replace(&mut inside, true) {
@@ -738,7 +773,7 @@ impl Room {
     }
 
     fn host(key: [u8; 32], name: String, tell: Tell) -> Host {
-        Host { key, name, tell, stop: AtomicBool::new(false), from: Instant::now(), guests: Mutex::default(), knocking: Mutex::default(), slow: Mutex::default(), book: Mutex::default(), shut: Mutex::default(), seen: Mutex::default() }
+        Host { key, name, tell, stop: AtomicBool::new(false), from: Instant::now(), guests: Mutex::default(), named: Mutex::default(), knocking: Mutex::default(), slow: Mutex::default(), book: Mutex::default(), shut: Mutex::default(), seen: Mutex::default() }
     }
 
     pub fn join(code: Code, to: To, name: String, yes: Option<Net>, tell: Tell) -> Room {
@@ -1215,10 +1250,53 @@ mod tests {
         assert_eq!((0..100).filter(|_| b.song(who(1), now)).count(), SONGS);
         assert_eq!((2..100).map(|i| (0..9).filter(|_| b.song(who(i), now)).count()).sum::<usize>(), SONGS_ALL - SONGS);
         assert_eq!((0..100).filter(|_| b.login(who(1), now)).count(), LOGINS);
-        assert_eq!((2..100).map(|i| (0..9).filter(|_| b.login(who(i), now)).count()).sum::<usize>(), LOGINS_ALL - LOGINS);
+        assert_eq!((2..100).map(|i| (0..9).filter(|_| b.login(who(i), now)).count()).sum::<usize>(), LOGINS_ALL - (LOGINS - LOGINS_FREE) + 98 * LOGINS_FREE, "everybody can come in twice");
         assert!(b.song(who(1), now + MINUTE) && b.login(who(1), now + MINUTE));
         (0..3000u32).for_each(|i| _ = b.login(Who::Ip(std::net::Ipv4Addr::from_bits(i).into()), now + MINUTE));
         assert!(b.all.len() <= 256);
+    }
+
+    #[test]
+    fn one_who_comes_and_goes_drives_nobody_out() {
+        let t = open();
+        let (_a, rx) = visit_from(&t, "Bo", 50);
+        inside(&rx);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        for i in 0..40 {
+            let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            t.host.greet(l.accept().unwrap().0, Who::Ip([10, 0, 0, i % 4].into()), None);
+            let w = Wire::call(s, &t.code.key()).unwrap();
+            w.send(&write(&Up::Hello("M".into()), MAX_UP).unwrap()).unwrap();
+            wait(&t.news, |n| matches!(n, News::Joined(_)).then_some(()));
+            w.close();
+            wait(&t.news, |n| matches!(n, News::Left(_)).then_some(()));
+        }
+        std::thread::sleep(NAMES * 3);
+        let (mut told, mut last) = (0, Vec::new());
+        for n in rx.try_iter() {
+            match n {
+                News::Over(e) => panic!("{e}"),
+                News::Newest(l) => l.take().into_iter().for_each(|n| if let News::People(v, _) = n { (told, last) = (told + 1, v) }),
+                _ => {}
+            }
+        }
+        assert_eq!((told, last), (1, vec!["Ana".to_string(), "Bo".into()]), "the newest is told in the end");
+        let (_b, rx) = visit_from(&t, "Cy", 60);
+        inside(&rx);
+    }
+
+    #[test]
+    fn one_who_sends_too_many_songs_is_told() {
+        let t = open();
+        let (a, rx) = visit(&t, "Bo");
+        inside(&rx);
+        for i in 0..SONGS + 5 {
+            a.add(song(i));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        wait(&rx, |n| matches!(n, News::Enough).then_some(()));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!rx.try_iter().any(|n| matches!(n, News::Enough)), "once");
     }
 
     #[test]

@@ -210,7 +210,11 @@ impl Bell {
     }
 }
 
-/// Ask all of the network who has a room open. At most 8 answers count, and one from each address.
+/// Answers that count, and ports of one address: somebody may forge an answer before the true one comes.
+const FOUND: usize = 12;
+const PORTS: usize = 2;
+
+/// Ask all of the network who has a room open.
 pub fn find(homes: &[Home], port: u16, wait: Duration, stop: &dyn Fn() -> bool) -> Vec<(SocketAddr, Home)> {
     let mut ask = [0; ASKED];
     ask[..8].copy_from_slice(ASK);
@@ -225,7 +229,7 @@ pub fn find(homes: &[Home], port: u16, wait: Duration, stop: &dyn Fn() -> bool) 
         Some((s, *h, all))
     }).collect();
     let (from, mut asked, mut found) = (Instant::now(), 0, Vec::<(SocketAddr, Home)>::new());
-    while from.elapsed() < wait && !stop() && found.len() < 8 {
+    while from.elapsed() < wait && !stop() && found.len() < FOUND {
         // Three times, as one may get lost.
         if asked < 3 && from.elapsed() >= wait / 4 * asked {
             asked += 1;
@@ -240,14 +244,15 @@ pub fn find(homes: &[Home], port: u16, wait: Duration, stop: &dyn Fn() -> bool) 
                     Err(_) => continue,
                 };
                 let Some(port) = answered(&b[..n], &ask) else { continue };
-                if h.lets_in(who.ip()) && !found.iter().any(|f| f.0.ip() == who.ip()) {
-                    found.push((SocketAddr::new(who.ip(), port), *h));
+                let room = SocketAddr::new(who.ip(), port);
+                if h.lets_in(who.ip()) && !found.iter().any(|f| f.0 == room) && found.iter().filter(|f| f.0.ip() == who.ip()).count() < PORTS {
+                    found.push((room, *h));
                 }
             }
         }
         std::thread::sleep(Duration::from_millis(15));
     }
-    found.truncate(8);
+    found.truncate(FOUND);
     found
 }
 
@@ -494,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn one_address_has_one_answer() {
+    fn a_forged_answer_hides_no_room_and_a_hundred_count_as_two() {
         let me = [home("127.0.0.1", 32)];
         // Somebody claims a hundred rooms.
         let liar = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -511,7 +516,7 @@ mod tests {
             }
         });
         let found = find(&me, port, Duration::from_millis(500), &|| false);
-        assert_eq!(found, [("127.0.0.1:1".parse().unwrap(), me[0])]);
+        assert_eq!(found, ["127.0.0.1:1", "127.0.0.1:2"].map(|a| (a.parse().unwrap(), me[0])));
         t.join().unwrap();
     }
 
