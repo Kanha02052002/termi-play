@@ -1,0 +1,400 @@
+//! Plays songs: gets them ready, hands them to the speakers, and reports what happened.
+use crate::audio::{Feed, Output};
+use crate::dsp::{Equalizer, FFT};
+use crate::model::{Service, Track};
+use crate::stream::{self, Song};
+use crate::{playlist, youtube};
+use crate::spatial::Surround;
+use crate::{Msg, store};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// A song that is open, or the reason it isn't. The bool says it will never work.
+pub type Opened = Result<Box<Song>, (String, bool)>;
+
+pub enum News {
+    Started(Track),
+    Failed(Track, String, bool),
+    Prepared(Track),
+    Ended,
+}
+
+struct Job {
+    track: Track,
+    number: u64,
+    stop: Arc<AtomicBool>,
+}
+
+enum Player {
+    /// The decoder thread takes jumps: (turn, seconds). Setting the flag frees it from a slow connection.
+    YouTube(Sender<(u64, f64)>, Arc<AtomicBool>),
+    Spotify,
+}
+
+pub struct Engine {
+    tx: Sender<Msg>,
+    pub out: Output,
+    eq: Equalizer,
+    around: Surround,
+    turn: u64,
+    now: Option<(Track, Player)>,
+    ready: Option<(Track, Box<Song>, Arc<AtomicBool>)>,
+    job: Option<Job>,
+    jobs: u64,
+    wanted: Option<(Track, f64)>,
+    told: bool,
+    checked: Instant,
+    pub spotify: Option<crate::spotify::Spotify>,
+    pub news: Vec<News>,
+    /// Saved copies of YouTube songs, by the song's id.
+    pub files: HashMap<String, PathBuf>,
+    /// The next song that starts fades in over so many seconds.
+    pub fade: f32,
+    /// The song that is fading out.
+    last: Option<Player>,
+}
+
+/// One lookup at a time, so yt-dlp's memory is only ever used once.
+pub static HELPER: Mutex<()> = Mutex::new(());
+
+/// The song itself is the trouble, so the queue goes on to the next one.
+fn hopeless(e: &str) -> bool {
+    ["private", "no longer", "isn't available in your country", "no audio", "sign-in for this song"].iter().any(|s| e.contains(s))
+}
+
+/// The same song on YouTube. Spotify plays only Premium accounts in other programs, so without one its songs come from there.
+fn elsewhere(t: &Track) -> Result<String, (String, bool)> {
+    let w = playlist::Wanted { title: t.title.to_string(), artist: t.artist.to_string(), secs: t.secs, track: None };
+    let found = youtube::search(&playlist::words(&w)).map_err(|e| (e, false))?;
+    playlist::best(&w, &found).map(|i| found[i].id.to_string()).ok_or_else(|| ("YouTube doesn't have this song, and Spotify only plays here with Premium.".into(), true))
+}
+
+fn open(t: &Track, file: Option<PathBuf>, stop: &Arc<AtomicBool>) -> Opened {
+    if t.service == Service::Local {
+        return Song::open_file(Path::new(&*t.id)).map(Box::new).map_err(|e| (e, true));
+    }
+    // A saved copy needs no network. Should it be gone or damaged, the song comes from YouTube as before.
+    if let Some(s) = file.and_then(|f| Song::open_file(&f).ok()) {
+        return Ok(Box::new(s));
+    }
+    let other = if t.service == Service::Spotify { Some(elsewhere(t)?) } else { None };
+    let id = other.as_deref().unwrap_or(&t.id);
+    let _one = HELPER.lock().unwrap_or_else(|e| e.into_inner());
+    let link = youtube::lookup(id, stop).map_err(|e| {
+        let gone = hopeless(&e);
+        (e, gone)
+    })?;
+    Song::open(id, link, stop.clone()).map(Box::new).map_err(|e| (e, false))
+}
+
+fn decode(mut song: Box<Song>, feed: Feed, mut turn: u64, mut at: f64, rx: Receiver<(u64, f64)>, tx: Sender<Msg>) {
+    loop {
+        let r = if at > 0.0 { song.seek(at) } else { Ok(()) };
+        if let Err(e) = r.and_then(|_| stream::play(&mut song, &feed, turn)) {
+            if feed.current(turn) {
+                let _ = tx.send(Msg::Broke(turn, e, false));
+            }
+        }
+        // Wait for a jump, and take only the newest. The song stays open so that jumping back is quick.
+        let Ok(mut next) = rx.recv() else { return };
+        while let Ok(n) = rx.try_recv() {
+            next = n;
+        }
+        (turn, at) = next;
+        if at == 0.0 {
+            at = f64::MIN_POSITIVE; // back to the start is a jump too
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.quiet();
+        self.drop_spotify();
+    }
+}
+
+impl Engine {
+    pub fn new(tx: Sender<Msg>, eq: Equalizer, around: Surround, volume: u16) -> Engine {
+        let out = Output::new();
+        out.set_volume(volume);
+        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None }
+    }
+
+    pub fn set_equalizer(&mut self, eq: &Equalizer) {
+        self.eq = eq.clone();
+        self.out.set_equalizer(eq);
+    }
+
+    pub fn set_surround(&mut self, s: &Surround) {
+        self.around = s.clone();
+        self.out.set_surround(s);
+    }
+
+    /// Play this song as soon as it is ready. The playing song carries on until then.
+    pub fn start(&mut self, t: Track, at: f64) {
+        self.wanted = Some((t.clone(), at));
+        if t.service == Service::Spotify && self.spotify.is_some() {
+            self.drop_job();
+            return self.begin_spotify(t, at);
+        }
+        if self.ready.as_ref().is_some_and(|r| r.0 == t) {
+            return self.begin_ready();
+        }
+        self.get(t);
+    }
+
+    pub fn prepare(&mut self, t: Track) {
+        if t.service == Service::Spotify && self.spotify.is_some() {
+            self.drop_job();
+            self.ready = None;
+            if let Some(s) = &self.spotify {
+                s.preload(&t.id);
+            }
+            return self.news.push(News::Prepared(t));
+        }
+        if self.ready.as_ref().is_some_and(|r| r.0 == t) {
+            return self.news.push(News::Prepared(t));
+        }
+        self.get(t);
+    }
+
+    pub fn cancel(&mut self) {
+        self.wanted = None;
+        self.drop_job();
+    }
+
+    fn drop_job(&mut self) {
+        if let Some(j) = self.job.take() {
+            j.stop.store(true, Relaxed);
+        }
+    }
+
+    fn get(&mut self, t: Track) {
+        if self.job.as_ref().is_some_and(|j| j.track == t) {
+            return;
+        }
+        self.drop_job();
+        self.ready = None;
+        self.jobs += 1;
+        let (number, stop) = (self.jobs, Arc::new(AtomicBool::new(false)));
+        self.job = Some(Job { track: t.clone(), number, stop: stop.clone() });
+        let (tx, file) = (self.tx.clone(), self.files.get(&*t.id).cloned());
+        std::thread::spawn(move || {
+            let r = open(&t, file, &stop);
+            let _ = tx.send(Msg::Opened(number, r));
+        });
+    }
+
+    pub fn opened(&mut self, number: u64, r: Opened) {
+        let Some(j) = self.job.take_if(|j| j.number == number) else { return };
+        let wanted = self.wanted.as_ref().is_some_and(|w| w.0 == j.track);
+        match r {
+            Ok(song) => {
+                let mut j = j;
+                if j.track.secs == 0 {
+                    j.track.secs = song.secs;
+                }
+                self.ready = Some((j.track.clone(), song, j.stop));
+                if wanted { self.begin_ready() } else { self.news.push(News::Prepared(j.track)) }
+            }
+            Err((e, gone)) => {
+                store::log(&format!("youtube song failed: {e}"));
+                if wanted {
+                    self.wanted = None;
+                }
+                self.news.push(News::Failed(j.track, e, gone));
+            }
+        }
+    }
+
+    fn quiet(&mut self) {
+        for p in [self.last.take(), self.now.take().map(|n| n.1)].into_iter().flatten() {
+            self.end(p);
+        }
+    }
+
+    fn end(&self, p: Player) {
+        match p {
+            Player::YouTube(_, stop) => stop.store(true, Relaxed),
+            Player::Spotify => {
+                if let Some(s) = &self.spotify {
+                    s.stop();
+                }
+            }
+        }
+    }
+
+    /// Make room for the next song: at once, or while the one before fades out. Returns the next song's turn.
+    fn change(&mut self, at: f64) -> u64 {
+        let fade = std::mem::take(&mut self.fade);
+        let over = fade > 0.0 && self.now.is_some() && !self.out.paused();
+        let old = if over { self.now.take().map(|n| n.1) } else { None };
+        self.quiet();
+        self.last = old;
+        self.out.start_over(at, if over { fade } else { 0.0 })
+    }
+
+    fn device(&mut self, t: &Track) -> bool {
+        if let Err(e) = self.out.open(&self.eq, &self.around) {
+            self.wanted = None;
+            self.news.push(News::Failed(t.clone(), e, false));
+            return false;
+        }
+        true
+    }
+
+    fn begin_ready(&mut self) {
+        let Some((t, song, stop)) = self.ready.take() else { return };
+        let at = self.wanted.as_ref().map_or(0.0, |w| w.1);
+        if !self.device(&t) {
+            return;
+        }
+        self.wanted = None;
+        self.turn = self.change(at);
+        self.told = false;
+        self.out.set_paused(false);
+        let (tx, rx) = channel();
+        let (feed, turn, msgs) = (self.out.feed(), self.turn, self.tx.clone());
+        std::thread::spawn(move || decode(song, feed, turn, at, rx, msgs));
+        self.now = Some((t.clone(), Player::YouTube(tx, stop)));
+        self.news.push(News::Started(t));
+    }
+
+    fn begin_spotify(&mut self, t: Track, at: f64) {
+        if self.spotify.is_none() {
+            self.wanted = None;
+            return self.news.push(News::Failed(t, "Sign in to Spotify first. Press i.".into(), false));
+        }
+        if !self.device(&t) {
+            return;
+        }
+        self.wanted = None;
+        // Moving from one Spotify song to the next keeps its player running.
+        // It has only one player, so its own songs can't fade into each other.
+        self.turn = if matches!(self.now, Some((_, Player::Spotify))) || matches!(self.last, Some(Player::Spotify)) {
+            (self.fade, self.last) = (0.0, None);
+            self.out.start(at)
+        } else {
+            self.change(at)
+        };
+        self.told = false;
+        self.out.set_paused(false);
+        if let Some(s) = &self.spotify {
+            s.load(&t.id, at, self.turn);
+        }
+        self.now = Some((t.clone(), Player::Spotify));
+        self.news.push(News::Started(t));
+    }
+
+    pub fn seek(&mut self, at: f64) {
+        if let Some(p) = self.last.take() {
+            self.end(p);
+        }
+        let Some((t, p)) = &self.now else { return };
+        self.turn = self.out.start(at);
+        self.told = false;
+        match p {
+            Player::YouTube(tx, _) => {
+                let _ = tx.send((self.turn, at));
+            }
+            Player::Spotify => {
+                if let Some(s) = &self.spotify {
+                    s.seek(&t.id, at, self.turn);
+                }
+            }
+        }
+    }
+
+    /// The sound of the playing song broke off.
+    pub fn broke(&mut self, turn: u64, e: String, gone: bool) {
+        if turn == self.turn {
+            if let Some((t, _)) = &self.now {
+                store::log(&format!("playback stopped: {e}"));
+                self.news.push(News::Failed(t.clone(), e, gone));
+            }
+            self.quiet();
+        }
+    }
+
+    /// Spotify signed out or lost its connection.
+    pub fn spotify_gone(&mut self) {
+        if matches!(self.now, Some((_, Player::Spotify))) {
+            self.broke(self.turn, "The Spotify connection was lost.".into(), false);
+        }
+        self.drop_spotify();
+    }
+
+    /// Let go of the Spotify player. Its thread may be waiting for room in the sound buffer, so its turn ends first,
+    /// and nobody here waits for it.
+    pub fn drop_spotify(&mut self) {
+        let Some(s) = self.spotify.take() else { return };
+        if !matches!(self.now, Some((_, Player::YouTube(..)))) {
+            self.now = None;
+            self.turn = self.out.start(0.0);
+        }
+        std::thread::spawn(move || drop(s));
+    }
+
+    /// Look at the speakers now and then.
+    pub fn watch(&mut self) {
+        youtube::rest();
+        if self.last.is_some() && !self.out.fading() {
+            let p = self.last.take().unwrap();
+            self.end(p);
+        }
+        if self.now.is_some() && !self.told && self.out.finished() {
+            self.told = true;
+            self.news.push(News::Ended);
+        }
+        // Follow a change of headphones or speakers.
+        let wait = if self.out.broken() { 300 } else { 2000 };
+        if self.now.is_some() && self.checked.elapsed() > Duration::from_millis(wait) {
+            self.checked = Instant::now();
+            let _ = self.out.open(&self.eq, &self.around);
+        }
+    }
+
+    /// A Spotify song is playing from YouTube.
+    pub fn borrowed(&self) -> bool {
+        matches!(&self.now, Some((t, Player::YouTube(..))) if t.service == Service::Spotify)
+    }
+
+    pub fn playing(&self) -> bool {
+        self.now.is_some()
+    }
+
+    pub fn heard(&self, out: &mut [f32; FFT]) {
+        self.out.heard(out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs the network: cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn live_spotify_songs_are_found_on_youtube() {
+        for (title, artist, secs) in [("Come As You Are", "Nirvana", 219), ("Kesariya (From \"Brahmastra\")", "Pritam, Arijit Singh, Amitabh Bhattacharya", 268), ("Blinding Lights", "The Weeknd", 200)] {
+            let t = Track { service: Service::Spotify, id: "spotify:track:x".into(), title: title.into(), artist: artist.into(), secs, cover: None };
+            let id = elsewhere(&t).unwrap();
+            println!("{title}: {:?}", youtube::one(&id).map(|v| format!("{} by {}, {} s", v[0].title, v[0].artist, v[0].secs)));
+        }
+    }
+
+    #[test]
+    fn the_queue_passes_songs_that_cannot_play_but_waits_for_the_connection() {
+        for e in ["Private video", "Video unavailable", "Please sign in. This helps protect our community.", "Sign in to confirm your age", "not available in your country"] {
+            assert!(hopeless(&youtube::explain(e)), "{e}");
+        }
+        for e in ["getaddrinfo failed", "timed out", "Sign in to confirm you're not a bot", "HTTP Error 503: Service Unavailable", "something new"] {
+            assert!(!hopeless(&youtube::explain(e)), "{e}");
+        }
+    }
+}

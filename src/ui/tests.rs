@@ -1,0 +1,1193 @@
+use super::app::*;
+use super::draw::draw;
+use super::paint::{Glyph, Painter, Screen, width};
+use super::pic::{Pic, Pictures};
+use super::vis::BANDS;
+use crate::explore;
+use crate::lyrics::{Line, Lyrics};
+use crate::save::State;
+use crate::skip::Part;
+use crate::model::{List, Service, Track};
+use crate::store::{Library, Settings};
+use std::sync::Arc;
+
+const SIZES: [(usize, usize); 7] = [(64, 18), (84, 24), (100, 28), (120, 30), (160, 42), (209, 52), (70, 50)];
+
+fn t(s: Service, i: usize) -> Track {
+    let names = ["Nightcall", "केसरिया तेरा इश्क़ है पिया", "夜に駆ける", "A very long title that goes on and on, far past the end of any column in any window (Official Video, Remastered)", "Emoji 🎵👩‍👩‍👧 song", "\x1b[2J\x07 bad\u{202e}", "é"];
+    Track { service: s, id: format!("{:?}{i}", s).into(), title: names[i % names.len()].into(), artist: ["Kavinsky", "अरिजीत सिंह", "YOASOBI"][i % 3].into(), secs: if i == 5 { 7300 } else { 60 + i as u32 * 37 }, cover: None }
+}
+
+fn app() -> App {
+    let saved = (0..40).map(|i| t(if i % 3 == 0 { Service::Spotify } else { Service::YouTube }, i)).collect();
+    let mut a = App::new(Settings::default(), Library { saved, playlists: vec![("PLx".into(), "Mix".into())] }, 7);
+    a.open_list(0);
+    a
+}
+
+/// Open the list with this number, as its row on the Playlists page does.
+fn open(a: &mut App, i: usize) {
+    a.show_page(Page::Playlists);
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Shelf(n) if *n == i)).unwrap();
+    a.key(Key::Enter);
+}
+
+fn fresh() -> Vec<explore::Shelf> {
+    (0..3).map(|s| explore::Shelf { name: format!("Shelf {s} 夜"), items: (0..8).map(|i| if s == 1 { explore::Item::List { id: format!("RDCLAK{i}"), name: format!("A list with quite a long name {i}"), by: "YouTube Music".into(), cover: None } } else { explore::Item::Song(t(Service::YouTube, 30 + i)) }).collect() }).collect()
+}
+
+fn pass(a: &mut App, ms: f64) {
+    a.advance(ms, &[0.4; BANDS]);
+}
+
+/// Answer what the app asks for, as the real program would.
+fn answer(a: &mut App) {
+    for c in std::mem::take(&mut a.cmds) {
+        match c {
+            Cmd::Start(t, _) => a.hear(Event::Started(t)),
+            Cmd::Prepare(t) => a.hear(Event::Prepared(t)),
+            Cmd::Search(n, _) => {
+                a.hear(Event::Found(n, Service::YouTube, Ok((50..60).map(|i| t(Service::YouTube, i)).collect())));
+            }
+            Cmd::Explore(None) => {
+                a.hear(Event::Explore(None, Ok(fresh())));
+                a.hear(Event::Moods((0..30).map(|i| (format!("k{i}"), format!("Mood {i}"))).collect()));
+            }
+            Cmd::Explore(Some(k)) => a.hear(Event::Explore(Some(k), Ok(fresh()))),
+            Cmd::Lyrics(t) => {
+                let l = match t.secs % 4 {
+                    0 => Lyrics::None,
+                    1 => Lyrics::Plain((0..60).map(|i| format!("Words of line {i}, long enough to need more than one row in a narrow pane")).collect()),
+                    _ => Lyrics::Timed((0..60).map(|i| Line { at: i as f32 * 2.0, text: if i % 7 == 0 { String::new() } else { format!("केसरिया तेरा line {i} 夜に駆ける") } }).collect()),
+                };
+                a.hear(Event::Lyrics(t, Ok(l)));
+            }
+            Cmd::Parts(t) => a.hear(Event::Parts(t, vec![Part { from: 1.0, to: 9.0 }])),
+            Cmd::Similar(s) => a.hear(Event::Similar(s, Ok((90..95).map(|i| t(Service::YouTube, i)).collect()))),
+            Cmd::Download(n, ..) => {
+                a.hear(Event::Download(n, State::Running { done: 1 << 20, all: 3 << 20 }));
+                match n % 3 {
+                    0 => a.hear(Event::Download(n, State::Done("D:\\Music\\a.m4a".into()))),
+                    1 => a.hear(Event::Download(n, State::Failed("No connection.".into()))),
+                    _ => {}
+                }
+            }
+            Cmd::Versions(v, list) => a.hear(Event::Versions((0..v.len()).map(|i| t(Service::YouTube, 70 + i)).collect(), list, 1)),
+            Cmd::Scan => a.hear(Event::Music(vec![])),
+            Cmd::Load(id) => a.hear(Event::Loaded(id, Ok(List { from: String::new(), name: "Mix".into(), tracks: (60..80).map(|i| t(Service::YouTube, i)).collect() }))),
+            _ => {}
+        }
+    }
+}
+
+fn keys(a: &mut App, s: &str) {
+    s.chars().for_each(|c| a.key(Key::Char(c)));
+}
+
+fn sound(s: &Screen) {
+    for y in 0..s.h {
+        let row = &s.cells[y * s.w..(y + 1) * s.w];
+        let mut x = 0;
+        while x < s.w {
+            let n = match &row[x].glyph {
+                Glyph::Ch(c) => {
+                    assert!(!c.is_control());
+                    1
+                }
+                Glyph::Joined(t) => {
+                    assert!(!t.chars().any(char::is_control));
+                    width(t).max(1)
+                }
+                Glyph::Pic(_, w, ..) => *w as usize,
+                Glyph::Tail => panic!("loose tail at {x},{y}: {}", s.row(y)),
+            };
+            assert!((x + 1..x + n).all(|i| row[i].glyph == Glyph::Tail), "broken cell at {x},{y}: {}", s.row(y));
+            x += n;
+        }
+    }
+}
+
+/// Where the things that must never move are.
+fn fixed(s: &Screen) -> Vec<(usize, usize, usize)> {
+    let of = |k: Act| s.hits.iter().filter(|h| h.act == k && h.y >= s.h / 2).map(|h| (h.x, h.y, h.w)).collect::<Vec<_>>();
+    let y = of(Act::Key(Key::Char(' '))).first().map_or(0, |h| h.1);
+    [Act::Key(Key::Char('p')), Act::Key(Key::Char(' ')), Act::Key(Key::Char('n')), Act::Seek, Act::Volume, Act::Key(Key::Char('s')), Act::Key(Key::Char('r')), Act::Key(Key::Char('m'))].into_iter().flat_map(of).filter(|h| h.1 == y || h.2 == s.w).collect()
+}
+
+#[test]
+fn nothing_breaks_or_moves_over_many_actions() {
+    // Every size on its own thread: one after the other they take most of a minute.
+    std::thread::scope(|all| {
+        for (pics, &(w, h)) in [true, false].into_iter().cycle().zip(SIZES.iter().chain(&SIZES)) {
+            all.spawn(move || many_actions(pics, w, h));
+        }
+    });
+}
+
+fn many_actions(pics: bool, w: usize, h: usize) {
+    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungG/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]";
+    let mut a = app();
+    let id = a.own.create("Road trip 夜");
+    (0..9).for_each(|i| assert!(a.own.add(id, &t(if i % 2 == 0 { Service::Spotify } else { Service::YouTube }, i))));
+    a.show_own();
+    a.resize(w, h);
+    a.key(Key::Enter);
+    answer(&mut a);
+    let home = fixed(&draw(&a, pics));
+    assert!(home.len() >= if pics { 6 } else { 4 }, "{w}x{h}: {home:?}");
+    let mut n = 99u64 + w as u64;
+    for step in 0..1200 {
+        n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let r = (n >> 33) as usize;
+        match r % 10 {
+            0..6 => a.key(Key::Char(LETTERS[r / 10 % LETTERS.len()] as char)),
+            6 => a.key([Key::Enter, Key::Esc, Key::Tab, Key::PageDown, Key::PageUp, Key::Left, Key::Right, Key::Backspace][r / 10 % 8]),
+            7 => a.wheel(r / 10 % w, r / 7 % h, r % 3 > 0),
+            _ => {
+                let s = draw(&a, pics);
+                if !s.hits.is_empty() {
+                    let h = &s.hits[r / 10 % s.hits.len()];
+                    let (act, along) = (h.act, (r % 97) as f32 / 97.0);
+                    // A song row may also be taken, and dropped somewhere.
+                    if let (Act::Pick(p, i) | Act::Start(p, i) | Act::Button(p, i), true) = (act, r % 2 == 0) {
+                        a.grab(p, i, h.x, h.y);
+                        let to = &s.hits[r / 13 % s.hits.len()];
+                        let on = if let Act::Pick(p, i) | Act::Start(p, i) | Act::Button(p, i) = to.act { Some((p, i)) } else { None };
+                        a.carry_to(to.x, to.y, on);
+                        sound(&draw(&a, pics));
+                        a.let_go();
+                    } else {
+                        a.click(act, along);
+                    }
+                }
+            }
+        }
+        a.quit = false;
+        if step % 3 > 0 {
+            answer(&mut a);
+        }
+        pass(&mut a, 30.0);
+        let s = draw(&a, pics);
+        sound(&s);
+        // The Terminal theme has words in place of pictures.
+        if super::theme::THEMES[a.theme].own == !pics || !pics {
+            assert_eq!(fixed(&s), home, "{w}x{h} step {step}");
+        }
+        for p in 0..2 {
+            assert!(a.rows(p).is_empty() || a.sel[p] < a.rows(p).len());
+        }
+    }
+}
+
+/// A terminal just good enough to replay what the painter sends.
+fn replay(grid: &mut [String], w: usize, bytes: &str) {
+    let (mut x, mut y) = (0usize, 0usize);
+    let mut rest = bytes;
+    while let Some(c) = rest.chars().next() {
+        if let Some(r) = rest.strip_prefix("\x1bP") {
+            rest = r.split_once("\x1b\\").unwrap().1;
+            continue;
+        }
+        if let Some(r) = rest.strip_prefix("\x1b[") {
+            let end = r.find(|c: char| c.is_ascii_alphabetic()).unwrap();
+            let n: Vec<usize> = r[..end].split(';').filter_map(|v| v.parse().ok()).collect();
+            match &r[end..end + 1] {
+                "H" => (y, x) = (n[0] - 1, n[1] - 1),
+                "G" => x = n[0] - 1,
+                _ => {}
+            }
+            rest = &r[end + 1..];
+            continue;
+        }
+        use unicode_segmentation::UnicodeSegmentation;
+        let g = rest.graphemes(true).next().unwrap();
+        let n = width(g).max(1);
+        grid[y * w + x] = g.into();
+        (1..n).for_each(|i| grid[y * w + x + i] = String::new());
+        x += n;
+        rest = &rest[g.len()..];
+        let _ = c;
+    }
+}
+
+#[test]
+fn the_painter_sends_exactly_the_screen() {
+    for (w, h) in [(84, 24), (160, 42)] {
+        let mut a = app();
+        a.resize(w, h);
+        let (mut p, mut pics) = (Painter::default(), Pictures::new((10, 20)));
+        let mut grid = vec![String::new(); w * h];
+        for k in [None, Some(Key::Enter), Some(Key::Down), Some(Key::Char('d')), Some(Key::PageDown), Some(Key::Char('E')), Some(Key::Esc), Some(Key::Char('z')), Some(Key::Char('z')), Some(Key::Char('?'))] {
+            k.into_iter().for_each(|k| a.key(k));
+            answer(&mut a);
+            for ms in [0.0, 120.0, 900.0] {
+                pass(&mut a, ms);
+                let s = draw(&a, true);
+                replay(&mut grid, w, p.paint(&s, &mut pics));
+                for (i, c) in s.cells.iter().enumerate() {
+                    let want = match &c.glyph {
+                        Glyph::Ch(c) => c.to_string(),
+                        Glyph::Joined(t) => t.to_string(),
+                        Glyph::Tail if grid[i] == " " => " ".into(), // under a picture
+                        Glyph::Tail => String::new(),
+                        Glyph::Pic(..) => " ".into(),
+                    };
+                    assert_eq!(grid[i], want, "{k:?} cell {},{}", i % w, i / w);
+                }
+            }
+        }
+        let s = draw(&a, true);
+        assert_eq!(p.paint(&s, &mut pics), "", "an unchanged screen sends nothing");
+    }
+}
+
+#[test]
+fn the_newest_choice_wins() {
+    let mut a = app();
+    a.key(Key::Enter);
+    let first = a.pending.as_ref().unwrap().track.clone();
+    a.key(Key::Down);
+    a.key(Key::Enter);
+    let second = a.pending.as_ref().unwrap().track.clone();
+    assert_ne!(first, second);
+    a.hear(Event::Started(first));
+    assert!(a.now().is_none());
+    a.hear(Event::Started(second.clone()));
+    assert_eq!(a.now(), Some(&second));
+}
+
+#[test]
+fn the_song_goes_on_while_the_next_one_gets_ready() {
+    let mut a = app();
+    a.key(Key::Enter);
+    answer(&mut a);
+    let first = a.now().cloned().unwrap();
+    a.key(Key::Char('n'));
+    assert_eq!(a.now(), Some(&first));
+    assert!(a.sounding());
+    a.key(Key::Esc);
+    assert!(a.pending.is_none() && a.cmds.contains(&Cmd::Cancel));
+    assert!(a.msg.contains("keeps playing"), "{}", a.msg);
+}
+
+#[test]
+fn broken_songs_are_skipped_but_not_for_ever() {
+    let mut a = app();
+    a.key(Key::Enter);
+    answer(&mut a);
+    a.hear(Event::Ended);
+    let mut tries = 0;
+    while let Some(t) = a.pending.as_ref().map(|p| p.track.clone()) {
+        tries += 1;
+        assert!(tries < 10);
+        a.hear(Event::Failed(t, "YouTube no longer has this song.".into(), true));
+    }
+    assert_eq!(tries, 4);
+    assert!(a.bad && a.paused);
+}
+
+#[test]
+fn a_lost_connection_keeps_the_place() {
+    let mut a = app();
+    a.key(Key::Enter);
+    answer(&mut a);
+    a.at = 42.0;
+    let t = a.now().cloned().unwrap();
+    a.hear(Event::Failed(t.clone(), "No connection.".into(), false));
+    assert!(a.bad && !a.sounding());
+    a.key(Key::Char(' '));
+    assert!(a.cmds.contains(&Cmd::Start(t, 42.0)));
+}
+
+#[test]
+fn search_types_asks_once_and_plays_the_first_result() {
+    let mut a = app();
+    keys(&mut a, "/zzz q");
+    assert_eq!(a.text, "zzz q");
+    pass(&mut a, 100.0);
+    assert!(!a.cmds.iter().any(|c| matches!(c, Cmd::Search(..))));
+    a.key(Key::Enter);
+    pass(&mut a, 400.0);
+    let asked: Vec<_> = a.cmds.iter().filter(|c| matches!(c, Cmd::Search(..))).cloned().collect();
+    assert_eq!(asked.len(), 1);
+    answer(&mut a);
+    assert!(a.pending.as_ref().is_some_and(|p| *p.track.id == *"YouTube50"), "{:?}", a.msg);
+}
+
+#[test]
+fn late_answers_to_an_old_search_are_dropped() {
+    let mut a = app();
+    keys(&mut a, "/aaa");
+    pass(&mut a, 400.0);
+    let Some(Cmd::Search(old, _)) = a.cmds.pop() else { panic!() };
+    keys(&mut a, "b");
+    a.hear(Event::Found(old, Service::YouTube, Ok(vec![t(Service::YouTube, 1)])));
+    assert!(a.found[1].songs.is_none());
+}
+
+#[test]
+fn pasted_text_never_runs_commands() {
+    let mut a = app();
+    a.paste("quit now");
+    assert!(!a.quit && a.text == "quit now" && a.mode == Mode::Search, "it becomes a search instead");
+    a.paste("https://music.youtube.com/playlist?list=PLabcdef\n");
+    a.key(Key::Enter);
+    assert!(a.cmds.contains(&Cmd::Load(ListId::YouTube("PLabcdef".into()))));
+    answer(&mut a);
+    assert_eq!(a.library.playlists.len(), 2);
+    assert_eq!(a.mode, Mode::List);
+}
+
+/// Everything asked for since the last call, after this much time.
+fn asked(a: &mut App, ms: f64) -> Vec<Cmd> {
+    pass(a, ms);
+    std::mem::take(&mut a.cmds)
+}
+
+#[test]
+fn links_open_from_anywhere() {
+    for (link, song, list) in [
+        ("https://www.youtube.com/watch?v=NJAv_7lHUIU", true, None),
+        ("youtu.be/NJAv_7lHUIU?si=x", true, None),
+        ("https://www.youtube.com/watch?v=NJAv_7lHUIU&list=RDNJAv_7lHUIU&start_radio=1", true, Some(ListId::YouTube("RDNJAv_7lHUIU".into()))),
+        ("https://open.spotify.com/intl-de/track/2RsAajgo0g7bMCHxwH3Sk0?si=1", true, None),
+        ("https://open.spotify.com/album/2UJcKiJxNryhL050F5Z1Fk?si=1", false, Some(ListId::Spotify("spotify:album:2UJcKiJxNryhL050F5Z1Fk".into()))),
+        ("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M", false, Some(ListId::Spotify("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M".into()))),
+    ] {
+        let mut a = app();
+        a.accounts[0] = Account::In("me".into());
+        a.paste(link);
+        assert!(a.is_link() && a.mode == Mode::Search, "{link}");
+        let c = asked(&mut a, 20.0);
+        assert_eq!(c.iter().any(|c| matches!(c, Cmd::Search(_, t) if t == link)), song, "asked at once: {link}");
+        assert!(!c.iter().any(|c| matches!(c, Cmd::Hint(..))));
+        if song {
+            a.key(Key::Enter); // before the answer
+            assert!(a.pending.is_none());
+            let s = if link.contains("spotify") { Service::Spotify } else { Service::YouTube };
+            let seq = c.iter().find_map(|c| if let Cmd::Search(n, _) = c { Some(*n) } else { None }).unwrap();
+            a.hear(Event::Found(seq, s, Ok(vec![t(s, 5)])));
+            assert!(a.pending.is_some(), "plays when it arrives: {link}");
+        } else {
+            a.key(Key::Enter);
+            assert!(a.cmds.contains(&Cmd::Load(list.unwrap())), "{link}");
+        }
+    }
+    let mut a = app();
+    a.paste("https://example.com/x");
+    assert!(asked(&mut a, 900.0).iter().all(|c| !matches!(c, Cmd::Search(..))));
+}
+
+#[test]
+fn quick_answers_come_first_and_stay_in_place() {
+    let mut a = app();
+    keys(&mut a, "/zz");
+    let seq = asked(&mut a, 100.0).into_iter().find_map(|c| if let Cmd::Hint(n, _) = c { Some(n) } else { None }).expect("asked soon after typing");
+    let quick = |i: usize| Track { secs: 0, ..t(Service::YouTube, i) };
+    a.hear(Event::Hint(seq, vec![quick(4), quick(2)]));
+    assert!(asked(&mut a, 210.0).iter().any(|c| matches!(c, Cmd::Search(..))));
+    assert!(a.cmds.is_empty());
+    a.hear(Event::Found(seq, Service::YouTube, Ok((1..5).map(|i| t(Service::YouTube, i)).collect())));
+    let Some(Ok(v)) = &a.found[1].songs else { panic!() };
+    assert_eq!(v.iter().map(|t| &*t.id).collect::<Vec<_>>(), ["YouTube4", "YouTube2", "YouTube1", "YouTube3"]);
+    assert!(v.iter().all(|t| t.secs > 0), "lengths are filled in");
+    // A quick answer that comes late changes nothing.
+    a.hear(Event::Hint(seq, vec![quick(9)]));
+    assert_eq!(a.found[1].songs.as_ref().unwrap().as_ref().unwrap().len(), 4);
+}
+
+#[test]
+fn the_song_under_the_cursor_gets_ready() {
+    let mut a = app();
+    keys(&mut a, "/zz");
+    let seq = asked(&mut a, 100.0).into_iter().find_map(|c| if let Cmd::Hint(n, _) = c { Some(n) } else { None }).unwrap();
+    a.hear(Event::Hint(seq, (50..55).map(|i| t(Service::YouTube, i)).collect()));
+    let ready = |c: Vec<Cmd>| c.into_iter().filter_map(|c| if let Cmd::Prepare(t) = c { Some(t.id.to_string()) } else { None }).collect::<Vec<_>>();
+    assert!(ready(asked(&mut a, 20.0)).is_empty());
+    assert_eq!(ready(asked(&mut a, 220.0)), ["YouTube50"]);
+    // Only where the cursor stops, not on the way.
+    for _ in 0..3 {
+        a.key(Key::Down);
+        assert!(ready(asked(&mut a, 80.0)).is_empty());
+    }
+    assert_eq!(ready(asked(&mut a, 220.0)), ["YouTube53"]);
+    assert!(ready(asked(&mut a, 900.0)).is_empty(), "once is enough");
+}
+
+#[test]
+fn equalizer_lines_change_undo_and_click() {
+    let mut a = app();
+    a.key(Key::Char('E'));
+    (0..2).for_each(|_| a.key(Key::Down));
+    (0..3).for_each(|_| a.key(Key::Right));
+    assert_eq!((a.set.equalizer.gain[0], a.set.equalizer.on), (3.0, true));
+    assert_eq!(a.set.equalizer.preset, "My settings");
+    let band = a.rows(1).iter().position(|r| matches!(r, Row::Eq(EqRow::Band(4)))).unwrap();
+    a.click(Act::Slide(band), 0.5);
+    assert_eq!(a.set.equalizer.gain[4], 0.0);
+    a.click(Act::Slide(band), 1.0);
+    assert_eq!(a.set.equalizer.gain[4], 12.0);
+    let before = a.set.equalizer.clone();
+    a.key(Key::End);
+    a.key(Key::Enter);
+    assert_eq!(a.set.equalizer.gain, [0.0; 10]);
+    a.key(Key::Char('u'));
+    assert_eq!(a.set.equalizer, before);
+}
+
+#[test]
+fn the_queue_cursor_stays_on_its_song() {
+    let mut a = app();
+    a.key(Key::Enter);
+    answer(&mut a);
+    a.key(Key::Char('a'));
+    a.key(Key::Down);
+    a.key(Key::Char('a'));
+    a.key(Key::Char('1'));
+    a.key(Key::Home);
+    a.key(Key::Down);
+    let id = |a: &App| match &a.rows(0)[a.sel[0]] {
+        Row::Song(t, From::Added(_)) => t.id.clone(),
+        _ => panic!("not on an added song"),
+    };
+    let was = id(&a);
+    a.key(Key::Char('K'));
+    assert_eq!(id(&a), was);
+    a.hear(Event::Ended);
+    answer(&mut a);
+}
+
+#[test]
+fn the_restored_session_waits_for_you() {
+    let mut a = app();
+    a.key(Key::Enter);
+    answer(&mut a);
+    a.at = 30.0;
+    let s = a.session();
+    let s = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    let mut b = app();
+    b.restore(s);
+    assert_eq!(b.now(), a.now());
+    assert!(!b.sounding() && b.at == 30.0);
+    b.key(Key::Char(' '));
+    assert!(b.cmds.iter().any(|c| matches!(c, Cmd::Start(_, at) if *at == 30.0)));
+}
+
+#[test]
+fn quiet_screens_do_not_redraw() {
+    let mut a = app();
+    (0..200).for_each(|_| pass(&mut a, 50.0));
+    assert_eq!(a.rate(), 0);
+    a.key(Key::Enter);
+    answer(&mut a);
+    pass(&mut a, 30.0);
+    assert_eq!(a.rate(), 30);
+}
+
+#[test]
+fn the_progress_line_grows_dot_by_dot() {
+    let mut a = app();
+    a.resize(120, 30);
+    a.key(Key::Enter);
+    answer(&mut a);
+    let secs = a.now().unwrap().secs as f64;
+    let played = |a: &App| draw(a, true).cells.iter().filter_map(|c| if let Glyph::Pic(Pic::Line(n, _), ..) = c.glyph { Some(n as usize) } else { None }).sum::<usize>();
+    let mut before = 0;
+    for dot in 0..=1200 {
+        a.shown = secs * dot as f64 / 1200.0;
+        let n = played(&a);
+        assert!(n == dot && n - before <= 1, "{dot}: {n}");
+        before = n;
+    }
+}
+
+/// Look at the screen: cargo test show -- --ignored --nocapture
+/// Choose the row with this text in the middle pane.
+fn choose(a: &mut App, text: &str) {
+    a.click(Act::Focus(1), 0.0);
+    let at = a.rows(1).iter().position(|r| match r {
+        Row::Do(_, t, _) => t.starts_with(text),
+        Row::Sur(SurRow::Kind(k)) => crate::spatial::KINDS[*k].1 == text,
+        Row::Sur(r) => format!("{r:?}") == text,
+        _ => false,
+    });
+    a.sel[1] = at.unwrap_or_else(|| panic!("no row {text}"));
+    a.fix(1);
+}
+
+#[test]
+fn a_playlist_from_both_services_is_made_changed_and_undone() {
+    let mut a = app();
+    a.resize(160, 42);
+    a.key(Key::Enter);
+    answer(&mut a);
+    // The first song goes into a new playlist, the second into the same one.
+    keys(&mut a, "gg");
+    keys(&mut a, "o");
+    choose(&mut a, "New playlist");
+    a.key(Key::Enter);
+    keys(&mut a, "qS mix");
+    a.key(Key::Enter);
+    assert_eq!((a.own.all.len(), &*a.own.all[0].name, a.own.all[0].tracks.len()), (1, "qS mix", 1));
+    assert!(a.cmds.contains(&Cmd::SaveLists));
+    a.key(Key::Down);
+    keys(&mut a, "o");
+    choose(&mut a, "qS mix");
+    a.key(Key::Enter);
+    let both = a.own.all[0].tracks.clone();
+    assert!(both.len() == 2 && both[0].service != both[1].service);
+    // Open it, move a song, take one out, and bring it back.
+    let i = a.shelves.iter().position(|f| f.name == "qS mix").unwrap();
+    open(&mut a, i);
+    keys(&mut a, "gJ");
+    assert_eq!(a.own.all[0].tracks[1], both[0]);
+    keys(&mut a, "x");
+    assert_eq!(a.own.all[0].tracks.len(), 1);
+    assert_eq!(a.list.tracks.len(), 1);
+    keys(&mut a, "u");
+    assert_eq!(a.own.all[0].tracks.len(), 2);
+    // Files, and the other service.
+    a.cmds.clear();
+    keys(&mut a, "O");
+    choose(&mut a, "Table");
+    a.key(Key::Enter);
+    choose(&mut a, "Make a copy with every song from YouTube");
+    a.key(Key::Enter);
+    assert!(matches!(&a.cmds[..], [Cmd::Export(p, crate::playlist::Format::Csv), Cmd::Carry(q, Service::YouTube)] if p.tracks.len() == 2 && q.name == "qS mix"));
+    choose(&mut a, "Stop this");
+    a.key(Key::Enter);
+    assert!(a.work.is_none() && a.cmds.contains(&Cmd::StopWork));
+    // Delete, and undo that too.
+    choose(&mut a, "Delete");
+    a.key(Key::Enter);
+    assert!(a.own.all.is_empty() && a.shelves.iter().all(|f| f.name != "qS mix"));
+    keys(&mut a, "u");
+    assert_eq!(a.own.all[0].tracks.len(), 2);
+}
+
+#[test]
+fn saving_to_an_account_asks_for_the_link_first() {
+    let mut a = app();
+    a.resize(160, 42);
+    a.key(Key::Enter);
+    answer(&mut a);
+    a.cmds.clear();
+    a.hear(Event::Account(Service::Spotify, Account::In(String::new())));
+    a.cmds.clear();
+    keys(&mut a, "O");
+    choose(&mut a, "Save it to my YouTube");
+    a.key(Key::Enter);
+    assert_eq!(a.mode, Mode::Link(Service::YouTube));
+    choose(&mut a, "Enter the Client ID");
+    a.key(Key::Enter);
+    a.paste("not an id");
+    a.key(Key::Enter);
+    assert!(a.bad && !a.cmds.iter().any(|c| matches!(c, Cmd::Link(..))));
+    choose(&mut a, "Enter the Client ID");
+    a.key(Key::Enter);
+    a.paste("123456789012-abcdefghijklmnopqrstuvwxyz012345.apps.googleusercontent.com");
+    a.key(Key::Enter);
+    a.paste("GOCSPX-secret");
+    // The secret is not readable on the screen.
+    assert!(!(0..42).any(|y| draw(&a, true).row(y).contains("GOCSPX")));
+    a.key(Key::Enter);
+    assert!(a.cmds.iter().any(|c| matches!(c, Cmd::Link(Service::YouTube, _))), "{}", a.msg);
+    a.hear(Event::Linked(Service::YouTube, Ok(())));
+    a.key(Key::Esc);
+    choose(&mut a, "Save it to my YouTube");
+    a.key(Key::Enter);
+    assert!(a.cmds.iter().any(|c| matches!(c, Cmd::Upload(_, Service::YouTube))));
+}
+
+#[test]
+fn sounds_are_placed_with_keys_and_mouse() {
+    use crate::spatial::Kind;
+    let mut a = app();
+    a.resize(160, 42);
+    keys(&mut a, "S");
+    choose(&mut a, "8D");
+    a.key(Key::Enter);
+    assert_eq!(a.set.surround.kind, Kind::EightD);
+    assert!(a.cmds.contains(&Cmd::Surround));
+    choose(&mut a, "Map");
+    a.key(Key::Enter);
+    let was = a.set.surround.spots[0];
+    a.key(Key::Left);
+    a.key(Key::Up);
+    let now = a.set.surround.spots[0];
+    assert!((was.x - 0.1 - now.x).abs() < 1e-4 && now.y >= was.y && a.set.surround.kind == Kind::Room);
+    a.key(Key::Enter);
+    // The mouse takes the nearest sound and brings it along.
+    let s = draw(&a, true);
+    let h = s.hits.iter().filter(|h| matches!(h.act, Act::Map(..))).map(|h| (h.act, h.y)).collect::<Vec<_>>();
+    assert_eq!(h.len(), MAP);
+    let near = crate::spatial::places(&a.set.surround, a.room_clock)[3];
+    let line = (((1.0 - near.1) / 2.0 * MAP as f32) as usize).min(MAP - 1);
+    a.click(h[line].0, (near.0 + 1.0) / 2.0);
+    a.click(h[MAP - 1].0, 1.0);
+    let bass = a.set.surround.spots[a.spot];
+    assert!(a.spot == 3 && bass.x > 0.95 && bass.y < -0.8, "{} {bass:?}", a.spot);
+}
+
+#[test]
+fn media_buttons_mean_what_they_say_while_a_song_loads() {
+    let mut a = app();
+    a.resize(120, 30);
+    a.key(Key::Enter);
+    answer(&mut a);
+    a.media_key('n');
+    assert!(a.pending.is_some() && a.sounding());
+    // Pause twice: the old song stops, and the new one doesn't start by itself.
+    a.set_playing(false);
+    a.set_playing(false);
+    assert!(a.paused && a.pending.as_ref().unwrap().hold && !a.means_to_play());
+    a.set_playing(true);
+    a.set_playing(true);
+    assert!(!a.pending.as_ref().unwrap().hold && a.means_to_play());
+    answer(&mut a);
+    assert!(a.sounding());
+    a.set_playing(true);
+    assert!(a.sounding());
+    a.set_playing(false);
+    assert!(a.paused);
+}
+
+/// An app with the playlist "Old" of three songs open, and playing nothing.
+fn with_list() -> (App, u64) {
+    let mut a = app();
+    a.resize(160, 42);
+    let id = a.own.create("Old");
+    (0..3).for_each(|i| assert!(a.own.add(id, &t(Service::YouTube, i))));
+    a.show_own();
+    open(&mut a, 1);
+    answer(&mut a);
+    assert_eq!(a.list.tracks.len(), 3);
+    (a, id)
+}
+
+#[test]
+fn undo_keeps_playlists_made_since() {
+    let (mut a, id) = with_list();
+    keys(&mut a, "x");
+    a.hear(Event::NewList("Imported".into(), vec![t(Service::YouTube, 9)], 0));
+    keys(&mut a, "u");
+    assert_eq!(a.own.all.len(), 2);
+    assert_eq!(a.own.get(id).unwrap().tracks.len(), 3);
+    assert_eq!(a.own.get(id).unwrap().tracks[0], t(Service::YouTube, 0));
+}
+
+#[test]
+fn a_finished_import_does_not_end_typing() {
+    let (mut a, _) = with_list();
+    keys(&mut a, "/ab");
+    a.hear(Event::NewList("Imported".into(), (0..5).map(|i| t(Service::YouTube, i)).collect(), 0));
+    keys(&mut a, "xx");
+    assert_eq!(a.text, "abxx");
+    assert_eq!(a.own.all[1].tracks.len(), 5);
+}
+
+#[test]
+fn a_song_that_was_not_put_anywhere_is_forgotten() {
+    let (mut a, _) = with_list();
+    keys(&mut a, "o");
+    a.key(Key::Esc);
+    a.show_page(Page::Playlists);
+    choose(&mut a, "New playlist");
+    a.key(Key::Enter);
+    keys(&mut a, "New");
+    a.key(Key::Enter);
+    assert!(a.own.all.iter().find(|p| p.name == "New").unwrap().tracks.is_empty());
+}
+
+#[test]
+fn music_goes_on_when_the_chosen_song_never_comes() {
+    for cancel in [true, false] {
+        let (mut a, _) = with_list();
+        a.key(Key::Enter);
+        answer(&mut a);
+        keys(&mut a, "jj");
+        a.key(Key::Enter);
+        let chosen = a.pending.as_ref().unwrap().track.clone();
+        a.hear(Event::Ended);
+        a.cmds.clear();
+        if cancel { a.key(Key::Esc) } else { a.hear(Event::Failed(chosen, "No connection.".into(), false)) }
+        assert!(a.cmds.iter().any(|c| matches!(c, Cmd::Start(n, _) if *n == t(Service::YouTube, 1))), "cancel {cancel}");
+    }
+}
+
+#[test]
+fn a_cancelled_next_song_can_be_played_again() {
+    for twice in [false, true] {
+        let (mut a, _) = with_list();
+        a.key(Key::Enter);
+        answer(&mut a);
+        if twice {
+            keys(&mut a, "jj");
+            a.key(Key::Enter);
+        }
+        a.hear(Event::Ended);
+        a.key(Key::Esc);
+        if twice {
+            a.key(Key::Esc);
+        }
+        assert!(a.pending.is_none() && a.paused, "twice {twice}: {}", a.msg);
+        assert!(!a.msg.contains("keeps playing"));
+        a.cmds.clear();
+        keys(&mut a, " ");
+        assert!(a.cmds.iter().any(|c| matches!(c, Cmd::Start(..))));
+    }
+}
+
+#[test]
+fn stop_after_this_song_counts_when_the_chosen_one_is_cancelled() {
+    let (mut a, _) = with_list();
+    a.key(Key::Enter);
+    answer(&mut a);
+    keys(&mut a, "jjT");
+    a.key(Key::Enter);
+    a.hear(Event::Ended);
+    a.key(Key::Esc);
+    assert!(a.pending.is_none() && a.paused);
+}
+
+#[test]
+fn the_cursor_stays_on_its_list_when_others_arrive() {
+    let mut a = app();
+    a.resize(160, 42);
+    let yt = vec![(ListId::YouTube("PLa".into()), "A".into()), (ListId::YouTube("PLb".into()), "B".into())];
+    a.hear(Event::Shelves(Service::YouTube, Ok(yt)));
+    a.show_page(Page::Playlists);
+    let on = |a: &App| match a.rows(1)[a.sel[1]] { Row::Shelf(i) => a.shelves[i].name.clone(), _ => String::new() };
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Shelf(i) if a.shelves[*i].name == "B")).unwrap();
+    a.hear(Event::Shelves(Service::Spotify, Ok((0..3).map(|i| (ListId::Spotify(format!("spotify:playlist:{i}")), format!("S{i}"))).collect())));
+    assert_eq!(on(&a), "B");
+}
+
+#[test]
+fn lists_with_the_same_name_are_not_mixed_up() {
+    let (mut a, id) = with_list();
+    a.key(Key::Enter);
+    answer(&mut a);
+    a.hear(Event::Shelves(Service::Spotify, Ok(vec![(ListId::Spotify("spotify:playlist:x".into()), "Old".into())])));
+    let i = a.shelves.iter().position(|f| matches!(f.id, ListId::Spotify(_))).unwrap();
+    a.cmds.clear();
+    open(&mut a, i);
+    assert!(a.list.tracks.is_empty() && a.cmds.iter().any(|c| matches!(c, Cmd::Load(_))));
+    // The list that plays has lost its first song since; what is shown is what is in it now.
+    a.own.drop_song(id, 1);
+    a.show_own();
+    keys(&mut a, "w");
+    assert_eq!(a.list.tracks.len(), 2);
+    a.key(Key::Down);
+    keys(&mut a, "x");
+    assert_eq!(a.own.get(id).unwrap().tracks, [t(Service::YouTube, 0)]);
+}
+
+#[test]
+fn the_whole_map_is_seen_when_it_is_chosen() {
+    let mut a = app();
+    a.resize(120, 30);
+    keys(&mut a, "S");
+    choose(&mut a, "Map");
+    (0..30).for_each(|_| pass(&mut a, 30.0));
+    let n = draw(&a, true).hits.iter().filter(|h| matches!(h.act, Act::Map(..))).count();
+    assert_eq!(n, MAP);
+}
+
+#[test]
+fn the_sleep_timer_stops_after_the_song() {
+    let mut a = app();
+    a.resize(120, 30);
+    a.key(Key::Enter);
+    answer(&mut a);
+    keys(&mut a, "T");
+    a.hear(Event::Ended);
+    assert!(a.paused && !a.cmds.iter().any(|c| matches!(c, Cmd::Start(..))));
+}
+
+#[test]
+#[ignore]
+fn show() {
+    for (w, h) in [(120, 30), (160, 42)] {
+        let mut a = app();
+        a.resize(w, h);
+        a.key(Key::Enter);
+        answer(&mut a);
+        a.key(Key::Down);
+        a.key(Key::Char('a'));
+        a.hear(Event::Say(String::new(), false));
+        (0..60).for_each(|_| pass(&mut a, 30.0));
+        for k in ["", "H", "]", "]", "]", "]", "]", "L"] {
+            keys(&mut a, k);
+            if k == "]" && a.mode == Mode::Page(Page::Playlists) {
+                a.open_list(0);
+                a.cmds.clear();
+                (0..3).for_each(|_| keys(&mut a, "jd"));
+                a.show_page(Page::Playlists);
+            }
+            answer(&mut a);
+            a.at = 31.0;
+            (0..60).for_each(|_| pass(&mut a, 30.0));
+            let s = draw(&a, true);
+            (0..h).for_each(|y| println!("{}", s.row(y)));
+        }
+    }
+    let _ = Arc::new(0);
+}
+
+#[test]
+fn a_song_that_was_all_but_over_starts_again() {
+    for (at, want) in [(100.0, 100.0), (238.5, 0.0)] {
+        let mut a = app();
+        let mut song = t(Service::YouTube, 1);
+        song.secs = 240;
+        let s = crate::store::Session { now: Some(song), at, ..Default::default() };
+        a.restore(s);
+        assert_eq!(a.at, want);
+        assert!(a.cmds.iter().any(|c| matches!(c, Cmd::Warm)));
+    }
+}
+
+/// Play the first songs of a list, with a next one that is ready.
+fn playing() -> App {
+    let (mut a, _) = with_list();
+    a.key(Key::Enter);
+    answer(&mut a);
+    a.cmds.clear();
+    a
+}
+
+#[test]
+fn a_song_is_dragged_into_the_queue_and_moved_there() {
+    let mut a = app();
+    a.resize(160, 42);
+    let row = |a: &App, p: usize, n: usize| {
+        let s = draw(a, true);
+        let h = s.hits.iter().filter(|h| matches!(h.act, Act::Pick(q, _) if q == p)).nth(n).unwrap();
+        let Act::Pick(_, i) = h.act else { panic!() };
+        (i, h.x + 9, h.y)
+    };
+    // Two songs from the middle, dropped anywhere on the left.
+    for n in [2, 5] {
+        let (i, x, y) = row(&a, 1, n);
+        a.grab(1, i, x, y);
+        a.carry_to(x + 1, y, Some((1, i)));
+        assert!(a.carry.as_ref().unwrap().over.is_none());
+        a.carry_to(5, 12, None);
+        let n = a.queue.added.len();
+        assert_eq!(a.carry.as_ref().unwrap().over, Some(Target::Queue(n)));
+        a.let_go();
+    }
+    let ids = |a: &App| a.queue.added.iter().map(|e| e.track.id.to_string()).collect::<Vec<_>>();
+    let was = ids(&a);
+    assert_eq!(was.len(), 2);
+    // The second one goes before the first.
+    let (i, x, y) = row(&a, 0, 1);
+    let (j, _, to) = row(&a, 0, 0);
+    a.grab(0, i, x, y);
+    a.carry_to(x, to, Some((0, j)));
+    a.let_go();
+    assert_eq!(ids(&a), [was[1].clone(), was[0].clone()]);
+    // A click without moving does nothing of this, and neither does letting go elsewhere.
+    a.grab(0, i, x, y);
+    a.let_go();
+    a.grab(0, i, x, y);
+    a.carry_to(x, 41, None);
+    a.let_go();
+    assert_eq!(ids(&a), [was[1].clone(), was[0].clone()]);
+}
+
+#[test]
+fn a_song_is_dropped_on_a_playlist() {
+    let (mut a, id) = with_list();
+    a.hear(Event::Explore(None, Ok(fresh())));
+    a.show_page(Page::Home);
+    let at = |a: &App, f: &dyn Fn(&Row) -> bool| a.rows(1).iter().position(f).unwrap();
+    let song = at(&a, &|r| matches!(r, Row::Song(_, From::Shelf(..))));
+    let list = at(&a, &|r| matches!(r, Row::Shelf(1)));
+    a.grab(1, song, 60, 20);
+    a.carry_to(60, 10, Some((1, list)));
+    assert_eq!(a.carry.as_ref().unwrap().over, Some(Target::Own(id)));
+    a.let_go();
+    assert_eq!(a.own.get(id).unwrap().tracks.len(), 4);
+}
+
+#[test]
+fn files_dropped_on_the_window_are_opened() {
+    let dropped = |s: &str| {
+        let mut a = app();
+        a.paste(s);
+        a.cmds.iter().find_map(|c| if let Cmd::Dropped(v) = c { Some(v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()) } else { None })
+    };
+    assert_eq!(dropped("D:\\My Music\\a song.mp3").unwrap(), ["D:\\My Music\\a song.mp3"]);
+    assert_eq!(dropped("\"D:\\My Music\" C:\\b.flac").unwrap(), ["D:\\My Music", "C:\\b.flac"]);
+    // What can't be opened tells nobody else about this PC.
+    for s in ["sic\\a.mp3 C:\\Users\\me\\b.mp3", "\\\\server\\share\\a.mp3"] {
+        let mut a = app();
+        a.paste(s);
+        assert!(!asked(&mut a, 1000.0).iter().any(|c| matches!(c, Cmd::Hint(..) | Cmd::Search(..))) && a.text.is_empty(), "{s}");
+    }
+    for other in ["\\\\server\\share\\a.mp3", "D: my song", "https://youtu.be/NJAv_7lHUIU", "a D:\\b.mp3"] {
+        assert!(dropped(other).is_none(), "{other}");
+    }
+    let mut a = app();
+    a.hear(Event::Bring("Folder".into(), (0..3).map(|i| t(Service::Local, i)).collect(), true));
+    answer(&mut a);
+    assert!(a.sounding() && a.queue.upcoming().count() == 2);
+    a.hear(Event::Bring("More".into(), vec![t(Service::Local, 8)], false));
+    assert_eq!(a.queue.added.len(), 1);
+}
+
+#[test]
+fn songs_are_saved_once_and_spotify_songs_from_youtube() {
+    let mut a = app();
+    a.resize(160, 42);
+    keys(&mut a, "O");
+    choose(&mut a, "Save every song");
+    a.key(Key::Enter);
+    let n = a.cmds.iter().filter(|c| matches!(c, Cmd::Download(..))).count();
+    assert_eq!(n, 26);
+    assert!(matches!(a.cmds.iter().find(|c| matches!(c, Cmd::Versions(..))), Some(Cmd::Versions(v, _)) if v.len() == 14 && v.iter().all(|t| t.service == Service::Spotify)));
+    a.cmds.clear();
+    let first = a.items[0].clone();
+    a.hear(Event::Download(first.n, State::Done(std::env::current_exe().unwrap())));
+    assert_eq!(a.downloads[0].0, first.track);
+    assert!(a.cmds.contains(&Cmd::SaveDownloads));
+    // Stop one; what it still says afterwards changes nothing.
+    a.show_page(Page::Pc);
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Save(1))).unwrap();
+    keys(&mut a, "x");
+    let n = a.items[1].n;
+    assert!(a.cmds.contains(&Cmd::StopDownload(n)));
+    a.hear(Event::Download(n, State::Running { done: 1, all: 2 }));
+    assert_eq!(a.items[1].state, State::Stopped);
+    // Enter tries it again.
+    let song = a.items[1].track.clone();
+    a.cmds.clear();
+    a.key(Key::Enter);
+    assert!(matches!(&a.cmds[..], [Cmd::Download(_, t, list)] if *t == song && list == "Saved songs"), "{:?}", a.cmds);
+    // The one that is here isn't saved again.
+    a.open_list(0);
+    a.cmds.clear();
+    a.sel[1] = a.list.tracks.iter().position(|t| *t == first.track).unwrap();
+    keys(&mut a, "d");
+    assert!(a.cmds.is_empty() && a.msg.contains("already"), "{}", a.msg);
+    // Unless its file is gone.
+    a.downloads[0].1 = "D:\\no such folder\\a.m4a".into();
+    keys(&mut a, "d");
+    assert!(a.cmds.iter().any(|c| matches!(c, Cmd::Download(..))));
+}
+
+#[test]
+fn a_missing_file_is_passed_over_and_can_be_tried_again() {
+    let mut a = app();
+    let v: Vec<Track> = (0..3).map(|i| t(Service::Local, i)).collect();
+    a.hear(Event::Bring("Folder".into(), v.clone(), true));
+    answer(&mut a);
+    a.hear(Event::Ended);
+    a.hear(Event::Failed(v[1].clone(), "gone".into(), true));
+    answer(&mut a);
+    assert_eq!(a.now(), Some(&v[2]), "the next one plays");
+    let pick = a.queue.pick_single(&v[1]);
+    a.cmds.clear();
+    a.play(pick);
+    assert!(a.cmds.contains(&Cmd::Start(v[1].clone(), 0.0)));
+}
+
+#[test]
+fn stop_after_this_song_holds_when_its_ending_is_skipped() {
+    let mut a = playing();
+    let now = a.now().cloned().unwrap();
+    keys(&mut a, "T");
+    a.hear(Event::Parts(now.clone(), vec![Part { from: 50.0, to: now.secs as f32 }]));
+    a.at = 51.0;
+    let c = asked(&mut a, 10.0);
+    assert!(c.contains(&Cmd::Pause(true)) && !c.iter().any(|c| matches!(c, Cmd::Start(..))), "{c:?}");
+    assert!(a.paused && a.now() == Some(&now));
+}
+
+#[test]
+fn spotify_songs_are_not_cut_short_by_the_smooth_change() {
+    for premium in [true, false] {
+        let mut a = playing();
+        a.set.fade = 5;
+        a.accounts[0] = if premium { Account::In("x".into()) } else { Account::Out };
+        let v: Vec<Track> = (200..203).map(|n| t(Service::Spotify, n)).collect();
+        a.hear(Event::Bring("Spotify".into(), v.clone(), true));
+        answer(&mut a);
+        assert_eq!(a.now(), Some(&v[0]));
+        a.at = v[0].secs as f64 - 20.0;
+        asked(&mut a, 30.0);
+        a.hear(Event::Prepared(v[1].clone()));
+        a.at = v[0].secs as f64 - 4.0;
+        assert_eq!(asked(&mut a, 30.0).iter().any(|c| matches!(c, Cmd::Fade(_))), !premium);
+    }
+}
+
+#[test]
+fn a_song_fades_into_the_next_when_that_is_ready() {
+    let mut a = playing();
+    a.set.fade = 5;
+    let secs = a.now().unwrap().secs as f64;
+    let second = a.next_up().unwrap().track;
+    a.at = secs - 20.0;
+    assert!(asked(&mut a, 30.0).contains(&Cmd::Prepare(second.clone())));
+    // Not ready: the song is played to its end.
+    a.at = secs - 4.0;
+    assert!(!asked(&mut a, 30.0).iter().any(|c| matches!(c, Cmd::Fade(_))));
+    a.hear(Event::Prepared(second.clone()));
+    let c = asked(&mut a, 30.0);
+    let (f, s) = (c.iter().position(|c| matches!(c, Cmd::Fade(s) if (3.0..5.0).contains(s))), c.iter().position(|c| *c == Cmd::Start(second.clone(), 0.0)));
+    assert!(f.is_some() && f < s, "{c:?}");
+    a.hear(Event::Started(second.clone()));
+    assert_eq!((a.now(), a.at), (Some(&second), 0.0));
+}
+
+#[test]
+fn similar_songs_follow_at_the_end_of_the_queue() {
+    for late in [false, true] {
+        let mut a = playing();
+        keys(&mut a, "nn");
+        answer(&mut a);
+        while a.next_up().is_some() {
+            keys(&mut a, "n");
+            answer(&mut a);
+        }
+        let last = a.now().cloned().unwrap();
+        a.cmds.clear();
+        a.at = last.secs as f64 - 20.0;
+        assert!(asked(&mut a, 30.0).contains(&Cmd::Similar(last.clone())));
+        assert!(!asked(&mut a, 30.0).iter().any(|c| matches!(c, Cmd::Similar(_))), "asked once");
+        let more = Event::Similar(last.clone(), Ok(vec![last.clone(), t(Service::YouTube, 90)]));
+        if late {
+            a.hear(Event::Ended);
+            assert!(a.pending.is_none());
+            a.hear(more);
+        } else {
+            a.hear(more);
+            a.hear(Event::Ended);
+        }
+        assert_eq!(a.pending.as_ref().map(|p| &*p.track.id), Some("YouTube90"), "late {late}");
+    }
+}
+
+#[test]
+fn a_pause_holds_while_similar_songs_are_looked_for() {
+    for how in 0..4 {
+        let mut a = playing();
+        a.resize(160, 42);
+        while a.next_up().is_some() {
+            keys(&mut a, "n");
+            answer(&mut a);
+        }
+        let last = a.now().cloned().unwrap();
+        a.cmds.clear();
+        a.hear(Event::Ended);
+        assert!(a.cmds.contains(&Cmd::Similar(last.clone())), "asked for at the end at the latest");
+        if how == 0 {
+            a.set_playing(false);
+        } else if how == 1 {
+            keys(&mut a, "TT");
+            pass(&mut a, 16.0 * 60_000.0);
+        }
+        a.cmds.clear();
+        let r = if how == 3 { Err("no".into()) } else { Ok(vec![t(Service::YouTube, 90)]) };
+        a.hear(Event::Similar(last, r));
+        assert_eq!(a.cmds.iter().any(|c| matches!(c, Cmd::Start(..))), how == 2, "{how}");
+        assert!(how != 3 || a.msg.contains("finished"), "{}", a.msg);
+    }
+}
+
+#[test]
+fn talking_is_skipped_once() {
+    let mut a = playing();
+    let now = a.now().cloned().unwrap();
+    a.hear(Event::Parts(now.clone(), vec![Part { from: 10.0, to: 20.0 }, Part { from: 50.0, to: now.secs as f32 }]));
+    a.at = 12.0;
+    assert!(asked(&mut a, 10.0).contains(&Cmd::Seek(20.0)));
+    a.at = 12.0;
+    assert!(!asked(&mut a, 10.0).iter().any(|c| matches!(c, Cmd::Seek(_))), "who goes back wants to hear it");
+    a.at = 51.0;
+    assert!(asked(&mut a, 10.0).iter().any(|c| matches!(c, Cmd::Start(..))), "talking up to the end means the next song");
+}
+
+#[test]
+fn lyrics_follow_the_song_and_lead_back_to_it() {
+    let mut a = playing();
+    let now = a.now().cloned().unwrap();
+    let l = Lyrics::Timed((0..40).map(|i| Line { at: i as f32 * 3.0, text: format!("line {i}") }).collect());
+    a.hear(Event::Lyrics(t(Service::YouTube, 77), Ok(Lyrics::Instrumental)));
+    assert_ne!(a.lyrics, Some(Lyrics::Instrumental), "the lyrics of another song");
+    a.hear(Event::Lyrics(now, Ok(l)));
+    a.at = 45.5;
+    (0..80).for_each(|_| pass(&mut a, 30.0));
+    assert_eq!(a.lit(), Some(15));
+    assert!((0..42).any(|y| draw(&a, true).row(y).contains("line 15")));
+    // Scrolled by hand it stays, and after a while it follows again.
+    a.key(Key::Char('3'));
+    (0..20).for_each(|_| a.key(Key::Up));
+    pass(&mut a, 1000.0);
+    assert_eq!(a.off[2], 0);
+    pass(&mut a, 5000.0);
+    assert!(a.off[2] > 0);
+    a.click(Act::Line(10), 0.0);
+    assert!(a.cmds.contains(&Cmd::Seek(30.0)));
+}
+
+#[test]
+fn played_songs_are_counted_once_they_were_heard() {
+    let mut a = playing();
+    a.clock = 1_800_000_000;
+    let now = a.now().cloned().unwrap();
+    let heard = |a: &App| a.history.recent(5);
+    (0..5).for_each(|_| pass(&mut a, 1000.0));
+    assert!(heard(&a).is_empty());
+    (0..40).for_each(|_| pass(&mut a, 1000.0));
+    assert_eq!(heard(&a), [now.clone()]);
+    assert_eq!(a.cmds.iter().filter(|c| **c == Cmd::SaveHistory).count(), 1);
+    a.show_page(Page::Played);
+    assert!(a.rows(1).iter().any(|r| matches!(r, Row::Song(t, From::Recent(0)) if **t == now)));
+}
+
+#[test]
+fn escape_goes_back_page_by_page() {
+    let mut a = app();
+    a.resize(160, 42);
+    a.show_page(Page::Explore);
+    answer(&mut a);
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Open(..))).unwrap();
+    let was = a.sel[1];
+    a.key(Key::Enter);
+    assert!(a.mode == Mode::List && a.cmds.iter().any(|c| matches!(c, Cmd::Load(ListId::YouTube(_)))));
+    answer(&mut a);
+    assert_eq!(a.library.playlists.len(), 1, "only looked at, not kept");
+    a.key(Key::Esc);
+    assert_eq!((a.mode, a.sel[1]), (Mode::Page(Page::Explore), was));
+    choose(&mut a, "Mood 3");
+    a.key(Key::Enter);
+    answer(&mut a);
+    a.key(Key::Esc);
+    assert!(a.rows(1).iter().any(|r| matches!(r, Row::Do(Job::Mood(3), ..))));
+    a.key(Key::Esc);
+    assert_eq!(a.mode, Mode::Page(Page::Home));
+}
+
+#[test]
+fn settings_change_with_the_arrows() {
+    let mut a = app();
+    a.resize(160, 42);
+    a.show_page(Page::Settings);
+    let on = |a: &mut App, s: SetRow| a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Set(x) if *x == s)).unwrap();
+    on(&mut a, SetRow::Fade);
+    (0..20).for_each(|_| a.key(Key::Right));
+    assert_eq!(a.set.fade, 12);
+    a.key(Key::Left);
+    assert_eq!((a.set.fade, a.focus), (11, 1));
+    on(&mut a, SetRow::Name);
+    a.key(Key::Enter);
+    a.key(Key::Ctrl('u'));
+    a.paste("no title");
+    a.key(Key::Enter);
+    assert!(a.bad && a.set.saving.name.contains("{title}"));
+    assert!(a.cmds.contains(&Cmd::Save));
+}

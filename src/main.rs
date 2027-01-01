@@ -1,0 +1,1233 @@
+//! TermiPlay: Spotify and YouTube in one small terminal player.
+mod audio;
+mod browser;
+mod dsp;
+mod engine;
+mod explore;
+mod history;
+mod link;
+mod local;
+mod lyrics;
+mod media;
+mod model;
+mod net;
+mod playlist;
+mod queue;
+mod remote;
+mod save;
+mod skip;
+mod spatial;
+mod spotify;
+mod store;
+mod stream;
+mod tab;
+mod ui;
+mod update;
+mod win;
+mod youtube;
+
+use crossterm::event::{self, Event as Input, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use engine::{Engine, News, Opened};
+use model::{List, Service, Track};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use store::{Library, Session, Settings};
+use ui::app::{Account, Act, App, Cmd, Event, Key, ListId};
+use ui::paint::Painter;
+use ui::pic::Pictures;
+use youtube::Login;
+
+/// Everything that can wake the main loop.
+pub enum Msg {
+    Input(Input),
+    App(Event),
+    Opened(u64, Opened),
+    Broke(u64, String, bool),
+    /// Spotify is connected, with the number of the sign-in it belongs to.
+    Spotify(u64, librespot_core::Session, String),
+    /// A media key, or a button on Windows' own panel.
+    Press(media::Press),
+    /// Where the YouTube login comes from, now that there is one.
+    YouTube(Login),
+    Cover(Track, ui::pic::Small),
+    /// What another terminal asks for, and where the answer goes.
+    Order(remote::Order, Sender<String>),
+}
+
+const HELP: &str = "TermiPlay: Spotify and YouTube in one small terminal player
+
+  termi-play              open the player
+  termi-play update       get the newest termi-play and yt-dlp
+  termi-play uninstall    remove it from this PC
+  termi-play --version    show the version
+  termi-play --help       show this help
+
+Inside, press ? for every key.";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(o) = remote::order(&args) {
+        match o.and_then(|o| remote::send(&o)) {
+            Ok(answer) => return println!("{answer}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let code = match args.first().map(String::as_str) {
+        None => run(),
+        Some("--version" | "-V") => {
+            println!("TermiPlay {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("--help" | "-h" | "help") => {
+            println!("{HELP}\n\nWhile TermiPlay is open, from any other terminal:\n\n{}", remote::HELP);
+            Ok(())
+        }
+        Some("update") => update::update(),
+        Some("setup") => update::setup(),
+        Some("uninstall") => uninstall(),
+        Some(a) => Err(format!("Unknown option: {a}\n\n{HELP}")),
+    };
+    if let Err(e) = code {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+
+/// The installer knows what it put where, so it also takes it away.
+fn uninstall() -> Result<(), String> {
+    let script = store::tools_dir().join("install.ps1");
+    if !script.is_file() {
+        return Err("TermiPlay wasn't installed with its installer. Delete this program's file to remove it.".into());
+    }
+    spotify::forget();
+    let mut c = std::process::Command::new("powershell");
+    c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(script).arg("-Uninstall").arg("-Wait").arg(std::process::id().to_string());
+    c.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// The terminal as it was, put back when this is dropped or the program crashes.
+struct Terminal;
+
+const ON: &str = "\x1b[?1049h\x1b[?25l\x1b[2J";
+const OFF: &str = "\x1b[0m\x1b[?25h\x1b[?1049l";
+
+fn restore_terminal() {
+    let _ = crossterm::execute!(std::io::stdout(), event::DisableMouseCapture);
+    print!("{OFF}{}", tab::RESET);
+    let _ = std::io::stdout().flush();
+    let _ = crossterm::terminal::disable_raw_mode();
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
+/// Ask the terminal whether it shows pictures, and how large a cell is in dots.
+fn pictures() -> Option<(usize, usize)> {
+    print!("\x1b[16t\x1b[c");
+    std::io::stdout().flush().ok()?;
+    let (mut said, end) = (String::new(), Instant::now() + Duration::from_millis(600));
+    while Instant::now() < end && !said.ends_with('c') {
+        if event::poll(Duration::from_millis(50)).ok()? {
+            if let Input::Key(k) = event::read().ok()? {
+                if let (KeyCode::Char(c), true) = (k.code, k.kind != KeyEventKind::Release) {
+                    said.push(c);
+                }
+            }
+        }
+    }
+    let after = |sign: &str| said.split_once(sign).map(|s| s.1.to_string());
+    let kinds = after("?")?;
+    if !kinds.trim_end_matches('c').split(';').any(|k| k == "4") {
+        return None;
+    }
+    let size = after("6;").filter(|s| s.contains('t')).and_then(|s| {
+        let mut n = s.split('t').next()?.split(';').map(|n| n.parse::<usize>().ok());
+        let (h, w) = (n.next()??, n.next()??);
+        ((4..=64).contains(&w) && (8..=128).contains(&h)).then_some((w, h))
+    });
+    Some(size.unwrap_or((10, 20)))
+}
+
+fn run() -> Result<(), String> {
+    use std::io::IsTerminal;
+    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+        return Err("Run TermiPlay in a terminal window.".into());
+    }
+    update::sweep();
+    let mut set: Settings = store::load("config.json");
+    // 200 used to be far quieter; nobody should be surprised by it.
+    if !std::mem::replace(&mut set.cubed, true) {
+        set.volume = set.volume.min(100);
+    }
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+    let mut app = App::new(set, store::load::<Library>("library.json"), seed);
+    app.own = store::load("playlists.json");
+    app.show_own();
+    app.clock = seconds();
+    app.history = store::load("history.json");
+    app.show_history();
+    app.downloads = store::load("downloads.json");
+    app.music = store::load("music.json");
+    app.linked = [Service::Spotify, Service::YouTube].map(link::linked);
+    app.restore(store::load::<Session>("session.json"));
+    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        app.theme = ui::theme::find("Terminal");
+    }
+
+    // Windows Terminal always understands these codes; the older console window has to be told.
+    if !crossterm::ansi_support::supports_ansi() {
+        return Err("This window can't show TermiPlay. Open it in Windows Terminal.".into());
+    }
+    crossterm::terminal::enable_raw_mode().map_err(|e| e.to_string())?;
+    let _back = Terminal;
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        restore_terminal();
+        // Only the place: the message could hold something that was typed.
+        store::log(&format!("crash at {}", p.location().map_or(String::new(), |l| l.to_string())));
+        before(p);
+    }));
+    let cell = pictures();
+    print!("{ON}");
+    crossterm::execute!(std::io::stdout(), event::EnableMouseCapture).map_err(|e| e.to_string())?;
+
+    let (tx, rx) = channel();
+    let keys = tx.clone();
+    std::thread::spawn(move || {
+        while let Ok(e) = event::read() {
+            if keys.send(Msg::Input(e)).is_err() {
+                return;
+            }
+        }
+    });
+    let kept = (app.set.clone(), app.library.clone(), app.own.clone());
+    let mut main = Main {
+        kept,
+        got: app.downloads.clone(),
+        writer: None,
+        unkept: false,
+        engine: Engine::new(tx.clone(), app.set.equalizer.clone(), app.set.surround.clone(), app.set.volume),
+        app,
+        tx,
+        pictures: Pictures::new(cell.unwrap_or((10, 20))),
+        pics: cell.is_some(),
+        login: Arc::default(),
+        spotify_try: (0, Arc::default()),
+        youtube_try: Arc::default(),
+        drag: None,
+        work: Arc::default(),
+        link_try: Arc::default(),
+        panel: None,
+        hits: None,
+        saved: Instant::now(),
+        saver: None,
+        words: None,
+        stopped: Arc::default(),
+        scan: Arc::default(),
+    };
+    if !youtube::has_tool() {
+        main.app.warn(youtube::MISSING);
+    }
+    if let Some(f) = store::held() {
+        main.app.warn(format!("{f} couldn't be read, so changes to it aren't kept. Start TermiPlay again."));
+    }
+    if store::DAMAGED.load(std::sync::atomic::Ordering::Relaxed) {
+        main.app.warn(format!("A file was damaged. It was kept as \"damaged\" in {}.", store::data_dir().display()));
+    }
+    std::thread::spawn(browser::sweep);
+    main.app.dots = main.pictures.cell.0;
+    let keys = Mutex::new(main.tx.clone());
+    main.panel = media::Panel::new(move |p| {
+        let _ = keys.lock().unwrap().send(Msg::Press(p));
+    });
+    let orders = Mutex::new(main.tx.clone());
+    let _remote = remote::listen(move |o| {
+        let (tx, rx) = channel();
+        let _ = orders.lock().unwrap().send(Msg::Order(o, tx));
+        rx.recv_timeout(Duration::from_millis(900)).unwrap_or_else(|_| "TermiPlay is busy. Try again.".into())
+    });
+    main.hello();
+    main.forever(rx);
+    main.save_session(true);
+    Ok(())
+}
+
+struct Main {
+    app: App,
+    engine: Engine,
+    tx: Sender<Msg>,
+    pictures: Pictures,
+    pics: bool,
+    /// The YouTube login in use, kept in memory only.
+    login: Arc<Mutex<Option<Arc<youtube::Cookies>>>>,
+    /// Number of the newest Spotify sign-in, and a flag that gives it up.
+    spotify_try: (u64, Arc<AtomicBool>),
+    /// Gives up the YouTube sign-in under way.
+    youtube_try: Arc<AtomicBool>,
+    /// Stops the work on a playlist.
+    work: Arc<AtomicBool>,
+    link_try: Arc<AtomicBool>,
+    panel: Option<media::Panel>,
+    /// What a mouse drag started on.
+    drag: Option<(Act, usize, usize)>,
+    hits: Option<ui::paint::Screen>,
+    saved: Instant,
+    /// Saves songs; there is none until the first one is wanted.
+    saver: Option<Arc<save::Saver>>,
+    /// Songs whose lyrics are looked up before they are saved.
+    words: Option<Sender<(u64, Track, String, save::Saving)>>,
+    stopped: Arc<Mutex<std::collections::HashSet<u64>>>,
+    /// Ends the look through the music folders.
+    scan: Arc<AtomicBool>,
+    /// Settings, library and playlists as they are on the disk.
+    kept: (store::Settings, store::Library, playlist::Playlists),
+    /// The list of saved songs as it is on the disk.
+    got: Vec<(Track, std::path::PathBuf)>,
+    /// The session is being written.
+    writer: Option<std::thread::JoinHandle<()>>,
+    /// The settings couldn't be saved, and that was said.
+    unkept: bool,
+}
+
+fn seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn key_of(k: event::KeyEvent) -> Option<Key> {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = k.modifiers.contains(KeyModifiers::ALT);
+    Some(match k.code {
+        // Ctrl and alt together are AltGr, which types characters.
+        KeyCode::Char(c) if ctrl && !alt => Key::Ctrl(c.to_ascii_lowercase()),
+        KeyCode::Char(_) if alt && !ctrl => return None,
+        KeyCode::Char(c) => Key::Char(c),
+        KeyCode::Enter => Key::Enter,
+        KeyCode::Esc => Key::Esc,
+        KeyCode::Tab => Key::Tab,
+        KeyCode::BackTab => Key::BackTab,
+        KeyCode::Up => Key::Up,
+        KeyCode::Down => Key::Down,
+        KeyCode::Left => Key::Left,
+        KeyCode::Right => Key::Right,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
+        KeyCode::Home => Key::Home,
+        KeyCode::End => Key::End,
+        KeyCode::Delete => Key::Delete,
+        KeyCode::Backspace => Key::Backspace,
+        _ => return None,
+    })
+}
+
+impl Main {
+    /// Do something slow on its own thread and tell the app the answer.
+    fn aside(&self, f: impl FnOnce(&Sender<Msg>) + Send + 'static) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || f(&tx));
+    }
+
+    fn hello(&mut self) {
+        if let Some(l) = self.app.set.youtube.clone() {
+            self.app.hear(Event::Account(Service::YouTube, Account::Busy));
+            self.youtube_in(Some(l));
+        }
+        if spotify::remembered() {
+            self.app.hear(Event::Account(Service::Spotify, Account::Busy));
+            self.spotify_in();
+        }
+        self.files();
+        self.app.show_page(ui::app::Page::Home);
+        if !self.app.set.folders.is_empty() {
+            self.scan();
+        }
+        self.commands();
+    }
+
+    fn forever(&mut self, rx: Receiver<Msg>) {
+        let mut painter = Painter::default();
+        let mut tab = tab::Tab::default();
+        let mut levels = dsp::Levels::new(audio::RATE);
+        let mut sound = Box::new([0f32; dsp::FFT]);
+        let mut want = [0f32; ui::vis::BANDS];
+        let mut beats = dsp::Beats::new();
+        let (mut last, mut due) = (Instant::now(), Instant::now());
+        let (mut w, mut h) = crossterm::terminal::size().map_or((120, 30), |s| (s.0 as usize, s.1 as usize));
+        let mut memory = Instant::now() - Duration::from_secs(60);
+        let mut tidy: (Option<Arc<str>>, Option<Instant>) = (None, None);
+        loop {
+            // Sleep until something happens or the next frame is due.
+            let mut batch = Vec::new();
+            match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(m) => batch.push(m),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            batch.extend(rx.try_iter());
+            // Pasted text arrives as very fast typing; gather all of it, or its first letters would act as keys.
+            // Hundreds of dropped files are one text too; cut in two, its rest would look like a search.
+            let letter = |m: &Msg| matches!(m, Msg::Input(Input::Key(k)) if k.kind != KeyEventKind::Release && matches!(k.code, KeyCode::Char(_)));
+            let mut letters = batch.iter().filter(|m| letter(m)).count();
+            let mut latest = Instant::now();
+            while letters > 0 && batch.len() < 200_000 && latest.elapsed() < Duration::from_millis(16) {
+                let Ok(m) = rx.recv_timeout(Duration::from_millis(if letters > 1 { 15 } else { 4 })) else { break };
+                let was = batch.len();
+                batch.push(m);
+                batch.extend(rx.try_iter());
+                let n = batch[was..].iter().filter(|m| letter(m)).count();
+                if n > 0 {
+                    (letters, latest) = (letters + n, Instant::now());
+                }
+            }
+            let urgent = !batch.is_empty();
+
+            let now = Instant::now();
+            let ms = (now - last).as_secs_f64() * 1000.0;
+            last = now;
+            self.engine.watch();
+            if self.engine.spotify.as_ref().is_some_and(|s| s.dead()) {
+                self.engine.spotify_gone();
+                self.app.hear(Event::Account(Service::Spotify, Account::Busy));
+                self.spotify_in();
+            }
+            if self.engine.playing() && self.app.pending.is_none() {
+                self.app.at = self.engine.out.position();
+            }
+            if self.app.stage_seen() && self.app.sounding() && self.app.set.effects != "off" {
+                self.engine.heard(&mut sound);
+                levels.bands(&sound[..], &mut want);
+                dsp::wave(&sound, &mut self.app.wave);
+            } else {
+                want = [0.0; ui::vis::BANDS];
+            }
+            let (parts, hit) = beats.step(&want, ms as f32);
+            beats.stretch(&mut want);
+            self.app.beat(parts, hit, ms);
+            self.app.room_clock = self.engine.out.surround_clock();
+            self.app.clock = seconds();
+            self.app.advance(ms, &want);
+            if self.app.mode == ui::app::Mode::Accounts && memory.elapsed() > Duration::from_secs(1) {
+                memory = Instant::now();
+                self.app.memory = win::memory_mb();
+            }
+
+            let mut typed = Vec::new();
+            for m in batch {
+                match m {
+                    Msg::Input(Input::Resize(a, b)) => {
+                        (w, h) = (a as usize, b as usize);
+                        print!("\x1b[0m\x1b[2J");
+                        painter.reset();
+                    }
+                    Msg::Input(Input::Key(k)) if k.kind != KeyEventKind::Release => typed.extend(key_of(k)),
+                    Msg::Input(Input::Mouse(m)) => self.mouse(m),
+                    Msg::Input(Input::Paste(s)) => self.app.paste(&s),
+                    Msg::Input(_) => {}
+                    Msg::App(e) => self.app.hear(e),
+                    Msg::Opened(n, r) => self.engine.opened(n, r),
+                    Msg::Broke(turn, e, gone) => self.engine.broke(turn, e, gone),
+                    Msg::Spotify(n, s, name) => self.spotify_ready(n, s, name),
+                    Msg::Press(p) => self.press(p),
+                    Msg::Order(o, answer) => {
+                        let said = self.order(o);
+                        let _ = answer.send(said);
+                    }
+                    Msg::YouTube(l) => self.app.set.youtube = Some(l),
+                    Msg::Cover(t, b) => {
+                        let id = self.pictures.add(b);
+                        self.app.hear(Event::Cover(t, id));
+                    }
+                }
+            }
+            self.keys(typed);
+            self.news();
+            self.commands();
+            self.news();
+            if self.app.quit {
+                return;
+            }
+            if self.saved.elapsed() > Duration::from_secs(15) {
+                self.save_session(false);
+            }
+
+            // Starting a song and its cover loads much that isn't needed afterwards, so it goes back to Windows once.
+            if let Some(t) = self.app.now().filter(|t| tidy.0.as_ref() != Some(&t.id) && self.engine.playing()) {
+                tidy = (Some(t.id.clone()), Some(Instant::now()));
+            }
+            if tidy.1.is_some_and(|t| t.elapsed() > Duration::from_secs(12)) {
+                tidy.1 = None;
+                win::trim();
+            }
+
+            if let Some(p) = &self.panel {
+                let a = &self.app;
+                p.show(a.now().filter(|_| self.engine.playing()).map(|t| media::Now { title: &t.title, artist: &t.artist, cover: t.cover.as_deref(), secs: t.secs as f64, at: a.at, playing: a.means_to_play() }).as_ref());
+            }
+            let fps = self.app.rate();
+            let now = Instant::now();
+            if urgent || now >= due {
+                if w >= 4 && h >= 4 {
+                    self.app.resize(w, h);
+                    let s = ui::draw::draw(&self.app, self.pics);
+                    let mut bytes = painter.paint(&s, &mut self.pictures).to_string();
+                    bytes += &tab.update(self.app.now().filter(|_| !self.app.ended), !self.app.sounding(), self.app.colours().get(ui::theme::Role::Bg));
+                    if !bytes.is_empty() {
+                        let mut o = std::io::stdout().lock();
+                        // Show the whole change at once.
+                        let _ = write!(o, "\x1b[?2026h{bytes}\x1b[?2026l").and_then(|_| o.flush());
+                    }
+                    self.hits = Some(s);
+                }
+                win::fine(fps >= 15);
+                due = if fps > 0 {
+                    let step = Duration::from_micros(1_000_000 / fps as u64);
+                    if due + step > now { due + step } else { now + step }
+                } else {
+                    // Wake when the clock on screen changes.
+                    let tick = if self.app.sounding() { 1000.0 - (self.app.at.fract() * 1000.0) } else { 1000.0 };
+                    now + Duration::from_secs_f64(self.app.due().min(tick + 5.0) / 1000.0)
+                };
+            }
+        }
+    }
+
+    /// Many different letters at once are a paste, not typing.
+    fn keys(&mut self, typed: Vec<Key>) {
+        let letters: String = typed.iter().filter_map(|k| match k {
+            Key::Char(c) => Some(*c),
+            Key::Enter | Key::Tab => Some(' '),
+            _ => None,
+        }).collect();
+        let first = letters.chars().next();
+        if letters.chars().count() > 3 && letters.chars().count() == typed.len() && letters.chars().any(|c| Some(c) != first) {
+            return self.app.paste(&letters);
+        }
+        for k in typed {
+            if k == Key::Ctrl('v') { self.paste() } else { self.app.key(k) }
+        }
+    }
+
+    fn paste(&mut self) {
+        match win::clipboard() {
+            Some(s) => self.app.paste(&s),
+            None => self.app.say("There is no text to paste."),
+        }
+    }
+
+    fn mouse(&mut self, m: event::MouseEvent) {
+        let (x, y) = (m.column as usize, m.row as usize);
+        match m.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.app.wheel(x, y, m.kind == MouseEventKind::ScrollDown),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some((act, dx, w)) = self.hits.as_ref().and_then(|s| s.act_at(x, y)) else { return };
+                if let Act::Pick(p, i) | Act::Start(p, i) | Act::Button(p, i) = act {
+                    self.app.grab(p, i, x, y);
+                }
+                self.drag = matches!(act, Act::Volume | Act::Slide(_) | Act::Map(..)).then_some((act, x - dx, w));
+                self.app.click(act, dx as f32 / (w.max(2) - 1) as f32);
+            }
+            MouseEventKind::Drag(MouseButton::Left) if matches!(self.drag, Some((Act::Map(..), ..))) => {
+                if let Some((act @ Act::Map(..), dx, w)) = self.hits.as_ref().and_then(|s| s.act_at(x, y)) {
+                    self.app.click(act, dx as f32 / (w.max(2) - 1) as f32);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.app.carry.is_some() => {
+                let on = self.hits.as_ref().and_then(|s| s.act_at(x, y)).and_then(|h| match h.0 {
+                    Act::Pick(p, i) | Act::Start(p, i) | Act::Button(p, i) => Some((p, i)),
+                    _ => None,
+                });
+                self.app.carry_to(x, y, on);
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some((act, from, w)) = self.drag {
+                    self.app.click(act, (x.saturating_sub(from) as f32 / (w.max(2) - 1) as f32).min(1.0));
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) => self.paste(),
+            MouseEventKind::Up(_) => {
+                self.drag = None;
+                self.app.dragging = false;
+                self.app.let_go();
+            }
+            _ => {}
+        }
+    }
+
+    fn news(&mut self) {
+        for n in std::mem::take(&mut self.engine.news) {
+            self.app.hear(match n {
+                News::Started(t) => {
+                    self.app.hear(Event::Started(t));
+                    self.app.borrow(self.engine.borrowed());
+                    continue;
+                }
+                News::Failed(t, e, gone) => Event::Failed(t, e, gone),
+                News::Prepared(t) => Event::Prepared(t),
+                News::Ended => Event::Ended,
+            });
+        }
+    }
+
+    fn commands(&mut self) {
+        while !self.app.cmds.is_empty() {
+            for c in std::mem::take(&mut self.app.cmds) {
+                self.command(c);
+            }
+            self.news();
+        }
+    }
+
+    fn command(&mut self, c: Cmd) {
+        match c {
+            Cmd::Start(t, at) => self.engine.start(t, at),
+            Cmd::Cancel => {
+                self.engine.fade = 0.0;
+                self.engine.cancel();
+            }
+            Cmd::Fade(s) => self.engine.fade = s,
+            Cmd::Prepare(t) => self.engine.prepare(t),
+            Cmd::Seek(at) => self.engine.seek(at),
+            Cmd::Pause(p) => {
+                self.engine.out.set_paused(p);
+                if p {
+                    win::trim();
+                }
+            }
+            Cmd::Volume(v) => self.engine.out.set_volume(v),
+            Cmd::Equalizer => self.engine.set_equalizer(&self.app.set.equalizer.clone()),
+            Cmd::Warm => self.aside(|_| youtube::warm()),
+            Cmd::Hint(seq, text) => self.aside(move |tx| {
+                if let Ok(v) = youtube::instant(&text) {
+                    let _ = tx.send(Msg::App(Event::Hint(seq, v)));
+                }
+            }),
+            Cmd::Surround => self.engine.set_surround(&self.app.set.surround.clone()),
+            Cmd::SaveLists => self.save_lists(),
+            Cmd::Export(p, f) => match export(&p, f) {
+                Ok(to) => self.app.say(format!("Saved as {}", to.display())),
+                Err(e) => self.app.warn(e),
+            },
+            Cmd::Import(path) => self.work(move |w| {
+                let i = read_list(&path)?;
+                let (tracks, missing) = w.find(i.songs, None, "Importing")?;
+                Ok(Some((i.name, tracks, missing + i.skipped)))
+            }),
+            Cmd::Carry(p, s) => self.work(move |w| {
+                let (tracks, missing) = w.find(wanted(&p), Some(s), "Finding")?;
+                Ok(Some((format!("{} ({})", p.name, s.name()), tracks, missing)))
+            }),
+            Cmd::Upload(p, s) => self.work(move |w| {
+                let (tracks, missing) = w.find(wanted(&p), Some(s), "Finding")?;
+                let ids: Vec<String> = tracks.iter().map(|t| t.id.to_string()).collect();
+                let n = ids.len();
+                let r = link::save(s, &p.name, &ids, &w.stop, &mut |k| w.tell(format!("Saving to {}: {k} of {n}", s.name()))).inspect_err(|_| {
+                    // Links end by themselves after a while, and the accounts page should know.
+                    if !link::linked(s) {
+                        let _ = w.tx.send(Msg::App(Event::LinkEnded(s)));
+                    }
+                })?;
+                let mut m = if w.stop.load(Relaxed) { format!("Stopped: {} of {n} songs are in your {} account.", r.added, s.name()) } else { format!("{} of {n} songs are in your {} account now.", r.added, s.name()) };
+                if r.failed > 0 {
+                    m += &format!(" {} were not accepted.", r.failed);
+                }
+                if missing > 0 {
+                    m += &format!(" {missing} could not be found there.");
+                }
+                let _ = w.tx.send(Msg::App(Event::Say(m, r.added == 0)));
+                Ok(None)
+            }),
+            Cmd::StopWork => self.work.store(true, Relaxed),
+            Cmd::Link(s, app) => {
+                self.link_try.store(true, Relaxed);
+                self.link_try = Arc::default();
+                let stop = self.link_try.clone();
+                self.aside(move |tx| {
+                    let r = link::connect(s, &app, &stop);
+                    if !stop.load(Relaxed) {
+                        let _ = tx.send(Msg::App(Event::Linked(s, r)));
+                    }
+                });
+            }
+            Cmd::Unlink(s) => link::forget(s),
+            Cmd::Page(s) => win::open_page(link::page(s)),
+            Cmd::Search(seq, text) => self.search(seq, text),
+            Cmd::Load(id) => self.load(id),
+            Cmd::Cover(t) => {
+                if t.service == Service::Local && self.pics {
+                    self.aside(move |tx| {
+                        // A picture in the file that can't be shown may have a better one beside it.
+                        let p = std::path::Path::new(&*t.id);
+                        if let Some(b) = local::cover(p).and_then(|b| ui::pic::read(&b)).or_else(|| ui::pic::read(&local::beside(p)?)) {
+                            let _ = tx.send(Msg::Cover(t, b));
+                        }
+                    });
+                } else if let Some(url) = t.cover.clone().filter(|_| self.pics) {
+                    self.aside(move |tx| {
+                        if let Some(b) = net::bytes(&url, 600_000).ok().and_then(|b| ui::pic::read(&b)) {
+                            let _ = tx.send(Msg::Cover(t, b));
+                        }
+                    });
+                }
+            }
+            Cmd::SignIn(Service::YouTube, l) => self.youtube_in(l),
+            Cmd::SignIn(Service::Spotify, _) => self.spotify_in(),
+            Cmd::SignIn(Service::Local, _) | Cmd::SignOut(Service::Local) => {}
+            Cmd::SignOut(Service::YouTube) => {
+                self.youtube_try.store(true, Relaxed);
+                *self.login.lock().unwrap() = None;
+                browser::forget();
+            }
+            Cmd::SignOut(Service::Spotify) => {
+                self.spotify_try.1.store(true, Relaxed);
+                self.spotify_try.0 += 1;
+                spotify::forget();
+                if let Some(s) = &self.engine.spotify {
+                    s.session.shutdown();
+                }
+                self.engine.spotify_gone();
+            }
+            Cmd::Save => {
+                self.files();
+                self.save_settings();
+                self.save_library();
+            }
+            Cmd::Explore(None) => self.aside(|tx| {
+                let _ = tx.send(Msg::App(Event::Explore(None, explore::front())));
+                if let Ok(v) = explore::moods() {
+                    let _ = tx.send(Msg::App(Event::Moods(v)));
+                }
+            }),
+            Cmd::Explore(Some(key)) => self.aside(move |tx| {
+                let r = explore::mood(&key);
+                let _ = tx.send(Msg::App(Event::Explore(Some(key), r)));
+            }),
+            Cmd::Lyrics(t) => {
+                let file = if t.service == Service::Local { Some(t.id.to_string().into()) } else { self.engine.files.get(&*t.id).cloned() };
+                self.aside(move |tx| {
+                    let r = file.and_then(beside).map_or_else(|| lyrics::find(&t.title, &t.artist, t.secs), Ok);
+                    let _ = tx.send(Msg::App(Event::Lyrics(t, r)));
+                });
+            }
+            Cmd::Parts(t) => self.aside(move |tx| {
+                if let Ok(v) = skip::parts(&t.id, t.secs) {
+                    let _ = tx.send(Msg::App(Event::Parts(t, v)));
+                }
+            }),
+            Cmd::Similar(t) => self.aside(move |tx| {
+                // Songs from elsewhere are looked up on YouTube first.
+                let r = if t.service == Service::YouTube { explore::similar(&t) } else {
+                    let w = playlist::Wanted { title: t.title.to_string(), artist: t.artist.to_string(), secs: t.secs, track: None };
+                    youtube::search(&playlist::words(&w)).and_then(|v| {
+                        let i = playlist::best(&w, &v).ok_or("Nothing like this song was found.")?;
+                        explore::similar(&v[i])
+                    })
+                };
+                let _ = tx.send(Msg::App(Event::Similar(t, r)));
+            }),
+            Cmd::Download(n, t, list) => self.download(n, t, list),
+            Cmd::StopDownload(n) => {
+                self.stopped.lock().unwrap().insert(n);
+                if let Some(s) = &self.saver {
+                    s.stop(n);
+                }
+            }
+            Cmd::Versions(tracks, list) => self.work(move |w| {
+                let wanted = tracks.iter().map(|t| playlist::Wanted { title: t.title.to_string(), artist: t.artist.to_string(), secs: t.secs, track: None }).collect();
+                let (found, missing) = w.find(wanted, Some(Service::YouTube), "Finding")?;
+                let _ = w.tx.send(Msg::App(Event::Versions(found, list, missing)));
+                Ok(None)
+            }),
+            Cmd::Scan => self.scan(),
+            Cmd::Dropped(paths) => self.dropped(paths),
+            Cmd::SaveHistory => {
+                let saved = store::current("history.json").and_then(|h| {
+                    if let Some(h) = h {
+                        self.app.history.join(h);
+                    }
+                    store::save("history.json", &self.app.history)
+                });
+                match saved {
+                    Ok(()) => self.app.history.written(),
+                    Err(e) => self.app.warn(e),
+                }
+                self.app.show_history();
+            }
+            Cmd::SaveDownloads => {
+                let saved = store::current("downloads.json").and_then(|v| {
+                    if let Some(v) = v {
+                        store::merge(&mut self.app.downloads, &self.got, v, |a, b| a.0 == b.0, |a, b| a.1 == b.1);
+                        self.app.show_downloads();
+                    }
+                    store::save("downloads.json", &self.app.downloads)
+                });
+                self.files();
+                match saved {
+                    Ok(()) => self.got = self.app.downloads.clone(),
+                    Err(e) => self.app.warn(e),
+                }
+            }
+        }
+    }
+
+    /// Tell the player which songs it finds on this PC.
+    fn files(&mut self) {
+        let on = self.app.set.saving.play_saved;
+        self.engine.files = self.app.downloads.iter().filter(|d| on && d.1.is_file()).map(|(t, p)| (t.id.to_string(), p.clone())).collect();
+    }
+
+    fn download(&mut self, n: u64, t: Track, list: String) {
+        let tx = Mutex::new(self.tx.clone());
+        let saver = self.saver.get_or_insert_with(|| {
+            Arc::new(save::Saver::new(move |n, s| {
+                let _ = tx.lock().unwrap().send(Msg::App(Event::Download(n, s)));
+            }))
+        }).clone();
+        let how = self.app.set.saving.clone();
+        if !how.lyrics {
+            return saver.add(n, t, list, how, None);
+        }
+        // One after the other, so that a long playlist doesn't ask for all its lyrics at once.
+        let stopped = self.stopped.clone();
+        let line = self.words.get_or_insert_with(|| {
+            let (tx, rx) = channel::<(u64, Track, String, save::Saving)>();
+            std::thread::spawn(move || {
+                for (n, t, list, how) in rx {
+                    if stopped.lock().unwrap().contains(&n) {
+                        continue;
+                    }
+                    let words = lyrics::find(&t.title, &t.artist, t.secs).ok().and_then(|l| lyrics::lrc(&l));
+                    if !stopped.lock().unwrap().contains(&n) {
+                        saver.add(n, t, list, how, words);
+                    }
+                }
+            });
+            tx
+        });
+        let _ = line.send((n, t, list, how));
+    }
+
+    /// Look through the music folders. Files that didn't change are taken from what is known.
+    fn scan(&mut self) {
+        self.scan.store(true, Relaxed);
+        self.scan = Arc::default();
+        let (stop, folders, known) = (self.scan.clone(), self.app.set.folders.clone(), self.app.music.clone());
+        self.aside(move |tx| {
+            let mut all: Vec<local::Song> = Vec::new();
+            for f in &folders {
+                let before = all.len();
+                let mut told = Instant::now();
+                all.extend(local::scan(f, &known, &stop, &mut |n| {
+                    if told.elapsed() > Duration::from_millis(300) {
+                        told = Instant::now();
+                        let _ = tx.send(Msg::App(Event::Scanned(before + n)));
+                    }
+                }));
+            }
+            // A folder may lie inside another one.
+            let mut seen = std::collections::HashSet::new();
+            all.retain(|s| seen.insert(s.path.clone()));
+            if !stop.load(Relaxed) {
+                let _ = store::save("music.json", &all);
+                let _ = tx.send(Msg::App(Event::Music(all)));
+            }
+        });
+    }
+
+    /// Files and folders that were dropped on the window.
+    fn dropped(&mut self, paths: Vec<std::path::PathBuf>) {
+        let list = |p: &std::path::PathBuf| p.extension().is_some_and(|e| ["json", "m3u8", "m3u", "csv", "txt"].iter().any(|k| e.eq_ignore_ascii_case(k)));
+        if let Some(p) = paths.iter().find(|p| list(p)) {
+            if self.app.work.is_some() {
+                return self.app.say("Another playlist is still being worked on. Press O to stop it.");
+            }
+            self.app.work = Some("Reading the file...".into());
+            return self.command(Cmd::Import(p.clone()));
+        }
+        let (stop, play) = (Arc::<AtomicBool>::default(), !self.app.means_to_play());
+        self.aside(move |tx| {
+            let mut songs = Vec::new();
+            for p in &paths {
+                if p.is_dir() {
+                    songs.extend(local::scan(p, &[], &stop, &mut |_| ()));
+                } else if local::is_music(p) {
+                    songs.extend(local::read(p));
+                }
+            }
+            let name = paths[0].file_stem().map_or("Dropped music".into(), |n| n.to_string_lossy().into_owned());
+            let _ = tx.send(Msg::App(Event::Bring(name, songs.iter().map(ui::app::track_of).collect(), play)));
+        });
+    }
+
+    /// Do what another terminal asks, and say what happened.
+    fn order(&mut self, o: remote::Order) -> String {
+        use remote::Order::*;
+        match o {
+            Toggle => self.app.set_playing(!self.app.means_to_play()),
+            Pause | Stop => self.app.set_playing(false),
+            Resume => self.app.set_playing(true),
+            Next => self.app.media_key('n'),
+            Previous => self.app.media_key('p'),
+            Volume(v, change) => self.app.louder(v, change),
+            Seek(s, change) => self.app.jump(if change { self.app.at + s } else { s }.clamp(0.0, 360_000.0)),
+            Like => return self.app.like(),
+            Play(words) => {
+                self.fetch(words, true);
+                return "Looking for it. It plays when it is found.".into();
+            }
+            Add(words) => {
+                self.fetch(words, false);
+                return "Looking for it. It goes to the end of the queue.".into();
+            }
+            Status => {}
+        }
+        self.commands();
+        self.app.status()
+    }
+
+    /// Find what the words or the link of an order mean.
+    fn fetch(&self, text: String, play: bool) {
+        let login = self.login.lock().unwrap().clone();
+        self.aside(move |tx| {
+            let first = |v: Vec<Track>| (String::new(), v.into_iter().take(1).collect::<Vec<_>>());
+            let r = if let Some(id) = youtube::song_id(&text) {
+                youtube::one(&id).map(first)
+            } else if let Some(id) = youtube::list_id(&text) {
+                youtube::playlist(&id, login.as_deref()).map(|l| (l.name, l.tracks))
+            } else if let Some(uri) = spotify::address(&text) {
+                if uri.contains(":track:") { spotify::title(&uri).and_then(|t| youtube::search(&t)).map(first) } else { Err("Open Spotify's playlists in TermiPlay itself.".into()) }
+            } else {
+                youtube::search(&text).map(first)
+            };
+            let _ = tx.send(Msg::App(match r {
+                Ok((name, tracks)) => Event::Bring(name, tracks, play),
+                Err(e) => Event::Say(e, true),
+            }));
+        });
+    }
+
+    /// A media key was pressed.
+    fn press(&mut self, p: media::Press) {
+        use media::Press::*;
+        match p {
+            PlayPause => self.app.set_playing(!self.app.means_to_play()),
+            Play => self.app.set_playing(true),
+            Pause | Stop => self.app.set_playing(false),
+            Next => self.app.media_key('n'),
+            Previous => self.app.media_key('p'),
+            Seek(at) => self.app.jump(at),
+        }
+    }
+
+    /// Do something long with a playlist, one at a time.
+    fn work(&mut self, f: impl FnOnce(&Work) -> Result<Option<(String, Vec<Track>, usize)>, String> + Send + 'static) {
+        self.work.store(true, Relaxed);
+        self.work = Arc::default();
+        let (stop, session) = (self.work.clone(), self.engine.spotify.as_ref().map(|s| s.session.clone()));
+        self.aside(move |tx| {
+            let w = Work { tx: tx.clone(), stop, session };
+            let r = f(&w);
+            // After a stop, newer work may be showing its own progress already.
+            let stopped = w.stop.load(Relaxed);
+            if !stopped {
+                let _ = tx.send(Msg::App(Event::Work(None)));
+            }
+            let _ = match r {
+                // What a stop left behind in an account is still worth knowing.
+                Err(e) if stopped && e == "Stopped." => Ok(()),
+                Ok(Some((name, tracks, missing))) => tx.send(Msg::App(Event::NewList(name, tracks, missing))),
+                Ok(None) => Ok(()),
+                Err(e) => tx.send(Msg::App(Event::Say(e, true))),
+            };
+        });
+    }
+
+    /// Connect to Spotify: with the kept login, or through the browser.
+    fn spotify_in(&mut self) {
+        self.spotify_try.1.store(true, Relaxed);
+        self.spotify_try = (self.spotify_try.0 + 1, Arc::default());
+        let (n, stop) = self.spotify_try.clone();
+        self.aside(move |tx| {
+            let m = match spotify::connect(&stop) {
+                Ok((s, name)) => Msg::Spotify(n, s, name),
+                Err(_) if stop.load(Relaxed) => return,
+                Err(e) => Msg::App(Event::Account(Service::Spotify, Account::Failed(e))),
+            };
+            let _ = tx.send(m);
+        });
+    }
+
+    fn spotify_ready(&mut self, n: u64, s: librespot_core::Session, name: String) {
+        if n != self.spotify_try.0 {
+            return s.shutdown();
+        }
+        self.engine.drop_spotify();
+        self.engine.spotify = Some(spotify::Spotify::new(s.clone(), self.engine.out.feed(), self.tx.clone()));
+        self.app.hear(Event::Account(Service::Spotify, Account::In(name)));
+        self.aside(move |tx| {
+            let _ = tx.send(Msg::App(Event::Shelves(Service::Spotify, spotify::shelves(&s))));
+        });
+    }
+
+    fn search(&self, seq: u64, text: String) {
+        let (video, uri) = (youtube::song_id(&text), spotify::address(&text));
+        if let (Some(s), None) = (&self.engine.spotify, &video) {
+            let (s, text, uri) = (s.session.clone(), text.clone(), uri.clone());
+            self.aside(move |tx| {
+                let r = match uri {
+                    Some(u) => spotify::one(&s, &u),
+                    None => spotify::search(&s, &text),
+                };
+                let _ = tx.send(Msg::App(Event::Found(seq, Service::Spotify, r)));
+            });
+        }
+        if let Some(uri) = uri {
+            // Without Spotify only the song's title can be known; YouTube's versions of it are shown.
+            if self.engine.spotify.is_none() && uri.contains(":track:") {
+                self.aside(move |tx| {
+                    let r = spotify::title(&uri).and_then(|t| youtube::search(&t));
+                    let _ = tx.send(Msg::App(Event::Found(seq, Service::YouTube, r)));
+                });
+            }
+            return;
+        }
+        self.aside(move |tx| {
+            let r = video.map_or_else(|| youtube::search(&text), |id| youtube::one(&id));
+            let _ = tx.send(Msg::App(Event::Found(seq, Service::YouTube, r)));
+        });
+    }
+
+    fn load(&self, id: ListId) {
+        let login = self.login.lock().unwrap().clone();
+        let session = self.engine.spotify.as_ref().map(|s| s.session.clone());
+        self.aside(move |tx| {
+            let r: Result<List, String> = match &id {
+                ListId::YouTube(l) => youtube::playlist(l, login.as_deref()),
+                ListId::Spotify(l) if session.is_some() => spotify::list(session.as_ref().unwrap(), l),
+                _ => Err("Spotify only opens this with Premium. Without it: save the playlist as a file with Exportify, then choose Import a playlist.".into()),
+            };
+            let _ = tx.send(Msg::App(Event::Loaded(id, r)));
+        });
+    }
+
+    /// Use this YouTube login, or get one through the browser.
+    fn youtube_in(&mut self, l: Option<Login>) {
+        self.youtube_try.store(true, Relaxed);
+        self.youtube_try = Arc::default();
+        let (keep, stop) = (self.login.clone(), self.youtube_try.clone());
+        self.aside(move |tx| {
+            let l = match l.map_or_else(|| youtube::sign_in(&stop), Ok) {
+                _ if stop.load(Relaxed) => return,
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = tx.send(Msg::App(Event::Account(Service::YouTube, Account::Failed(e))));
+                    return;
+                }
+            };
+            let _ = tx.send(Msg::YouTube(l.clone()));
+            let r = {
+                let _one = engine::HELPER.lock().unwrap_or_else(|e| e.into_inner());
+                youtube::cookies(&l)
+            };
+            let r = r.and_then(|c| {
+                let lists = youtube::library(&c)?;
+                *keep.lock().unwrap() = Some(Arc::new(c));
+                Ok(lists)
+            });
+            let _ = tx.send(Msg::App(match r {
+                Ok(lists) => {
+                    let _ = tx.send(Msg::App(Event::Account(Service::YouTube, Account::In(String::new()))));
+                    Event::Shelves(Service::YouTube, Ok(lists.into_iter().map(|(id, name)| (ListId::YouTube(id), name)).collect()))
+                }
+                Err(e) => Event::Account(Service::YouTube, Account::Failed(e)),
+            }));
+        });
+    }
+
+    /// With a long list playing this is megabytes, so it is written beside the drawing. The last time nothing may be left undone.
+    fn save_session(&mut self, last: bool) {
+        self.saved = Instant::now();
+        if last || self.writer.as_ref().is_none_or(|w| w.is_finished()) {
+            if let Some(w) = self.writer.take() {
+                let _ = w.join();
+            }
+            let s = self.app.session();
+            let write = move || drop(store::save("session.json", &s));
+            if last { write() } else { self.writer = Some(std::thread::spawn(write)) }
+        }
+        self.save_settings();
+    }
+
+    fn save_settings(&mut self) {
+        if self.app.set != self.kept.0 {
+            // Another window may have signed in or out since; only a change made here counts.
+            if self.app.set.youtube == self.kept.0.youtube {
+                if let Some(s) = store::news("config.json", &self.kept.0) {
+                    self.app.set.youtube = s.youtube;
+                }
+            }
+            match store::save("config.json", &self.app.set) {
+                Ok(()) => (self.kept.0, self.unkept) = (self.app.set.clone(), false),
+                // It is tried again every few seconds, but told only once.
+                Err(e) if !std::mem::replace(&mut self.unkept, true) => self.app.warn(e),
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn save_library(&mut self) {
+        let (mine, base) = (&mut self.app.library, &self.kept.1);
+        if let Some(l) = store::news("library.json", base) {
+            store::merge(&mut mine.saved, &base.saved, l.saved, |a, b| a == b, |_, _| true);
+            store::merge(&mut mine.playlists, &base.playlists, l.playlists, |a, b| a.0 == b.0, |a, b| a.1 == b.1);
+        }
+        match store::save("library.json", mine) {
+            Ok(()) => self.kept.1 = mine.clone(),
+            Err(e) => self.app.warn(e),
+        }
+    }
+
+    fn save_lists(&mut self) {
+        let (mine, base) = (&mut self.app.own, &self.kept.2);
+        if let Some(l) = store::news("playlists.json", base) {
+            // A playlist changed in both windows keeps the songs of both.
+            for m in &mut mine.all {
+                if let (Some(b), Some(t)) = (base.get(m.id), l.get(m.id)) {
+                    if t.tracks != b.tracks {
+                        store::merge(&mut m.tracks, &b.tracks, t.tracks.clone(), |a, b| a == b, |_, _| true);
+                    }
+                }
+            }
+            store::merge(&mut mine.all, &base.all, l.all, |a, b| a.id == b.id, |a, b| a.name == b.name && a.tracks == b.tracks);
+            self.app.show_own();
+        }
+        match store::save("playlists.json", &self.app.own) {
+            Ok(()) => self.kept.2 = self.app.own.clone(),
+            Err(e) => self.app.warn(e),
+        }
+    }
+}
+
+// ---- playlists: files, and finding songs on the other service ----
+
+/// Where exported playlists go.
+fn export(p: &playlist::Playlist, f: playlist::Format) -> Result<std::path::PathBuf, String> {
+    let home = std::env::var_os("TERMI_PLAY_EXPORT").or_else(|| std::env::var_os("USERPROFILE")).ok_or("Your user folder wasn't found.")?;
+    let dir = std::path::PathBuf::from(home).join("Music").join("TermiPlay");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("The file couldn't be saved: {e}"))?;
+    let name = playlist::file_name(p, f);
+    let (stem, kind) = name.rsplit_once('.').unwrap_or((&name, "txt"));
+    // A file that is there already is never replaced.
+    for n in 1..1000 {
+        let to = dir.join(if n == 1 { name.clone() } else { format!("{stem} {n}.{kind}") });
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&to) {
+            Ok(mut o) => {
+                let r = o.write_all(playlist::export(p, f).as_bytes());
+                drop(o);
+                return match r {
+                    Ok(()) => Ok(to),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&to);
+                        Err(format!("The file couldn't be saved: {e}"))
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("The file couldn't be saved: {e}")),
+        }
+    }
+    Err("There are too many files with this name already.".into())
+}
+
+/// The lyrics in a file beside the song.
+fn beside(song: std::path::PathBuf) -> Option<lyrics::Lyrics> {
+    use std::io::Read;
+    let mut t = String::new();
+    std::fs::File::open(song.with_extension("lrc")).ok()?.take(1 << 20).read_to_string(&mut t).ok()?;
+    Some(lyrics::parse(&t)).filter(|l| *l != lyrics::Lyrics::None)
+}
+
+fn read_list(path: &std::path::Path) -> Result<playlist::Import, String> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).map_err(|_| "This file can't be opened. Check its path.")?;
+    let mut b = Vec::new();
+    f.take(playlist::MAX_FILE + 1).read_to_end(&mut b).map_err(|_| "This file can't be read.")?;
+    playlist::import(&b, &path.file_name().unwrap_or_default().to_string_lossy())
+}
+
+fn wanted(p: &playlist::Playlist) -> Vec<playlist::Wanted> {
+    p.tracks.iter().map(|t| playlist::Wanted { title: t.title.to_string(), artist: t.artist.to_string(), secs: t.secs, track: Some(t.clone()) }).collect()
+}
+
+struct Work {
+    tx: Sender<Msg>,
+    stop: Arc<AtomicBool>,
+    session: Option<librespot_core::Session>,
+}
+
+impl Work {
+    fn tell(&self, s: String) {
+        if !self.stop.load(Relaxed) {
+            let _ = self.tx.send(Msg::App(Event::Work(Some(s))));
+        }
+    }
+
+    /// Turn what is wanted into songs, on `only` this service if given. Also says how many weren't found.
+    fn find(&self, songs: Vec<playlist::Wanted>, only: Option<Service>, doing: &str) -> Result<(Vec<Track>, usize), String> {
+        let (n, mut o, mut missing, mut broken) = (songs.len(), Vec::new(), 0, 0);
+        for (i, w) in songs.into_iter().enumerate() {
+            if self.stop.load(Relaxed) {
+                return Err("Stopped.".into());
+            }
+            if let Some(t) = w.track.as_ref().filter(|t| only.is_none_or(|s| s == t.service)) {
+                if !t.title.is_empty() {
+                    o.push(t.clone());
+                    continue;
+                }
+                // Only its address is known, so the title is asked for.
+                self.tell(format!("{doing} songs: {} of {n}", i + 1));
+                match (t.service, &self.session) {
+                    (Service::YouTube, _) => youtube::one(&t.id),
+                    (Service::Local, _) => Err(String::new()),
+                    (_, Some(s)) => spotify::one(s, &t.id),
+                    _ => return Err("Sign in to Spotify first. Press i.".into()),
+                }
+                .map_or_else(|_| missing += 1, |t| o.extend(t));
+                continue;
+            }
+            self.tell(format!("{doing} songs: {} of {n}", i + 1));
+            let words = playlist::words(&w);
+            let r = match (only, &self.session) {
+                (Some(Service::Spotify), Some(s)) => spotify::search(s, &words),
+                (Some(Service::Spotify), None) => return Err("Sign in to Spotify first. Press i.".into()),
+                _ => youtube::search(&words),
+            };
+            match r {
+                Ok(found) => {
+                    broken = 0;
+                    match playlist::best(&w, &found) {
+                        Some(k) => o.push(found[k].clone()),
+                        None => missing += 1,
+                    }
+                }
+                // One failure can happen; several in a row mean the connection is gone.
+                Err(e) => {
+                    (broken, missing) = (broken + 1, missing + 1);
+                    if broken >= 4 {
+                        return Err(e);
+                    }
+                }
+            }
+            // Gentle with the service.
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        if o.is_empty() { Err("None of these songs could be found.".into()) } else { Ok((o, missing)) }
+    }
+}

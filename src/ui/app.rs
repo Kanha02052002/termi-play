@@ -1,0 +1,3340 @@
+//! Everything the screen knows and every rule about keys and clicks. It never touches the network or the sound device:
+//! it asks for things through `Cmd` and hears back through `Event`, so all of it can be tested.
+use super::paint::{cut, width};
+use super::theme::{self, THEMES};
+use super::vis::{self, BANDS};
+mod pages;
+use crate::explore;
+use crate::history::{self, History};
+use crate::link;
+use crate::local;
+use crate::lyrics::Lyrics;
+use crate::playlist::{Format, Playlist, Playlists};
+use crate::spatial::{KINDS, Kind, Motion, SPOTS, Surround};
+use crate::dsp::{BandWidth, Equalizer, MAX_VOLUME, PRESETS, Parts};
+use crate::model::{List, Service, Track, clock};
+use crate::queue::{Pick, Queue, Repeat, Undone};
+use crate::save;
+use crate::skip::Part;
+use crate::store::{Library, Session, Settings};
+use crate::youtube::{self, Login};
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+pub use pages::{busy, track_of};
+use unicode_segmentation::UnicodeSegmentation;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Key {
+    Char(char),
+    Ctrl(char),
+    Enter,
+    Esc,
+    Tab,
+    BackTab,
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Delete,
+    Backspace,
+}
+
+/// What a click does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Act {
+    Key(Key),
+    Pick(usize, usize),
+    Start(usize, usize),
+    Button(usize, usize),
+    Step(usize, i32),
+    Slide(usize),
+    Focus(usize),
+    Search,
+    Seek,
+    Volume,
+    Cancel,
+    Move(isize),
+    /// A place on the map of the room: line, and lines in all.
+    Map(u8, u8),
+    Page(Page),
+    /// A line of the lyrics.
+    Line(usize),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum ListId {
+    Saved,
+    /// A playlist made here; its songs may come from both services.
+    Own(u64),
+    Spotify(String),
+    YouTube(String),
+    /// All music in the user's folders.
+    Local,
+    Downloads,
+}
+
+impl ListId {
+    pub fn key(&self) -> String {
+        match self {
+            ListId::Saved => "saved".into(),
+            ListId::Local => "local".into(),
+            ListId::Downloads => "downloads".into(),
+            ListId::Own(n) => format!("own:{n}"),
+            ListId::Spotify(s) | ListId::YouTube(s) => s.clone(),
+        }
+    }
+}
+
+/// Something the rest of the program should do.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Cmd {
+    /// Get this song ready and play it from `at`. `Started` or `Failed` answers.
+    Start(Track, f64),
+    Cancel,
+    Prepare(Track),
+    Seek(f64),
+    Pause(bool),
+    Volume(u16),
+    Equalizer,
+    /// A few songs at once, while the full search is still to come.
+    Hint(u64, String),
+    Search(u64, String),
+    /// A search is about to be typed.
+    Warm,
+    Load(ListId),
+    Cover(Track),
+    SignIn(Service, Option<Login>),
+    SignOut(Service),
+    Save,
+    Surround,
+    /// Keep the playlists made here.
+    SaveLists,
+    Export(Playlist, Format),
+    /// Read a playlist from a file.
+    Import(PathBuf),
+    /// Find this playlist's songs on the other service.
+    Carry(Playlist, Service),
+    /// Save this playlist to the account on this service.
+    Upload(Playlist, Service),
+    /// Stop the work on a playlist.
+    StopWork,
+    Link(Service, link::App),
+    Unlink(Service),
+    Page(Service),
+    /// What is new, or the songs of a mood.
+    Explore(Option<String>),
+    Lyrics(Track),
+    /// Which parts of this video aren't music.
+    Parts(Track),
+    Similar(Track),
+    /// The next song fades in over so many seconds.
+    Fade(f32),
+    Download(u64, Track, String),
+    StopDownload(u64),
+    /// Find these Spotify songs on YouTube, to save them.
+    Versions(Vec<Track>, String),
+    /// Look through the music folders.
+    Scan,
+    /// Files and folders dropped on the window.
+    Dropped(Vec<PathBuf>),
+    SaveHistory,
+    SaveDownloads,
+}
+
+#[derive(Clone, Debug)]
+pub enum Account {
+    Out,
+    Busy,
+    In(String),
+    Failed(String),
+}
+
+pub enum Event {
+    Started(Track),
+    /// Song, reason, and whether it will never work.
+    Failed(Track, String, bool),
+    Prepared(Track),
+    Ended,
+    Hint(u64, Vec<Track>),
+    Found(u64, Service, Result<Vec<Track>, String>),
+    Loaded(ListId, Result<List, String>),
+    Shelves(Service, Result<Vec<(ListId, String)>, String>),
+    Account(Service, Account),
+    Cover(Track, u32),
+    Say(String, bool),
+    /// How far the work on a playlist is; None when it is over.
+    Work(Option<String>),
+    /// A playlist that was read or carried over, and how many songs weren't found.
+    NewList(String, Vec<Track>, usize),
+    Linked(Service, Result<(), String>),
+    /// The service ended this link.
+    LinkEnded(Service),
+    Explore(Option<String>, Result<Vec<explore::Shelf>, String>),
+    Moods(Vec<(String, String)>),
+    Lyrics(Track, Result<Lyrics, String>),
+    Parts(Track, Vec<Part>),
+    Similar(Track, Result<Vec<Track>, String>),
+    Download(u64, save::State),
+    /// YouTube's versions of Spotify songs, for which list, and how many weren't found.
+    Versions(Vec<Track>, String, usize),
+    /// Songs found so far in the music folders, then all of them.
+    Scanned(usize),
+    Music(Vec<local::Song>),
+    /// Songs from outside, with a name for them, and whether they should play at once.
+    Bring(String, Vec<Track>, bool),
+}
+
+/// The pages of the middle pane.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Page {
+    Home,
+    Playlists,
+    Explore,
+    Pc,
+    Played,
+    Settings,
+}
+
+/// Every page with its name, and a short one for narrow windows.
+pub const PAGES: [(Page, &str, &str); 6] = [(Page::Home, "Home", "Home"), (Page::Playlists, "Playlists", "Lists"), (Page::Explore, "Explore", "Explore"), (Page::Pc, "This PC", "PC"), (Page::Played, "Played", "Played"), (Page::Settings, "Settings", "Settings")];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SetRow {
+    Fade,
+    Endless,
+    Skip,
+    Lyrics,
+    Dir,
+    Name,
+    Folders,
+    Tags,
+    Cover,
+    Words,
+    AtOnce,
+    Exists,
+    PlaySaved,
+    Density,
+    Effects,
+}
+
+/// A song held by the mouse.
+pub struct Carry {
+    pub track: Track,
+    from: From,
+    pub x: usize,
+    pub y: usize,
+    /// The mouse has moved, so this is no click.
+    pub moved: bool,
+    pub over: Option<Target>,
+}
+
+/// Where a song would go if the mouse let go of it now.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Target {
+    /// Before this added song, or at the end of them.
+    Queue(usize),
+    Own(u64),
+    Place(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mode {
+    Page(Page),
+    List,
+    Lyrics,
+    Search,
+    Help,
+    Themes,
+    Visualizers,
+    Accounts,
+    Equalizer,
+    Surround,
+    /// Which playlist the chosen song goes into.
+    AddTo,
+    /// What to do with the open playlist.
+    Manage,
+    Link(Service),
+}
+
+/// What the line at the top asks for when it isn't a search.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Ask {
+    Cookies,
+    NewList,
+    Rename,
+    Import,
+    Folder,
+    SaveDir,
+    SaveName,
+    ClientId(Service),
+    ClientSecret,
+}
+
+impl Ask {
+    /// What the empty line says.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Ask::Cookies => "Path of your cookies file, then enter",
+            Ask::NewList => "Name of the new playlist, then enter",
+            Ask::Rename => "New name of this playlist, then enter",
+            Ask::Import => "Path of a .json, .m3u8, .csv or .txt file, then enter",
+            Ask::Folder => "Path of a folder with music, then enter",
+            Ask::SaveDir => "Path of the folder for downloads, then enter",
+            Ask::SaveName => "File name, made of {artist} {title} {list}, then enter",
+            Ask::ClientId(_) => "Paste the Client ID, then enter",
+            Ask::ClientSecret => "Paste the client secret, then enter",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SurRow {
+    Kind(usize),
+    Map,
+    Spot,
+    Motion,
+    Amount,
+    Turn,
+    Distance,
+    Echo,
+    Tone,
+    Bass,
+    Speakers,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Sleep {
+    At(f64),
+    AfterSong,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Typing {
+    No,
+    Search,
+    Line(Ask),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum EqRow {
+    On,
+    Preset,
+    Band(usize),
+    Preamp,
+    Headroom,
+    BandWidth,
+    Width,
+    Balance,
+    Limiter,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Job {
+    OpenLink,
+    AllSongs,
+    ResetEq,
+    AddLink,
+    SpotifyIn,
+    SpotifyOut,
+    YouTubeIn,
+    YouTubeFile,
+    YouTubeOut,
+    Density,
+    NewList,
+    ImportList,
+    Into(u64),
+    Rename,
+    Export(Format),
+    Carry(Service),
+    Upload(Service),
+    DeleteList,
+    StopWork,
+    LinkPage(Service),
+    LinkId(Service),
+    Unlink(Service),
+    Linking(Service),
+    Go(Page),
+    /// The same as pressing this key.
+    Press(char),
+    Mood(usize),
+    AllExplore,
+    /// Ask for Explore once more.
+    Again,
+    Folder,
+    DropFolder(usize),
+    Rescan,
+    ClearPlayed,
+    SaveList,
+    KeepList,
+    StopSaving,
+    ClearDone,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum From {
+    List(usize),
+    Found,
+    Return,
+    Added(u64),
+    Upcoming(u32),
+    Recent(usize),
+    Most(usize),
+    /// A song from Explore: shelf and place in it.
+    Shelf(usize, usize),
+}
+
+pub enum Row<'a> {
+    Blank,
+    Head(String, String),
+    Service(Service, String),
+    Note(String),
+    Warn(String),
+    Song(&'a Track, From),
+    Shelf(usize),
+    Do(Job, String, Option<Service>),
+    Theme(usize),
+    Vis(usize),
+    Eq(EqRow),
+    Sur(SurRow),
+    Logo,
+    Find,
+    /// A list from Explore: shelf and place in it.
+    Open(usize, usize),
+    Set(SetRow),
+    Save(usize),
+    Keys([(&'static str, &'static str); 2]),
+    /// Service picture row 0 to 2 (3 is Apple Music's), name, state.
+    Account(Option<Service>, String, String),
+}
+
+impl Row<'_> {
+    pub fn can(&self) -> bool {
+        matches!(self, Row::Song(..) | Row::Shelf(_) | Row::Do(..) | Row::Theme(_) | Row::Vis(_) | Row::Eq(_) | Row::Sur(_) | Row::Find | Row::Open(..) | Row::Set(_) | Row::Save(_))
+    }
+}
+
+/// What a row is about, to find it again when the rows around it change.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Same {
+    Song(Service, Arc<str>, u64),
+    Job(Job),
+    Other(usize),
+    Shelf(String),
+}
+
+pub struct Pending {
+    pub track: Track,
+    /// None plays the current song again.
+    pick: Option<Pick>,
+    at: f64,
+    pub hold: bool,
+    pub since: f64,
+    auto: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Ready {
+    Working,
+    Yes,
+    No,
+}
+
+struct Under {
+    mode: Mode,
+    focus: usize,
+    sel: usize,
+    off: usize,
+}
+
+enum Step {
+    Queue,
+    Equalizer(Equalizer),
+    List(usize, Playlist),
+    Song(u64, usize, Track),
+}
+
+pub struct Shelf {
+    pub id: ListId,
+    pub name: String,
+    pub service: Option<Service>,
+    /// Opened from Explore, and not kept in the library.
+    pub guest: bool,
+}
+
+#[derive(Default)]
+pub struct Found {
+    pub songs: Option<Result<Vec<Track>, String>>,
+    /// These are the quick first answers.
+    hint: bool,
+}
+
+/// Milliseconds without typing before the quick answers and the full search are asked for.
+pub const HINT_WAIT: f64 = 90.0;
+pub const SEARCH_WAIT: f64 = 300.0;
+/// How long the cursor stays on a song before its audio is looked up: in search results, and in lists.
+const REST: [f64; 2] = [200.0, 700.0];
+/// Lines the map of the room takes.
+pub const MAP: usize = 11;
+const NOTE_MS: f64 = 6000.0;
+const COVER_NONE: (u32, u32, f64) = (0, 0, -9999.0);
+
+pub struct App {
+    pub w: usize,
+    pub h: usize,
+    pub focus: usize,
+    pub mode: Mode,
+    stack: Vec<Under>,
+    /// The selected row in each pane, and the first line shown.
+    pub sel: [usize; 3],
+    pub off: [usize; 3],
+    pub glide: [f32; 3],
+    /// What the search goes back to.
+    place: Option<(usize, usize, usize, Mode)>,
+
+    pub queue: Queue,
+    pub shelves: Vec<Shelf>,
+    pub open: usize,
+    pub list: Arc<List>,
+    pub loading: Option<ListId>,
+    pub load_error: Option<String>,
+    pub all: bool,
+    pub library: Library,
+
+    pub typing: Typing,
+    pub text: String,
+    pub path: String,
+    /// The next letter replaces the text.
+    pub fresh: bool,
+    asked: Option<f64>,
+    hinted: bool,
+    /// The song under the cursor, and since when.
+    rest: Option<(Track, f64)>,
+    seq: u64,
+    pub found: [Found; 2],
+    want: bool,
+
+    pub pending: Option<Pending>,
+    pub prep: Option<(Track, Ready)>,
+    /// The player holds the current song; false after a restart, until it plays.
+    loaded: bool,
+    pub paused: bool,
+    pub ended: bool,
+    pub at: f64,
+    pub failed: HashSet<Arc<str>>,
+    misses: u8,
+
+    /// Playlists made here.
+    pub own: Playlists,
+    /// The song that is about to go into a playlist.
+    adding: Option<Track>,
+    /// What the work on a playlist is doing.
+    pub work: Option<String>,
+    pub linked: [bool; 2],
+    client: String,
+    /// The sound that is being placed on the map, and whether the arrow keys move it.
+    pub spot: usize,
+    pub placing: bool,
+    /// The mouse holds a sound.
+    pub dragging: bool,
+    /// Seconds the surround movement has run.
+    pub room_clock: f32,
+    sleep: Option<Sleep>,
+    /// The playing Spotify song comes from YouTube.
+    pub borrowed: bool,
+    /// The question for similar songs is still open.
+    asking: bool,
+    /// The lyrics couldn't be asked for.
+    pub no_answer: bool,
+    told: bool,
+    /// The song ended while the next one was still getting ready.
+    over: bool,
+
+    pub set: Settings,
+    pub muted: bool,
+    pub accounts: [Account; 2],
+    /// Width of a cell in dots.
+    pub dots: usize,
+    pub memory: u32,
+
+    pub msg: String,
+    pub bad: bool,
+    ask: Option<Key>,
+    undo: Vec<Step>,
+    clicked: (f64, Option<Act>),
+    pub quit: bool,
+
+    // ---- pages, lyrics, downloads ----
+    /// The page that lists and searches go back to, and where the cursor was on each.
+    pub page: Page,
+    spots: [(usize, usize); 6],
+    pub explore: Option<Result<Vec<explore::Shelf>, String>>,
+    exploring: bool,
+    moods: Vec<(String, String)>,
+    /// The open mood, and its lists when they are here.
+    mood: Option<(usize, Option<Result<Vec<explore::Shelf>, String>>)>,
+    pub history: History,
+    /// The played songs as the pages show them.
+    recent: Vec<Track>,
+    most: Vec<Track>,
+    /// Seconds of this song that were heard, and whether it counts as played.
+    listened: f64,
+    counted: bool,
+    pub lyrics: Option<Lyrics>,
+    /// When the lyrics were last scrolled by hand.
+    read_at: f64,
+    lit_was: Option<usize>,
+    /// The parts of this song that aren't music.
+    talk: Vec<Part>,
+    /// All of them, for when the song is repeated.
+    all_talk: Vec<Part>,
+    /// The queue has ended, and goes on when similar songs arrive.
+    more: bool,
+    /// The song that already began to fade, and the one similar songs were asked for.
+    faded: Option<Arc<str>>,
+    asked_for: Option<Arc<str>>,
+    pub items: Vec<save::Item>,
+    items_n: u64,
+    /// Saved songs and their files.
+    pub downloads: Vec<(Track, PathBuf)>,
+    pub music: Vec<local::Song>,
+    /// Songs found so far while the music folders are looked through.
+    scanning: Option<usize>,
+    pub carry: Option<Carry>,
+    /// Seconds since 1970, told by the main loop.
+    pub clock: u64,
+    pub cmds: Vec<Cmd>,
+
+    // ---- motion ----
+    pub t: f64,
+    pub vt: f64,
+    pub theme: usize,
+    pub vis: usize,
+    pub wide: bool,
+    fade: Option<(usize, f64)>,
+    pub flash: Option<(u64, f64)>,
+    pub changed: f64,
+    pub view: f64,
+    pub msg_at: f64,
+    pub line_at: f64,
+    pub vis_at: f64,
+    pub trails: Vec<(usize, usize, f64)>,
+    pub shown: f64,
+    pub vol: f32,
+    pub eq_shown: [f32; 10],
+    /// Cover on show, the one before it, and when it changed.
+    pub cover: (u32, u32, f64),
+    pub band: [f32; BANDS],
+    pub peak: [f32; BANDS],
+    hold: [f32; BANDS],
+    pub vu: [f32; 2],
+    swing: [f32; 2],
+    pub past: VecDeque<[f32; BANDS]>,
+    pub past_at: f64,
+    pub parts: Parts,
+    /// Drum hits of the last seconds: which drum (0 kick, 1 snare, 2 hi-hat) and when, newest first.
+    pub hits: VecDeque<(u8, f64)>,
+    /// The outline of the sound.
+    pub wave: [f32; crate::dsp::WAVE],
+    /// Runs faster the more the music does.
+    pub travel: f64,
+}
+
+fn count(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
+pub fn lines(t: &str, room: usize) -> Vec<String> {
+    let mut o = vec![String::new()];
+    for w in t.split(' ') {
+        let last = o.len() - 1;
+        if !o[last].is_empty() && width(&o[last]) + 1 + width(w) > room {
+            o.push(w.into());
+        } else {
+            if !o[last].is_empty() {
+                o[last].push(' ');
+            }
+            o[last].push_str(w);
+        }
+    }
+    o
+}
+
+fn slot(s: Service) -> usize {
+    (s == Service::YouTube) as usize
+}
+
+impl App {
+    pub fn new(set: Settings, library: Library, seed: u64) -> App {
+        let theme = theme::find(&set.theme);
+        let vis = vis::NAMES.iter().position(|v| v.0 == set.visualizer).unwrap_or(0);
+        let mut a = App {
+            w: 120,
+            h: 30,
+            focus: 1,
+            mode: Mode::Page(Page::Home),
+            stack: Vec::new(),
+            sel: [0; 3],
+            off: [0; 3],
+            glide: [0.0; 3],
+            place: None,
+            queue: Queue::new(seed),
+            shelves: Vec::new(),
+            open: 0,
+            list: Arc::new(List { from: ListId::Saved.key(), name: "Saved songs".into(), tracks: library.saved.clone() }),
+            loading: None,
+            load_error: None,
+            all: false,
+            typing: Typing::No,
+            text: String::new(),
+            path: String::new(),
+            fresh: false,
+            asked: None,
+            hinted: false,
+            rest: None,
+            seq: 0,
+            found: Default::default(),
+            want: false,
+            pending: None,
+            prep: None,
+            loaded: false,
+            paused: true,
+            ended: false,
+            at: 0.0,
+            failed: HashSet::new(),
+            misses: 0,
+            muted: false,
+            accounts: [Account::Out, Account::Out],
+            dots: 10,
+            memory: 0,
+            msg: String::new(),
+            bad: false,
+            ask: None,
+            undo: Vec::new(),
+            clicked: (-9999.0, None),
+            quit: false,
+            page: Page::Home,
+            spots: [(0, 0); 6],
+            explore: None,
+            moods: Vec::new(),
+            exploring: false,
+            mood: None,
+            history: History::default(),
+            recent: Vec::new(),
+            most: Vec::new(),
+            listened: 0.0,
+            counted: false,
+            lyrics: None,
+            read_at: -9999.0,
+            lit_was: None,
+            talk: Vec::new(),
+            all_talk: Vec::new(),
+            asking: false,
+            no_answer: false,
+            more: false,
+            faded: None,
+            asked_for: None,
+            items: Vec::new(),
+            items_n: 0,
+            downloads: Vec::new(),
+            music: Vec::new(),
+            scanning: None,
+            carry: None,
+            clock: 0,
+            cmds: Vec::new(),
+            t: 0.0,
+            vt: 0.0,
+            theme,
+            vis,
+            wide: false,
+            fade: None,
+            flash: None,
+            changed: -9999.0,
+            view: 0.0,
+            msg_at: -9999.0,
+            line_at: 0.0,
+            vis_at: -9999.0,
+            trails: Vec::new(),
+            shown: 0.0,
+            vol: if set.volume > MAX_VOLUME { 100.0 } else { set.volume as f32 },
+            eq_shown: set.equalizer.gain,
+            cover: COVER_NONE,
+            band: [0.0; BANDS],
+            peak: [0.0; BANDS],
+            hold: [0.0; BANDS],
+            vu: [0.0; 2],
+            swing: [0.0; 2],
+            past: VecDeque::new(),
+            past_at: 0.0,
+            parts: Parts::default(),
+            hits: VecDeque::new(),
+            wave: [0.0; crate::dsp::WAVE],
+            travel: 0.0,
+            own: Playlists::default(),
+            adding: None,
+            work: None,
+            linked: [false; 2],
+            client: String::new(),
+            spot: 0,
+            placing: false,
+            dragging: false,
+            room_clock: 0.0,
+            sleep: None,
+            borrowed: false,
+            told: false,
+            over: false,
+            set,
+            library,
+        };
+        a.set.volume = a.set.volume.min(MAX_VOLUME);
+        a.shelve(Service::Spotify, Vec::new());
+        a.fix(1);
+        a
+    }
+
+    /// Put back what was playing when the program closed. Nothing plays until you ask.
+    pub fn restore(&mut self, s: Session) {
+        self.queue.shuffle = s.shuffle;
+        self.queue.repeat = s.repeat;
+        self.queue.restore(s.added, s.context, s.now);
+        if let Some(t) = self.now().cloned() {
+            // A song that was all but over starts again.
+            self.at = if t.secs > 0 && s.at > t.secs as f64 - 5.0 { 0.0 } else { s.at.max(0.0) };
+            if t.service == Service::YouTube || !crate::spotify::remembered() {
+                self.cmds.push(Cmd::Warm);
+            }
+            self.shown = self.at;
+            self.cmds.push(Cmd::Cover(t));
+        }
+        self.fix(0);
+    }
+
+    pub fn session(&self) -> Session {
+        Session { added: self.queue.added.clone(), context: self.queue.context.clone(), now: self.now().cloned(), at: self.at, shuffle: self.queue.shuffle, repeat: self.queue.repeat }
+    }
+
+    pub fn now(&self) -> Option<&Track> {
+        self.queue.playing()
+    }
+
+    // ---- messages ----
+
+    pub fn say(&mut self, m: impl Into<String>) {
+        self.msg = m.into();
+        self.bad = false;
+        self.msg_at = self.t;
+    }
+    pub fn warn(&mut self, m: impl Into<String>) {
+        self.say(m);
+        self.bad = true;
+    }
+    fn hush(&mut self) {
+        self.msg.clear();
+        self.ask = None;
+    }
+
+    // ---- layout ----
+
+    pub fn small(&self) -> bool {
+        self.w < 64 || self.h < 18
+    }
+    /// Panes on screen with their widths. Wide windows show three, medium ones two, narrow ones one.
+    pub fn slots(&self) -> Vec<(usize, usize)> {
+        let w = self.w;
+        if w >= 120 {
+            let (l, r) = if w >= 200 { (42, 60) } else if w >= 160 { (36, 46) } else { (31, 32) };
+            return vec![(0, l), (1, w - l - r - 2), (2, r)];
+        }
+        if w >= 84 { vec![(if self.focus == 0 || self.carry.as_ref().is_some_and(|c| c.moved) { 0 } else { 2 }, 36), (1, w - 37)] } else { vec![(self.focus, w)] }
+    }
+    pub fn width_of(&self, p: usize) -> usize {
+        self.slots().iter().find(|s| s.0 == p).map_or(if self.w >= 84 { 36 } else { self.w }, |s| s.1)
+    }
+    /// Rows of the player block: more air when there is room.
+    pub fn player_rows(&self) -> usize {
+        if self.h >= 30 { 5 } else { 3 }
+    }
+    pub fn body(&self) -> usize {
+        self.h - 6 - self.player_rows()
+    }
+    pub fn stage_rows(&self) -> usize {
+        if self.w < 84 { 0 } else if self.body() >= 18 { self.body() * 42 / 100 } else { 5 }
+    }
+    pub fn stage_seen(&self) -> bool {
+        self.wide || (self.stage_rows() > 0 && self.slots().iter().any(|s| s.0 == 2))
+    }
+    /// Lines for rows in a pane: its title, the line above and the line below are not counted.
+    pub fn lines(&self, p: usize) -> usize {
+        self.body().saturating_sub(3 + if p == 2 && self.w >= 84 { self.stage_rows() } else { 0 }).max(1)
+    }
+
+    // ---- rows ----
+
+    pub fn height(&self, r: &Row) -> usize {
+        match r {
+            Row::Song(..) | Row::Shelf(_) if self.set.roomy => 2,
+            Row::Sur(SurRow::Map) => MAP,
+            Row::Logo if self.lines(1) >= 16 => 4,
+            _ => 1,
+        }
+    }
+
+    pub fn is_link(&self) -> bool {
+        Self::linked(&self.text)
+    }
+
+    fn linked(t: &str) -> bool {
+        let t = t.trim();
+        !t.contains(' ') && (t.starts_with("https://") || t.starts_with("http://") || youtube::is_address(t) || crate::spotify::address(t).is_some() || t.starts_with("open.spotify.com/"))
+    }
+
+    /// The playlist or album in the pasted address.
+    fn link(&self) -> Option<ListId> {
+        youtube::list_id(&self.text).map(ListId::YouTube).or_else(|| crate::spotify::address(&self.text).filter(|u| !u.contains(":track:")).map(ListId::Spotify))
+    }
+
+    /// The service of the single song in the pasted address.
+    fn link_song(&self) -> Option<Service> {
+        if youtube::song_id(&self.text).is_some() { Some(Service::YouTube) } else { crate::spotify::address(&self.text).filter(|u| u.contains(":track:")).map(|_| Service::Spotify) }
+    }
+
+    fn matches<'a>(&'a self) -> impl Iterator<Item = (usize, &'a Track)> {
+        let words: Vec<String> = self.text.to_lowercase().split_whitespace().map(String::from).collect();
+        self.list.tracks.iter().enumerate().filter(move |(_, t)| {
+            let own = format!("{} {}", t.title, t.artist).to_lowercase();
+            words.iter().all(|w| own.contains(w.as_str()))
+        })
+    }
+
+    /// The last search was typed and its answers are still on the way.
+    pub fn waiting(&self) -> bool {
+        let open = |s: Service| self.found[slot(s)].songs.is_none() && (s == Service::YouTube || self.spotify_in());
+        if self.mode != Mode::Search || self.text.trim().is_empty() {
+            return false;
+        }
+        if self.is_link() { self.link_song().map(|s| self.found_by(s)).is_some_and(open) } else { open(Service::YouTube) || open(Service::Spotify) }
+    }
+
+    /// Where the song of a link is looked for: without Spotify its songs come from YouTube.
+    fn found_by(&self, s: Service) -> Service {
+        if self.spotify_in() { s } else { Service::YouTube }
+    }
+
+    pub fn spotify_in(&self) -> bool {
+        matches!(self.accounts[0], Account::In(_))
+    }
+
+    pub fn rows(&self, p: usize) -> Vec<Row<'_>> {
+        match p {
+            0 => self.queue_rows(),
+            // The lyrics are drawn by themselves.
+            2 => Vec::new(),
+            _ => self.wrap(match self.mode {
+                Mode::Page(p) => self.page_rows(p),
+                Mode::Lyrics => Vec::new(),
+                Mode::List => self.list_rows(),
+                Mode::Search => self.search_rows(),
+                Mode::Help => self.help_rows(),
+                Mode::Themes => (0..THEMES.len()).map(Row::Theme).chain([Row::Blank, Row::Do(Job::Density, format!("Song rows: {}", if self.set.roomy { "roomy" } else { "compact" }), None)]).collect(),
+                Mode::Visualizers => (0..vis::NAMES.len()).map(Row::Vis).collect(),
+                Mode::Accounts => self.account_rows(),
+                Mode::Equalizer => self.eq_rows(),
+                Mode::Surround => self.surround_rows(),
+                Mode::AddTo => self.add_rows(),
+                Mode::Manage => self.manage_rows(),
+                Mode::Link(s) => self.link_rows(s),
+            }),
+        }
+    }
+
+    /// Break long notes over several rows.
+    fn wrap<'a>(&self, rows: Vec<Row<'a>>) -> Vec<Row<'a>> {
+        let room = self.width_of(1) - 6;
+        let long = |r: &Row| matches!(r, Row::Note(t) | Row::Warn(t) if t.len() > room);
+        if !rows.iter().any(long) {
+            return rows;
+        }
+        rows.into_iter().flat_map(|r| match r {
+            Row::Note(t) => lines(&t, room).into_iter().map(Row::Note).collect(),
+            Row::Warn(t) => lines(&t, room).into_iter().map(Row::Warn).collect(),
+            r => vec![r],
+        }).collect()
+    }
+
+    fn library_rows(&self) -> Vec<Row<'_>> {
+        let mut o = vec![Row::Head("ON THIS PC".into(), String::new()), Row::Shelf(0)];
+        o.extend(self.shelves.iter().enumerate().filter(|(_, f)| matches!(f.id, ListId::Own(_))).map(|(i, _)| Row::Shelf(i)));
+        o.extend([Row::Do(Job::NewList, "New playlist".into(), None), Row::Do(Job::ImportList, "Import a playlist".into(), None), Row::Blank]);
+        for s in [Service::Spotify, Service::YouTube] {
+            o.push(Row::Service(s, s.name().to_uppercase()));
+            let n = o.len();
+            o.extend(self.shelves.iter().enumerate().filter(|(_, f)| f.service == Some(s) && !f.guest).map(|(i, _)| Row::Shelf(i)));
+            if o.len() == n {
+                match (s, &self.accounts[slot(s)]) {
+                    (_, Account::Busy) => o.push(Row::Note("  Signing in...".into())),
+                    (Service::Spotify, Account::In(_)) => o.push(Row::Note("  No playlists.".into())),
+                    (Service::Spotify, _) => o.push(Row::Do(Job::SpotifyIn, "Sign in".into(), None)),
+                    _ => o.push(Row::Note("  Search works now.".into())),
+                }
+            }
+            o.push(Row::Blank);
+        }
+        o.push(Row::Do(Job::AddLink, "Add a link".into(), None));
+        o
+    }
+
+    fn list_rows(&self) -> Vec<Row<'_>> {
+        if let Some(e) = &self.load_error {
+            return vec![Row::Blank, Row::Warn(e.clone())];
+        }
+        if self.loading.is_some() {
+            return vec![Row::Blank, Row::Note("Loading songs...".into())];
+        }
+        if self.list.tracks.is_empty() && matches!(self.shelves[self.open].id, ListId::Own(_)) {
+            return ["", "This playlist is empty.", "", "Press o on any song, from Spotify or YouTube, to put it in here.", "Press O to rename, import, export or delete playlists."].iter().map(|s| Row::Note(s.to_string())).collect();
+        }
+        if self.list.tracks.is_empty() && self.shelves[self.open].id == ListId::Downloads {
+            return ["", "Nothing is saved yet.", "", "Press d on any YouTube song to save it to this PC.", "Press O on a playlist to save all of it."].iter().map(|s| Row::Note(s.to_string())).collect();
+        }
+        if self.list.tracks.is_empty() && self.shelves[self.open].id == ListId::Local {
+            return ["", "No music yet.", "", "Add a folder with your music under This PC."].iter().map(|s| Row::Note(s.to_string())).collect();
+        }
+        if self.list.tracks.is_empty() {
+            return ["", "Nothing here yet.", "", "Press / and type a song or artist. YouTube needs no account.", "Press f on any song to keep it in this list.", "Press i to sign in to Spotify or YouTube."].iter().map(|s| Row::Note(s.to_string())).collect();
+        }
+        self.list.tracks.iter().enumerate().map(|(i, t)| Row::Song(t, From::List(i))).collect()
+    }
+
+    fn search_rows(&self) -> Vec<Row<'_>> {
+        if self.text.trim().is_empty() {
+            return ["", "Type a song or artist, or paste a YouTube or Spotify link."].iter().map(|s| Row::Note(s.to_string())).collect();
+        }
+        if self.is_link() {
+            let (song, list) = (self.link_song(), self.link());
+            let mut o = Vec::new();
+            if let Some(s) = song {
+                let by = self.found_by(s);
+                o.push(Row::Service(by, if by == s { "SONG FROM YOUR LINK" } else { "YOUR SPOTIFY SONG ON YOUTUBE" }.into()));
+                match &self.found[slot(by)].songs {
+                    None => o.push(Row::Note("  Getting the song...".into())),
+                    Some(Err(e)) => o.push(Row::Warn(format!("  {e}"))),
+                    Some(Ok(v)) => o.extend(v.iter().map(|t| Row::Song(t, From::Found))),
+                }
+                o.push(Row::Blank);
+            }
+            if let Some(l) = list {
+                let (s, what) = match &l {
+                    ListId::YouTube(i) if i.starts_with("RD") && !crate::youtube::made_by_hand(i) => (Service::YouTube, "mix"),
+                    ListId::YouTube(_) => (Service::YouTube, "playlist"),
+                    ListId::Spotify(u) if u.contains(":album:") => (Service::Spotify, "album"),
+                    _ => (Service::Spotify, "playlist"),
+                };
+                o.push(Row::Do(Job::OpenLink, if song.is_some() { format!("Open the {what} it belongs to") } else { format!("Open this {} {what}", s.name()) }, Some(s)));
+            } else if song.is_none() {
+                o.push(Row::Note("This link isn't a song, album or playlist from YouTube or Spotify.".into()));
+                o.push(Row::Note("With a short link, open it in the browser first and copy the full address.".into()));
+            }
+            return o;
+        }
+        let mut o = Vec::new();
+        let here: Vec<_> = self.matches().collect();
+        if !here.is_empty() {
+            o.push(Row::Head(format!("IN {}", self.list.name.to_uppercase()), count(here.len(), "song")));
+            o.extend(here.into_iter().map(|(i, t)| Row::Song(t, From::List(i))));
+            o.push(Row::Blank);
+        }
+        for s in [Service::Spotify, Service::YouTube] {
+            o.push(Row::Service(s, s.name().to_uppercase()));
+            match &self.found[slot(s)].songs {
+                _ if s == Service::Spotify && !self.spotify_in() => o.push(Row::Do(Job::SpotifyIn, "Sign in to search Spotify too".into(), None)),
+                None => o.push(Row::Note(format!("  Searching {}...", s.name()))),
+                Some(Err(e)) => o.push(Row::Warn(format!("  {e}"))),
+                Some(Ok(v)) if v.is_empty() => o.push(Row::Note("  Nothing matches. Try fewer words.".into())),
+                Some(Ok(v)) => o.extend(v.iter().map(|t| Row::Song(t, From::Found))),
+            }
+            o.push(Row::Blank);
+        }
+        o
+    }
+
+    fn queue_rows(&self) -> Vec<Row<'_>> {
+        const FEW: usize = 5;
+        let mut o = Vec::new();
+        let back: Vec<_> = self.queue.returning().take(3).collect();
+        if !back.is_empty() {
+            o.push(Row::Head("RETURN TO".into(), String::new()));
+            o.extend(back.into_iter().map(|t| Row::Song(t, From::Return)));
+            o.push(Row::Blank);
+        }
+        o.push(Row::Head("ADDED BY YOU".into(), if self.queue.added.is_empty() { String::new() } else { "tools".into() }));
+        if self.queue.added.is_empty() {
+            o.push(Row::Note("  Press a on a song, or drag it here.".into()));
+        }
+        o.extend(self.queue.added.iter().map(|e| Row::Song(&e.track, From::Added(e.uid))));
+        o.push(Row::Blank);
+        let Some(c) = &self.queue.context else { return o };
+        o.push(Row::Head(format!("THEN FROM {}", c.list.name.to_uppercase()), String::new()));
+        let left = c.order.len() - (c.pos + 1).min(c.order.len());
+        if left == 0 {
+            o.push(Row::Note(if self.queue.repeat == Repeat::List { "  Starts again from the top." } else { if self.similar_follow() { "  Similar songs follow." } else { "  Nothing. This is the last song." } }.into()));
+        }
+        o.extend(self.queue.upcoming().take(if self.all { usize::MAX } else { FEW }).map(|(i, t)| Row::Song(t, From::Upcoming(i))));
+        if left > FEW {
+            o.push(Row::Do(Job::AllSongs, if self.all { "Show fewer".into() } else { format!("Show {} more", left - FEW) }, None));
+        }
+        o
+    }
+
+    fn eq_rows(&self) -> Vec<Row<'_>> {
+        use EqRow::*;
+        let mut o = vec![Row::Eq(On), Row::Eq(Preset), Row::Blank];
+        o.extend((0..10).map(|b| Row::Eq(Band(b))));
+        o.push(Row::Blank);
+        o.push(Row::Head("ADVANCED".into(), String::new()));
+        o.extend([Preamp, Headroom, BandWidth, Width, Balance, Limiter].map(Row::Eq));
+        o.push(Row::Blank);
+        o.push(Row::Do(Job::ResetEq, "Set everything back to normal".into(), None));
+        o
+    }
+
+    fn surround_rows(&self) -> Vec<Row<'_>> {
+        let k = self.set.surround.kind;
+        let mut o: Vec<Row> = (0..KINDS.len()).map(|i| Row::Sur(SurRow::Kind(i))).collect();
+        o.extend([Row::Blank, Row::Head("WHERE THE SOUNDS ARE".into(), if self.placing { "arrows move it, enter when done".into() } else { "drag a sound, or press enter".into() }), Row::Sur(SurRow::Map), Row::Sur(SurRow::Spot), Row::Sur(SurRow::Motion), Row::Blank, Row::Head("SETTINGS".into(), String::new()), Row::Sur(SurRow::Amount)]);
+        if matches!(k, Kind::EightD | Kind::SixteenD | Kind::Room) {
+            o.push(Row::Sur(SurRow::Turn));
+        }
+        o.push(Row::Sur(SurRow::Distance));
+        // On speakers only the halls have an echo: the room they stand in has its own.
+        let hall = matches!(k, Kind::SmallRoom | Kind::Club | Kind::Cinema | Kind::ConcertHall | Kind::Cathedral | Kind::OpenAir | Kind::FrontRow);
+        if hall || (!self.set.surround.speakers && !matches!(k, Kind::Natural | Kind::Wide)) {
+            o.extend([SurRow::Echo, SurRow::Tone].map(Row::Sur));
+        }
+        o.push(Row::Sur(SurRow::Bass));
+        o.push(Row::Sur(SurRow::Speakers));
+        o
+    }
+
+    fn add_rows(&self) -> Vec<Row<'_>> {
+        let mut o = vec![Row::Blank];
+        if let Some(t) = &self.adding {
+            o.extend([Row::Note(format!("Put {} into:", cut(&t.title, 50))), Row::Blank]);
+        }
+        o.extend(self.own.all.iter().rev().map(|p| Row::Do(Job::Into(p.id), format!("{}   {}", p.name, count(p.tracks.len(), "song")), None)));
+        o.push(Row::Do(Job::NewList, "New playlist".into(), None));
+        o
+    }
+
+    /// The playlist made here that is open.
+    fn own_open(&self) -> Option<&Playlist> {
+        match self.shelves.get(self.open)?.id {
+            ListId::Own(id) => self.own.get(id),
+            _ => None,
+        }
+    }
+
+    /// Any open list as a playlist, so that lists of the services can be exported and carried over too.
+    fn as_playlist(&self) -> Playlist {
+        self.own_open().cloned().unwrap_or_else(|| Playlist { id: 0, name: self.list.name.clone(), tracks: self.list.tracks.clone() })
+    }
+
+    fn manage_rows(&self) -> Vec<Row<'_>> {
+        let n = |s: Service| self.list.tracks.iter().filter(|t| t.service == s).count();
+        let mut o = vec![Row::Blank, Row::Note(format!("{}: {} from Spotify, {} from YouTube, {} on this PC", cut(&self.list.name, 40), n(Service::Spotify), n(Service::YouTube), n(Service::Local)))];
+        if self.shelves[self.open].guest {
+            o.extend([Row::Blank, Row::Do(Job::KeepList, "Keep it in my playlists".into(), None)]);
+        }
+        if let Some(w) = &self.work {
+            o.extend([Row::Warn(w.clone()), Row::Do(Job::StopWork, "Stop this".into(), None)]);
+        }
+        o.extend([
+            Row::Blank,
+            Row::Head("DOWNLOAD".into(), String::new()),
+            Row::Do(Job::SaveList, "Save every song to this PC".into(), None),
+            Row::Blank,
+            Row::Head("EXPORT TO A FILE".into(), String::new()),
+            Row::Do(Job::Export(Format::Json), "TermiPlay file (.json), keeps everything".into(), None),
+            Row::Do(Job::Export(Format::M3u8), "Playlist file (.m3u8), for other players".into(), None),
+            Row::Do(Job::Export(Format::Csv), "Table (.csv), for spreadsheets and playlist services".into(), None),
+            Row::Blank,
+            Row::Head("CARRY OVER".into(), String::new()),
+            Row::Do(Job::Carry(Service::YouTube), "Make a copy with every song from YouTube".into(), Some(Service::YouTube)),
+            Row::Do(Job::Carry(Service::Spotify), "Make a copy with every song from Spotify".into(), Some(Service::Spotify)),
+            Row::Do(Job::Upload(Service::YouTube), "Save it to my YouTube account".into(), Some(Service::YouTube)),
+            Row::Do(Job::Upload(Service::Spotify), "Save it to my Spotify account".into(), Some(Service::Spotify)),
+            Row::Blank,
+            Row::Head("PLAYLISTS ON THIS PC".into(), String::new()),
+            Row::Do(Job::NewList, "New playlist".into(), None),
+            Row::Do(Job::ImportList, "Import a playlist".into(), None),
+        ]);
+        if self.own_open().is_some() {
+            o.extend([Row::Do(Job::Rename, "Rename this playlist".into(), None), Row::Do(Job::DeleteList, "Delete this playlist".into(), None)]);
+        }
+        o
+    }
+
+    fn link_rows(&self, s: Service) -> Vec<Row<'_>> {
+        let on = self.linked[slot(s)];
+        let mut o = vec![Row::Blank, Row::Account(Some(s), s.name().into(), if on { "linked".into() } else { "not linked".into() }), Row::Blank];
+        if on {
+            o.extend([Row::Note("TermiPlay can save playlists to this account.".into()), Row::Blank, Row::Do(Job::Unlink(s), format!("Unlink {}", s.name()), None)]);
+            return o;
+        }
+        o.push(Row::Note(format!("{} only lets you save playlists through your own free key. Once:", s.name())));
+        o.extend(link::steps(s).iter().map(|l| Row::Note(l.to_string())));
+        o.extend([Row::Blank, Row::Do(Job::LinkPage(s), "Open that page in the browser".into(), None), Row::Do(Job::LinkId(s), "Enter the Client ID".into(), None)]);
+        o
+    }
+
+    fn account_rows(&self) -> Vec<Row<'_>> {
+        let state = |s: Service| match &self.accounts[slot(s)] {
+            Account::Out if s == Service::YouTube => "ready without an account".to_string(),
+            Account::Out => "signed out".into(),
+            Account::Busy => "signing in...".into(),
+            Account::In(n) if n.is_empty() => "signed in".into(),
+            Account::In(n) => format!("signed in as {n}"),
+            Account::Failed(_) => "not signed in".into(),
+        };
+        let mut o = vec![Row::Blank, Row::Account(Some(Service::Spotify), "Spotify".into(), state(Service::Spotify))];
+        if let Account::Failed(e) = &self.accounts[0] {
+            o.push(Row::Warn(e.clone()));
+        }
+        if self.spotify_in() {
+            o.push(Row::Do(Job::SpotifyOut, "Sign out of Spotify".into(), None));
+        } else {
+            o.push(Row::Do(Job::SpotifyIn, "Sign in to Spotify".into(), None));
+        }
+        o.extend([Row::Note(if matches!(self.accounts[0], Account::Busy) { "Finish in the browser page that opened. If it shows your account, just press Agree." } else { "Signing in needs Premium and opens your browser once." }.into()), Row::Note("Without Premium, Spotify songs play from YouTube: paste a link, or import a playlist.".into()), Row::Blank, Row::Account(Some(Service::YouTube), "YouTube".into(), state(Service::YouTube))]);
+        if let Account::Failed(e) = &self.accounts[1] {
+            o.push(Row::Warn(e.clone()));
+        }
+        if matches!(self.accounts[1], Account::In(_)) || (self.set.youtube.is_some() && matches!(self.accounts[1], Account::Failed(_))) {
+            o.push(Row::Do(Job::YouTubeOut, "Disconnect this YouTube account".into(), None));
+        } else {
+            o.push(Row::Do(Job::YouTubeIn, "Sign in to YouTube".into(), None));
+            o.push(Row::Do(Job::YouTubeFile, "Use a cookies file".into(), None));
+        }
+        o.extend([
+            Row::Note("A free account or Premium both work. It adds your own playlists and liked music.".into()),
+            Row::Note(if matches!(self.accounts[1], Account::Busy) { "Sign in in the window that opened, then close that window. TermiPlay goes on by itself." } else { "Signing in opens a browser window. Sign in there, then close it. The login stays on this PC." }.into()),
+            Row::Blank,
+            Row::Head("SAVE PLAYLISTS TO YOUR ACCOUNTS".into(), String::new()),
+            Row::Do(Job::Linking(Service::Spotify), format!("Spotify: {}", if self.linked[0] { "linked" } else { "link it with your own key" }), Some(Service::Spotify)),
+            Row::Do(Job::Linking(Service::YouTube), format!("YouTube: {}", if self.linked[1] { "linked" } else { "link it with your own key" }), Some(Service::YouTube)),
+            Row::Blank,
+            Row::Account(None, "Apple Music".into(), "not available".into()),
+            Row::Note("Apple's player only runs on its own platforms and on web pages.".into()),
+            Row::Blank,
+            Row::Note(format!("Memory in use: {} MB", self.memory)),
+        ]);
+        o
+    }
+
+    fn help_rows(&self) -> Vec<Row<'_>> {
+        const E: (&str, &str) = ("", "");
+        let (a, b) = (HELP_A, HELP_B);
+        if self.width_of(1) >= 96 {
+            return (0..a.len().max(b.len())).map(|i| Row::Keys([a.get(i).copied().unwrap_or(E), b.get(i).copied().unwrap_or(E)])).collect();
+        }
+        a.iter().chain([&E]).chain(b).map(|k| Row::Keys([*k, E])).collect()
+    }
+
+    // ---- selection and scrolling ----
+
+    /// First line of every row, and the number of lines in all.
+    pub fn offsets(&self, rows: &[Row]) -> (Vec<usize>, usize) {
+        let mut at = 0;
+        let mut v = Vec::with_capacity(rows.len());
+        for r in rows {
+            v.push(at);
+            at += self.height(r);
+        }
+        (v, at)
+    }
+
+    /// Move the selection to a row that can be selected, and the view to the selection.
+    pub fn fix(&mut self, p: usize) {
+        if p == 2 || (p == 1 && self.mode == Mode::Lyrics) {
+            return; // follows the song
+        }
+        let (sel, off) = {
+            let rows = self.rows(p);
+            let (at, total) = self.offsets(&rows);
+            let v = self.lines(p);
+            let most = total.saturating_sub(v);
+            let s = self.sel[p].min(rows.len().saturating_sub(1));
+            let s = (s..rows.len()).chain((0..s).rev()).find(|&i| rows[i].can()).unwrap_or(0);
+            let mut off = self.off[p].min(most);
+            if rows.get(s).is_some_and(Row::can) {
+                // The map has to be seen whole; for the others their first line is enough.
+                let tall = |r: &Row| if matches!(r, Row::Sur(SurRow::Map)) { self.height(r) } else { 1 };
+                let first = rows.iter().take(s).all(|r| !r.can());
+                if first && at[s] < v {
+                    off = 0;
+                } else if at[s] < off {
+                    off = at[s];
+                } else if at[s] + tall(&rows[s]) > off + v {
+                    off = (at[s] + tall(&rows[s])).saturating_sub(v).min(at[s]);
+                }
+            }
+            (s, off.min(most))
+        };
+        self.sel[p] = sel;
+        self.off[p] = off;
+    }
+
+    fn leave(&mut self, p: usize) {
+        let t = self.t;
+        self.trails.retain(|r| t - r.2 < 280.0);
+        self.trails.push((p, self.sel[p], t));
+        if self.trails.len() > 6 {
+            self.trails.remove(0);
+        }
+    }
+
+    fn step(&mut self, p: usize, d: isize) {
+        if p == 2 || (p == 1 && self.mode == Mode::Lyrics) {
+            return self.scroll_lyrics(p, d);
+        }
+        let to = {
+            let rows = self.rows(p);
+            if !rows.iter().any(Row::can) {
+                None
+            } else {
+                let can: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].can()).collect();
+                let k = can.iter().position(|&i| i >= self.sel[p]).unwrap_or(can.len() - 1);
+                Some(can[k.saturating_add_signed(d).min(can.len() - 1)])
+            }
+        };
+        match to {
+            Some(to) => {
+                if to != self.sel[p] {
+                    self.leave(p);
+                }
+                self.sel[p] = to;
+                self.fix(p);
+                if p == 1 {
+                    self.try_out();
+                }
+            }
+            None => self.scroll(p, d),
+        }
+    }
+
+    /// Roll the view. The selection comes along, so it is always on a row you can see.
+    fn scroll(&mut self, p: usize, d: isize) {
+        if p == 2 || (p == 1 && self.mode == Mode::Lyrics) {
+            return self.scroll_lyrics(p, d);
+        }
+        let (off, sel) = {
+            let rows = self.rows(p);
+            let (at, total) = self.offsets(&rows);
+            let v = self.lines(p);
+            let off = self.off[p].saturating_add_signed(d).min(total.saturating_sub(v));
+            let seen: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].can() && at[i] >= off && at[i] < off + v).collect();
+            let s = self.sel[p];
+            (off, if seen.is_empty() || seen.contains(&s) { s } else if s < seen[0] { seen[0] } else { seen[seen.len() - 1] })
+        };
+        self.off[p] = off;
+        self.sel[p] = sel;
+    }
+
+    /// Show the selected theme or visualizer at once.
+    fn try_out(&mut self) {
+        match self.rows(1).get(self.sel[1]) {
+            Some(&Row::Theme(i)) => self.show_theme(i),
+            Some(&Row::Vis(i)) => self.show_vis(i),
+            _ => {}
+        }
+    }
+
+    fn same_of(&self, r: &Row, i: usize) -> Same {
+        match r {
+            Row::Song(t, From::Added(u)) => Same::Song(t.service, t.id.clone(), *u),
+            // The same song can be in two lists of a page.
+            Row::Song(t, f) => Same::Song(t.service, t.id.clone(), match f { From::Recent(_) => 1, From::Most(_) => 2, From::Shelf(..) => 3, _ => 0 }),
+            Row::Do(j, ..) => Same::Job(*j),
+            Row::Shelf(n) => Same::Shelf(self.shelves[*n].id.key()),
+            _ => Same::Other(i),
+        }
+    }
+
+    fn same(&self, p: usize) -> Option<Same> {
+        let rows = self.rows(p);
+        rows.get(self.sel[p]).filter(|r| r.can()).map(|r| self.same_of(r, self.sel[p]))
+    }
+
+    /// Change something, and keep the selection on the same song although rows move.
+    fn held<T>(&mut self, p: usize, f: impl FnOnce(&mut App) -> T) -> T {
+        let id = self.same(p);
+        let o = f(self);
+        let at = id.and_then(|id| self.rows(p).iter().enumerate().position(|(i, r)| r.can() && self.same_of(r, i) == id));
+        if let Some(i) = at {
+            self.sel[p] = i;
+        }
+        self.fix(p);
+        o
+    }
+
+    // ---- playing ----
+
+    fn is_failed(&self, t: &Track) -> bool {
+        self.failed.contains(&t.id)
+    }
+
+    pub fn has_failed(&self, t: &Track) -> bool {
+        self.is_failed(t)
+    }
+
+    pub fn next_up(&self) -> Option<Pick> {
+        self.queue.next(&|t| self.is_failed(t))
+    }
+
+    fn launch(&mut self, pick: Option<Pick>, track: Track, at: f64, auto: bool) {
+        self.pending = Some(Pending { track: track.clone(), pick, at, hold: false, since: self.t, auto });
+        self.cmds.push(Cmd::Start(track, at));
+    }
+
+    pub(super) fn play(&mut self, pick: Pick) {
+        // A file may only have been on a drive that wasn't plugged in.
+        if pick.track.service == Service::Local {
+            self.failed.remove(&pick.track.id);
+        }
+        if self.is_failed(&pick.track) {
+            let t = cut(&pick.track.title, 30);
+            return self.warn(format!("{t} can't be played. Choose another version."));
+        }
+        self.misses = 0;
+        self.launch(Some(pick.clone()), pick.track, 0.0, false);
+    }
+
+    fn advance_song(&mut self, auto: bool) {
+        match self.next_up() {
+            Some(p) => self.launch(Some(p.clone()), p.track, 0.0, auto),
+            None => {
+                if self.now().is_none() {
+                    return self.say("Nothing is queued. Press / to find a song.");
+                }
+                self.paused = true;
+                self.ended = true;
+                self.cmds.push(Cmd::Pause(true));
+                if auto && self.more_is_coming() {
+                    self.more = true;
+                    return self.say("Looking for similar songs...");
+                }
+                self.say("The queue has finished. Press space to play it again.");
+            }
+        }
+    }
+
+    fn previous(&mut self) {
+        if self.pending.is_some() {
+            return self.cancel();
+        }
+        if self.at <= 3.0 {
+            if let Some(p) = self.queue.back() {
+                return self.launch(Some(p.clone()), p.track, 0.0, false);
+            }
+            self.say("This is the first song you played.");
+        }
+        self.seek(0.0);
+    }
+
+    fn cancel(&mut self) {
+        if let Some(p) = self.pending.take() {
+            self.cmds.push(Cmd::Cancel);
+            if self.move_on(p.hold || p.auto) {
+                return;
+            }
+            match self.now().filter(|_| self.loaded && !self.paused).map(|t| cut(&t.title, 40)) {
+                Some(t) => self.say(format!("Cancelled. {t} keeps playing.")),
+                None => self.say("Cancelled."),
+            }
+        }
+    }
+
+    /// The song before the one that isn't coming has ended already, so the queue goes on. True when it does.
+    fn move_on(&mut self, hold: bool) -> bool {
+        if !self.over {
+            return false;
+        }
+        // Space plays again from here.
+        let stop = self.sleep.take_if(|s| *s == Sleep::AfterSong).is_some();
+        if hold || stop || self.paused {
+            (self.ended, self.paused, self.over) = (true, true, false);
+            return false;
+        }
+        if self.queue.repeat == Repeat::Song {
+            if let Some(t) = self.now().cloned() {
+                self.launch(None, t, 0.0, true);
+                return true;
+            }
+        }
+        self.advance_song(true);
+        true
+    }
+
+    fn toggle(&mut self) {
+        self.more = false;
+        if let Some(p) = &mut self.pending {
+            p.hold = !p.hold;
+            let (hold, t) = (p.hold, cut(&p.track.title, 30));
+            return self.say(if hold { format!("{t} will start paused.") } else { format!("{t} will play when it is ready.") });
+        }
+        let Some(now) = self.now().cloned() else { return self.say("Choose a song first. Press / to search.") };
+        if self.ended {
+            if let Some(p) = self.queue.restart() {
+                return self.launch(Some(p.clone()), p.track, 0.0, false);
+            }
+            return self.launch(None, now, 0.0, false);
+        }
+        if !self.loaded {
+            return self.launch(None, now, self.at, false);
+        }
+        self.paused = !self.paused;
+        self.cmds.push(Cmd::Pause(self.paused));
+    }
+
+    fn seek(&mut self, to: f64) {
+        let Some(t) = self.now() else { return };
+        let end = t.secs as f64;
+        let to = if end > 0.0 { to.clamp(0.0, (end - 1.0).max(0.0)) } else { to.max(0.0) };
+        self.at = to;
+        self.over = false;
+        if self.loaded {
+            self.cmds.push(Cmd::Seek(to));
+        }
+        if self.ended {
+            self.ended = false;
+            self.more = false;
+            self.cmds.push(Cmd::Pause(self.paused));
+        }
+    }
+
+    fn volume(&mut self, v: i32) {
+        let (was, v) = (self.set.volume, v.clamp(0, MAX_VOLUME as i32) as u16);
+        if !self.muted && was == v {
+            return self.say(if v == 0 { "Volume is at 0." } else { "Volume is at its highest, 200%." });
+        }
+        self.muted = false;
+        self.set.volume = v;
+        self.cmds.push(Cmd::Volume(v));
+        if was <= 100 && v > 100 {
+            self.say("Louder than 100%. Loud songs may distort.");
+        }
+    }
+
+    fn add(&mut self, t: &Track, first: bool) {
+        let uid = self.held(0, |a| a.queue.add(t, first));
+        self.undo.push(Step::Queue);
+        self.flash = Some((uid, self.t));
+        self.say(format!("{}: {}. Press u to undo.", if first { "Playing next" } else { "Added to the queue" }, cut(&t.title, 50)));
+    }
+
+    fn remove(&mut self, uid: u64) {
+        if let Some(t) = self.held(0, |a| a.queue.remove(uid)) {
+            self.undo.push(Step::Queue);
+            self.say(format!("Removed {}. Press u to undo.", cut(&t.title, 50)));
+        }
+    }
+
+    fn undo(&mut self) {
+        match self.undo.pop() {
+            None => self.say("There is nothing to undo."),
+            Some(Step::Equalizer(e)) => {
+                self.set.equalizer = e;
+                self.cmds.push(Cmd::Equalizer);
+                self.say("The equalizer is back as it was.");
+            }
+            Some(Step::List(at, p)) => {
+                self.own.restore(at, p);
+                self.own_changed();
+                self.say("The playlist is back.");
+            }
+            Some(Step::Song(id, at, t)) => match self.own.all.iter_mut().find(|p| p.id == id) {
+                Some(p) => {
+                    if !p.tracks.contains(&t) {
+                        p.tracks.insert(at.min(p.tracks.len()), t);
+                    }
+                    self.own_changed();
+                    self.say("The song is back in the playlist.");
+                }
+                None => self.say("The playlist this song was in is gone."),
+            },
+            Some(Step::Queue) => match self.held(0, |a| a.queue.undo()) {
+                Undone::Nothing => self.say("There is nothing to undo."),
+                Undone::Done(m) => self.say(m),
+                Undone::Replay(t) => {
+                    self.say(format!("Back to {}.", cut(&t.title, 40)));
+                    self.launch(None, t, 0.0, false);
+                }
+            },
+        }
+    }
+
+    fn swap(&mut self, d: isize) {
+        let uid = match self.rows(0).get(self.sel[0]) {
+            Some(Row::Song(_, From::Added(u))) => *u,
+            _ => return self.say("Select a song you added, then move it."),
+        };
+        if self.held(0, |a| a.queue.swap(uid, d)) {
+            self.leave(0);
+        }
+    }
+
+    fn keep(&mut self, t: &Track) {
+        let saved = &mut self.library.saved;
+        let m = if let Some(i) = saved.iter().position(|s| s == t) {
+            saved.remove(i);
+            format!("{} is no longer in Saved songs.", cut(&t.title, 40))
+        } else {
+            saved.insert(0, t.clone());
+            format!("Kept {} in Saved songs.", cut(&t.title, 40))
+        };
+        if self.shelves[self.open].id == ListId::Saved {
+            let list = Arc::new(List { from: ListId::Saved.key(), name: "Saved songs".into(), tracks: self.library.saved.clone() });
+            self.held(1, |a| a.list = list);
+        }
+        self.cmds.push(Cmd::Save);
+        self.say(m);
+    }
+
+    // ---- equalizer ----
+
+    fn eq(&mut self, f: impl FnOnce(&mut Equalizer)) {
+        f(&mut self.set.equalizer);
+        self.cmds.push(Cmd::Equalizer);
+    }
+
+    fn eq_band(&mut self, b: usize, db: f32) {
+        self.eq(|e| {
+            e.gain[b] = db.clamp(-12.0, 12.0);
+            e.mine = Some(e.gain);
+            e.preset = "My settings".into();
+            e.on = true;
+        });
+    }
+
+    fn eq_preset(&mut self, d: i32) {
+        self.eq(|e| {
+            let n = PRESETS.len() as i32 + e.mine.is_some() as i32;
+            let now = PRESETS.iter().position(|p| p.0 == e.preset).map_or(n - 1, |i| i as i32);
+            let to = (now + d).rem_euclid(n) as usize;
+            (e.preset, e.gain) = PRESETS.get(to).map_or_else(|| ("My settings".into(), e.mine.unwrap_or_default()), |p| (p.0.into(), p.1));
+            e.on = true;
+        });
+    }
+
+    /// Change an equalizer line by one step, or by a click that gives the place from 0 to 1.
+    fn eq_change(&mut self, r: EqRow, d: i32, to: Option<f32>) {
+        let e = self.set.equalizer.clone();
+        let pick = |lo: f32, hi: f32, now: f32, step: f32| to.map_or(now + d as f32 * step, |k| ((lo + (hi - lo) * k) / step).round() * step).clamp(lo, hi);
+        match r {
+            EqRow::On => {
+                self.eq(|e| e.on = !e.on);
+                let e = &self.set.equalizer;
+                let m = if e.on { format!("Equalizer on: {}.", e.preset) } else { "Equalizer off.".into() };
+                self.say(m);
+            }
+            EqRow::Preset => self.eq_preset(d.signum()),
+            EqRow::Band(b) => self.eq_band(b, pick(-12.0, 12.0, e.gain[b], 1.0)),
+            EqRow::Preamp => self.eq(|x| (x.preamp, x.on) = (pick(-12.0, 12.0, e.preamp, 1.0), true)),
+            EqRow::Headroom => self.eq(|x| x.headroom = !x.headroom),
+            EqRow::BandWidth => {
+                const ALL: [BandWidth; 3] = [BandWidth::Narrow, BandWidth::Normal, BandWidth::Wide];
+                let i = ALL.iter().position(|b| *b == e.bandwidth).unwrap_or(1) as i32;
+                self.eq(|x| x.bandwidth = ALL[(i + d.signum()).rem_euclid(3) as usize]);
+            }
+            EqRow::Width => self.eq(|x| (x.width, x.on) = (pick(0.0, 200.0, e.width as f32, 10.0) as u16, true)),
+            EqRow::Balance => self.eq(|x| (x.balance, x.on) = (pick(-100.0, 100.0, e.balance as f32, 10.0) as i16, true)),
+            EqRow::Limiter => self.eq(|x| x.limiter = !x.limiter),
+        }
+    }
+
+    fn eq_reset(&mut self) {
+        let was = self.set.equalizer.clone();
+        self.eq(|e| *e = Equalizer { on: was.on, mine: was.mine, ..Equalizer::default() });
+        self.undo.push(Step::Equalizer(was));
+        self.say("The equalizer is back to normal. Press u to undo.");
+    }
+
+    // ---- views ----
+
+    fn go(&mut self, p: usize) {
+        if self.focus != p {
+            self.line_at = self.t;
+        }
+        self.focus = p;
+        self.typing = Typing::No;
+    }
+    fn turn(&mut self) {
+        self.view = self.t;
+        self.trails.clear();
+    }
+    fn top(&mut self) {
+        self.sel[1] = 0;
+        self.off[1] = 0;
+        self.fix(1);
+    }
+    fn show_theme(&mut self, i: usize) {
+        if i != self.theme {
+            self.fade = (self.set.effects != "off").then_some((self.theme, self.t));
+            self.theme = i;
+        }
+    }
+    fn show_vis(&mut self, i: usize) {
+        if i != self.vis {
+            self.vis = i;
+            self.vis_at = self.t;
+        }
+    }
+    fn untry(&mut self) {
+        self.show_theme(theme::find(&self.set.theme));
+        self.show_vis(vis::NAMES.iter().position(|v| v.0 == self.set.visualizer).unwrap_or(0));
+    }
+
+    fn overlay(&mut self, m: Mode) {
+        if self.mode == m {
+            return self.close_overlay();
+        }
+        self.untry();
+        self.stack.push(Under { mode: self.mode, focus: self.focus, sel: self.sel[1], off: self.off[1] });
+        self.mode = m;
+        self.wide = false;
+        self.go(1);
+        self.top();
+        match m {
+            Mode::Themes => self.sel[1] = self.theme,
+            Mode::Visualizers => self.sel[1] = self.vis,
+            _ => {}
+        }
+        self.fix(1);
+        self.turn();
+    }
+
+    fn close_overlay(&mut self) {
+        if self.mode == Mode::AddTo {
+            self.adding = None;
+        }
+        self.untry();
+        self.turn();
+        self.typing = Typing::No;
+        if let Some(u) = self.stack.pop() {
+            (self.mode, self.focus, self.sel[1], self.off[1]) = (u.mode, u.focus, u.sel, u.off);
+            self.fix(1);
+        }
+    }
+
+    fn close_all(&mut self) {
+        while !self.stack.is_empty() {
+            self.close_overlay();
+        }
+        self.wide = false;
+    }
+
+    fn open_search(&mut self) {
+        self.close_all();
+        if self.mode != Mode::Search {
+            self.place = Some((self.focus, self.sel[1], self.off[1], self.mode));
+            self.mode = Mode::Search;
+            self.top();
+            self.turn();
+        }
+        self.go(1);
+        self.typing = Typing::Search;
+        self.fresh = !self.text.is_empty();
+        self.cmds.push(Cmd::Warm);
+    }
+
+    fn back(&mut self) {
+        if matches!(self.typing, Typing::Line(_)) {
+            self.typing = Typing::No;
+        } else if self.wide {
+            self.wide = false;
+            self.turn();
+        } else if !self.stack.is_empty() {
+            self.close_overlay();
+        } else if self.mode == Mode::Search {
+            self.typing = Typing::No;
+            self.turn();
+            match self.place.take() {
+                Some((f, s, o, m)) => (self.focus, self.sel[1], self.off[1], self.mode) = (f, s, o, m),
+                None => self.mode = Mode::Page(self.page),
+            }
+            self.fix(1);
+        } else if self.pending.is_some() {
+            self.cancel();
+        } else if self.mode == Mode::List {
+            self.show_page(self.page);
+        } else if self.mode == Mode::Page(Page::Explore) && self.mood.is_some() {
+            self.page_job(Job::AllExplore);
+        } else if self.mode != Mode::Page(Page::Home) {
+            self.show_page(Page::Home);
+        }
+    }
+
+    /// Show a page, with the cursor where it was.
+    pub fn show_page(&mut self, p: Page) {
+        self.close_all();
+        self.mind();
+        self.turn();
+        self.typing = Typing::No;
+        self.place = None;
+        self.page = p;
+        self.mode = Mode::Page(p);
+        (self.sel[1], self.off[1]) = self.spots[p as usize];
+        self.go(1);
+        self.fix(1);
+        if matches!(p, Page::Home | Page::Explore) && self.explore.is_none() && !std::mem::replace(&mut self.exploring, true) {
+            self.cmds.push(Cmd::Explore(None));
+        }
+    }
+
+    /// Remember the cursor of the page that is about to go.
+    fn mind(&mut self) {
+        if let Mode::Page(p) = self.mode {
+            self.spots[p as usize] = (self.sel[1], self.off[1]);
+        }
+    }
+
+    pub fn open_list(&mut self, i: usize) {
+        self.close_all();
+        self.mind();
+        self.turn();
+        self.typing = Typing::No;
+        self.mode = Mode::List;
+        self.place = None;
+        self.open = i;
+        self.load_error = None;
+        let (id, name) = (self.shelves[i].id.clone(), self.shelves[i].name.clone());
+        let kept = self.kept_list(&id);
+        let playing = self.queue.context.as_ref().map(|c| c.list.clone()).filter(|l| l.from == id.key() && !l.tracks.is_empty() && id != ListId::Saved);
+        self.loading = None;
+        if let Some(tracks) = kept {
+            self.list = Arc::new(List { from: id.key(), name, tracks });
+        } else if let Some(l) = playing {
+            self.list = l;
+        } else {
+            self.list = Arc::new(List { from: id.key(), name, tracks: Vec::new() });
+            self.loading = Some(id.clone());
+            self.cmds.push(Cmd::Load(id));
+        }
+        self.top();
+    }
+
+    /// The songs of a list that is on this PC.
+    fn kept_list(&self, id: &ListId) -> Option<Vec<Track>> {
+        Some(match id {
+            ListId::Saved => self.library.saved.clone(),
+            ListId::Own(o) => self.own.get(*o).map(|p| p.tracks.clone()).unwrap_or_default(),
+            ListId::Downloads => self.downloads.iter().map(|d| d.0.clone()).collect(),
+            ListId::Local => self.music.iter().map(track_of).collect(),
+            _ => return None,
+        })
+    }
+
+    /// A list on this PC changed while it may be open.
+    fn refresh(&mut self, id: ListId) {
+        if self.shelves[self.open].id == id {
+            if let Some(tracks) = self.kept_list(&id) {
+                let list = Arc::new(List { from: id.key(), name: self.list.name.clone(), tracks });
+                return self.held(1, |a| a.list = list);
+            }
+        }
+        self.held(1, |_| ());
+    }
+
+    /// Rebuild the library: saved songs, then each service's playlists.
+    fn shelve(&mut self, s: Service, lists: Vec<(ListId, String)>) {
+        self.held(1, |a| a.shelve_now(s, lists));
+    }
+
+    fn shelve_now(&mut self, s: Service, lists: Vec<(ListId, String)>) {
+        let open = self.shelves.get(self.open).map(|f| f.id.clone()).unwrap_or(ListId::Saved);
+        // A list from a link that is still loading isn't in the library yet.
+        let linked = self.shelves.get(self.open).filter(|f| f.guest || (f.name == "New playlist" && f.service.is_some())).map(|f| Shelf { id: f.id.clone(), name: f.name.clone(), service: f.service, guest: f.guest });
+        let mut all = vec![Shelf { id: ListId::Saved, name: "Saved songs".into(), service: None, guest: false }];
+        all.extend(self.own.all.iter().map(|p| Shelf { id: ListId::Own(p.id), name: p.name.clone(), service: None, guest: false }));
+        all.extend([(ListId::Downloads, "Downloads"), (ListId::Local, "My music")].map(|(id, n)| Shelf { id, name: n.into(), service: None, guest: false }));
+        for one in [Service::Spotify, Service::YouTube] {
+            if one == s {
+                all.extend(lists.iter().map(|(id, name)| Shelf { id: id.clone(), name: name.clone(), service: Some(one), guest: false }));
+            } else {
+                all.extend(self.shelves.drain(..).filter(|f| f.service == Some(one) && !f.guest).collect::<Vec<_>>());
+            }
+            // Playlists added by link stay, whoever is signed in.
+            for (id, name) in &self.library.playlists {
+                let id = if id.starts_with("spotify:") { ListId::Spotify(id.clone()) } else { ListId::YouTube(id.clone()) };
+                if matches!(id, ListId::Spotify(_)) == (one == Service::Spotify) && !all.iter().any(|f| f.id == id) {
+                    all.push(Shelf { id, name: name.clone(), service: Some(one), guest: false });
+                }
+            }
+        }
+        self.shelves = all;
+        if let Some(f) = linked.filter(|l| !self.shelves.iter().any(|f| f.id == l.id)) {
+            self.shelves.push(f);
+        }
+        self.open = self.shelves.iter().position(|f| f.id == open).unwrap_or(0);
+        self.fix(1);
+    }
+
+    fn open_link(&mut self, id: ListId) {
+        let i = self.shelves.iter().position(|f| f.id == id).unwrap_or_else(|| {
+            let service = if matches!(id, ListId::YouTube(_)) { Service::YouTube } else { Service::Spotify };
+            self.shelves.push(Shelf { id, name: "New playlist".into(), service: Some(service), guest: false });
+            self.shelves.len() - 1
+        });
+        self.text.clear();
+        self.open_list(i);
+    }
+
+    fn find_playing(&mut self) {
+        let Some(now) = self.now().cloned() else { return self.say("Nothing is playing.") };
+        if !self.list.tracks.contains(&now) {
+            if let Some(l) = self.queue.context.as_ref().map(|c| c.list.clone()).filter(|l| l.tracks.contains(&now)) {
+                match self.shelves.iter().position(|f| f.id.key() == l.from) {
+                    Some(i) => {
+                        self.open_list(i);
+                        // Lists on this PC show what is in them now; the others what is playing.
+                        if self.kept_list(&self.shelves[i].id).is_none() {
+                            self.loading = None;
+                            self.cmds.retain(|c| !matches!(c, Cmd::Load(_)));
+                            self.list = l;
+                        } else if !self.list.tracks.contains(&now) {
+                            return self.say(format!("{} is no longer in this list.", cut(&now.title, 40)));
+                        }
+                    }
+                    None if l.from.starts_with("own:") => return self.say(format!("The playlist {} comes from was deleted.", cut(&now.title, 40))),
+                    None => return self.say(format!("The list {} comes from isn't in your library now.", cut(&now.title, 40))),
+                }
+            } else {
+                return self.say(format!("{} isn't in an open list. You picked it yourself.", cut(&now.title, 40)));
+            }
+        }
+        self.close_all();
+        self.mind();
+        (self.place, self.mode) = (None, Mode::List);
+        self.turn();
+        self.go(1);
+        self.sel[1] = self.list.tracks.iter().position(|t| *t == now).unwrap_or(0);
+        self.fix(1);
+    }
+
+    // ---- what Enter does ----
+
+    fn activate(&mut self, p: usize) {
+        enum Do {
+            Song(Track, From),
+            Shelf(usize),
+            Job(Job),
+            Theme(usize),
+            Vis(usize),
+            Eq(EqRow),
+            Sur(SurRow),
+            Find,
+            Open(usize, usize),
+            Set(SetRow),
+            /// A song that isn't being saved now, with its list when it should be tried again.
+            Saved(Option<(Track, Option<String>)>),
+        }
+        let what = match self.rows(p).get(self.sel[p]) {
+            Some(Row::Song(t, f)) => Do::Song((*t).clone(), *f),
+            Some(Row::Shelf(i)) => Do::Shelf(*i),
+            Some(Row::Do(j, ..)) => Do::Job(*j),
+            Some(Row::Theme(i)) => Do::Theme(*i),
+            Some(Row::Vis(i)) => Do::Vis(*i),
+            Some(Row::Eq(r)) => Do::Eq(*r),
+            Some(Row::Sur(r)) => Do::Sur(*r),
+            Some(Row::Find) => Do::Find,
+            Some(Row::Open(s, i)) => Do::Open(*s, *i),
+            Some(Row::Set(r)) => Do::Set(*r),
+            Some(Row::Save(i)) => Do::Saved(self.items.get(*i).filter(|i| !busy(&i.state)).map(|i| (i.track.clone(), matches!(i.state, save::State::Failed(_) | save::State::Stopped).then(|| i.list.clone())))),
+            _ => return,
+        };
+        match what {
+            Do::Song(t, f) => {
+                let pick = match f {
+                    From::List(i) => self.queue.pick_in_list(&self.list, i),
+                    From::Found => Some(self.queue.pick_single(&t)),
+                    From::Added(u) => self.queue.pick_added(u),
+                    From::Upcoming(i) => self.queue.pick_upcoming(i),
+                    From::Return => self.queue.next(&|_| false),
+                    From::Recent(_) | From::Most(_) | From::Shelf(..) => self.page_list(f).and_then(|(l, i)| self.queue.pick_in_list(&l, i)),
+                };
+                if let Some(pick) = pick {
+                    self.play(pick);
+                }
+            }
+            Do::Shelf(i) => {
+                self.open_list(i);
+                self.go(1);
+            }
+            Do::Theme(i) => {
+                self.set.theme = THEMES[i].name.into();
+                self.close_overlay();
+                self.cmds.push(Cmd::Save);
+                self.say(format!("Theme set to {}.", THEMES[i].name));
+            }
+            Do::Vis(i) => {
+                self.set.visualizer = vis::NAMES[i].0.into();
+                self.close_overlay();
+                self.cmds.push(Cmd::Save);
+                let more = if self.stage_seen() { "" } else { " Press z to see it." };
+                self.say(format!("Visualizer set to {}.{more}", vis::NAMES[i].0));
+            }
+            Do::Eq(EqRow::Band(b)) => self.eq_band(b, 0.0),
+            Do::Eq(EqRow::Preamp) => self.eq(|e| e.preamp = 0.0),
+            Do::Eq(EqRow::Width) => self.eq(|e| e.width = 100),
+            Do::Eq(EqRow::Balance) => self.eq(|e| e.balance = 0),
+            Do::Eq(r) => self.eq_change(r, 1, None),
+            Do::Job(j) => self.job(j),
+            Do::Sur(SurRow::Map) => {
+                self.placing = !self.placing;
+                let m = if self.placing { format!("The arrow keys move {} now. Press enter when it is right.", SPOTS[self.spot].to_lowercase()) } else { "It stays there.".into() };
+                self.say(m);
+            }
+            Do::Sur(r) => self.surround_change(r, 1, None),
+            Do::Find => self.open_search(),
+            Do::Open(s, i) => self.open_guest(s, i),
+            Do::Set(r) => self.set_change(r, 1),
+            Do::Saved(Some((t, Some(list)))) => self.save_songs(vec![t], &list),
+            Do::Saved(Some((t, None))) => {
+                let pick = self.queue.pick_single(&t);
+                self.play(pick);
+            }
+            Do::Saved(None) => self.say("This song is still being saved. Press x to stop."),
+        }
+    }
+
+    fn ask(&mut self, a: Ask) {
+        self.typing = Typing::Line(a);
+        self.path.clear();
+        self.say(a.hint());
+    }
+
+    fn surround(&mut self, f: impl FnOnce(&mut Surround)) {
+        f(&mut self.set.surround);
+        self.cmds.push(Cmd::Surround);
+    }
+
+    fn surround_change(&mut self, r: SurRow, d: i32, to: Option<f32>) {
+        let s = self.set.surround.clone();
+        let pick = |lo: f32, hi: f32, now: f32, step: f32| to.map_or(now + d as f32 * step, |k| ((lo + (hi - lo) * k) / step).round() * step).clamp(lo, hi);
+        match r {
+            SurRow::Kind(i) => {
+                self.surround(|s| s.kind = KINDS[i].0);
+                self.say(if i == 0 { "Surround is off.".into() } else { format!("Surround: {}. It works best with headphones.", KINDS[i].1) });
+                self.cmds.push(Cmd::Save);
+            }
+            SurRow::Map => {}
+            SurRow::Spot => self.spot = (self.spot as i32 + d.signum()).rem_euclid(SPOTS.len() as i32) as usize,
+            SurRow::Motion => {
+                const ALL: [Motion; 3] = [Motion::Still, Motion::Circle, Motion::Swing];
+                let n = ALL.iter().position(|m| *m == s.spots[self.spot].motion).unwrap_or(0) as i32;
+                let (i, to) = (self.spot, ALL[(n + d.signum()).rem_euclid(3) as usize]);
+                self.surround(|s| (s.spots[i].motion, s.kind) = (to, Kind::Room));
+            }
+            SurRow::Amount => self.surround(|x| x.amount = pick(0.0, 100.0, s.amount as f32, 5.0) as u8),
+            SurRow::Turn => self.surround(|x| x.turn = pick(3.0, 30.0, s.turn, 1.0)),
+            SurRow::Distance => self.surround(|x| x.distance = pick(0.0, 100.0, s.distance as f32, 5.0) as u8),
+            SurRow::Tone => self.surround(|x| x.tone = pick(0.0, 100.0, s.tone as f32, 5.0) as u8),
+            SurRow::Bass => self.surround(|x| x.bass = pick(0.0, 100.0, s.bass as f32, 5.0) as u8),
+            SurRow::Echo => self.surround(|x| x.echo = pick(0.0, 100.0, s.echo as f32, 5.0) as u8),
+            SurRow::Speakers => self.surround(|x| x.speakers = !x.speakers),
+        }
+        self.fix(1);
+    }
+
+    /// Put the chosen sound here: right and forward of the listener, each -1 to 1.
+    fn place_spot(&mut self, x: f32, y: f32) {
+        let i = self.spot;
+        self.surround(|s| {
+            (s.spots[i].x, s.spots[i].y) = (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0));
+            s.kind = Kind::Room;
+        });
+    }
+
+    /// Take the playlists made here into the library again after a change.
+    pub fn show_own(&mut self) {
+        let open = self.shelves.get(self.open).map(|f| f.id.clone());
+        self.shelves.retain(|f| !matches!(f.id, ListId::Own(_)));
+        let own: Vec<Shelf> = self.own.all.iter().map(|p| Shelf { id: ListId::Own(p.id), name: p.name.clone(), service: None, guest: false }).collect();
+        self.shelves.splice(1..1, own);
+        match self.shelves.iter().position(|f| Some(&f.id) == open.as_ref()) {
+            Some(i) => {
+                self.open = i;
+                if let Some(p) = self.own_open() {
+                    let list = Arc::new(List { from: ListId::Own(p.id).key(), name: p.name.clone(), tracks: p.tracks.clone() });
+                    self.held(1, |a| a.list = list);
+                }
+            }
+            // Its playlist was deleted; only a list on screen has to give way.
+            None if self.mode == Mode::List => self.open_list(0),
+            None => self.open = 0,
+        }
+        self.fix(1);
+    }
+
+    fn own_changed(&mut self) {
+        self.cmds.push(Cmd::SaveLists);
+        self.show_own();
+    }
+
+    fn open_own(&mut self, id: u64) {
+        if let Some(i) = self.shelves.iter().position(|f| f.id == ListId::Own(id)) {
+            self.open_list(i);
+            self.go(1);
+        }
+    }
+
+    fn put_into(&mut self, id: u64, t: Track) {
+        let Some(name) = self.own.get(id).map(|p| p.name.clone()) else { return };
+        let new = self.own.add(id, &t);
+        self.own_changed();
+        self.say(if new { format!("Put {} into {name}.", cut(&t.title, 40)) } else { format!("{} is already in {name}.", cut(&t.title, 40)) });
+    }
+
+    /// The line at the top was filled in.
+    fn answered(&mut self, a: Ask, text: String) {
+        match a {
+            Ask::Cookies => self.youtube_in(Login::File(PathBuf::from(text))),
+            Ask::Import if self.work.is_some() => self.say("Another playlist is still being worked on. Press O to stop it."),
+            Ask::Import => {
+                self.close_all();
+                self.work = Some("Reading the file...".into());
+                self.cmds.push(Cmd::Import(PathBuf::from(text)));
+            }
+            Ask::NewList => {
+                let id = self.own.create(&text);
+                if let Some(t) = self.adding.take() {
+                    self.close_overlay();
+                    self.put_into(id, t);
+                } else {
+                    self.own_changed();
+                    self.open_own(id);
+                    self.say("The playlist is ready. Press o on any song to put it in.");
+                }
+            }
+            Ask::Rename => {
+                if let Some(id) = self.own_open().map(|p| p.id) {
+                    self.own.rename(id, &text);
+                    self.own_changed();
+                }
+            }
+            Ask::Folder | Ask::SaveDir | Ask::SaveName => self.page_answer(a, text),
+            Ask::ClientId(s) => match link::check(s, &text) {
+                Err(e) => self.warn(e),
+                Ok(()) if s == Service::YouTube => {
+                    self.client = text;
+                    self.ask(Ask::ClientSecret);
+                }
+                Ok(()) => self.start_link(s, link::App { id: text, secret: String::new() }),
+            },
+            Ask::ClientSecret => {
+                let id = std::mem::take(&mut self.client);
+                self.start_link(Service::YouTube, link::App { id, secret: text });
+            }
+        }
+    }
+
+    fn start_link(&mut self, s: Service, app: link::App) {
+        self.cmds.push(Cmd::Link(s, app));
+        self.say("Your browser is opening. Allow TermiPlay there, then come back.");
+    }
+
+    fn job(&mut self, j: Job) {
+        match j {
+            Job::NewList => self.ask(Ask::NewList),
+            Job::ImportList => self.ask(Ask::Import),
+            Job::Into(id) => {
+                let t = self.adding.take();
+                self.close_overlay();
+                if let Some(t) = t {
+                    self.put_into(id, t);
+                }
+            }
+            Job::Rename => {
+                let name = self.own_open().map(|p| p.name.clone()).unwrap_or_default();
+                self.ask(Ask::Rename);
+                self.path = name;
+            }
+            Job::DeleteList => {
+                if let Some((at, p)) = self.own_open().map(|p| p.id).and_then(|id| self.own.remove(id)) {
+                    self.close_all();
+                    self.say(format!("Deleted {}. Press u to undo.", cut(&p.name, 40)));
+                    self.undo.push(Step::List(at, p));
+                    self.cmds.push(Cmd::SaveLists);
+                    let note = self.msg.clone();
+                    self.show_own();
+                    self.say(note);
+                }
+            }
+            Job::Export(_) | Job::Carry(_) | Job::Upload(_) if self.list.tracks.is_empty() => self.say("This list has no songs yet."),
+            Job::Export(f) => {
+                let p = self.as_playlist();
+                self.cmds.push(Cmd::Export(p, f));
+            }
+            Job::Carry(_) | Job::Upload(_) if self.work.is_some() => self.say("Another playlist is still being worked on."),
+            Job::Carry(Service::Spotify) | Job::Upload(Service::Spotify) if !self.spotify_in() && self.list.tracks.iter().any(|t| t.service != Service::Spotify) => self.say("Sign in to Spotify first, so its songs can be found. Press i."),
+            Job::Carry(s) => {
+                self.work = Some(format!("Finding the songs on {}...", s.name()));
+                let p = self.as_playlist();
+                self.cmds.push(Cmd::Carry(p, s));
+            }
+            Job::Upload(s) if !self.linked[slot(s)] => self.overlay(Mode::Link(s)),
+            Job::Upload(s) => {
+                self.work = Some(format!("Saving to {}...", s.name()));
+                let p = self.as_playlist();
+                self.cmds.push(Cmd::Upload(p, s));
+            }
+            Job::StopWork => {
+                self.work = None;
+                self.cmds.push(Cmd::StopWork);
+                self.fix(1);
+                self.say("Stopped.");
+            }
+            Job::Linking(s) => self.overlay(Mode::Link(s)),
+            Job::LinkPage(s) => self.cmds.push(Cmd::Page(s)),
+            Job::LinkId(s) => self.ask(Ask::ClientId(s)),
+            Job::Unlink(s) => {
+                self.linked[slot(s)] = false;
+                self.cmds.push(Cmd::Unlink(s));
+                self.say(format!("{} is no longer linked.", s.name()));
+            }
+            Job::OpenLink => {
+                if let Some(id) = self.link() {
+                    self.open_link(id);
+                }
+            }
+            Job::AllSongs => {
+                self.all = !self.all;
+                self.fix(0);
+            }
+            Job::ResetEq => self.eq_reset(),
+            Job::AddLink => {
+                self.text.clear();
+                self.open_search();
+                self.say("Paste a link into the search box: ctrl+V, or the right mouse button.");
+            }
+            Job::SpotifyIn => {
+                self.accounts[0] = Account::Busy;
+                self.cmds.push(Cmd::SignIn(Service::Spotify, None));
+                self.say("Your browser is opening. Sign in to Spotify there, then come back.");
+            }
+            Job::SpotifyOut => {
+                self.accounts[0] = Account::Out;
+                self.shelve(Service::Spotify, Vec::new());
+                self.cmds.push(Cmd::SignOut(Service::Spotify));
+                self.say("Signed out of Spotify.");
+            }
+            Job::YouTubeIn => {
+                self.accounts[1] = Account::Busy;
+                self.cmds.push(Cmd::SignIn(Service::YouTube, None));
+                self.say("A browser window is opening. Sign in there, then close that window.");
+            }
+            Job::YouTubeFile => {
+                self.ask(Ask::Cookies);
+            }
+            Job::YouTubeOut => {
+                self.accounts[1] = Account::Out;
+                self.set.youtube = None;
+                self.shelve(Service::YouTube, Vec::new());
+                self.cmds.extend([Cmd::SignOut(Service::YouTube), Cmd::Save]);
+                self.say("YouTube account disconnected. Search and playing still work.");
+            }
+            Job::Density => {
+                self.set.roomy = !self.set.roomy;
+                self.cmds.push(Cmd::Save);
+                (0..3).for_each(|p| self.fix(p));
+            }
+            j => self.page_job(j),
+        }
+        self.fix(1);
+    }
+
+    fn youtube_in(&mut self, l: Login) {
+        self.accounts[1] = Account::Busy;
+        self.cmds.push(Cmd::SignIn(Service::YouTube, Some(l)));
+        self.say("Reading your YouTube login...");
+    }
+
+    fn submit(&mut self) {
+        self.fresh = false;
+        if let Typing::Line(a) = self.typing {
+            let p = self.path.trim().trim_matches('"').to_string();
+            self.typing = Typing::No;
+            // A desktop client works without its secret, so that line may stay empty.
+            if !p.is_empty() || a == Ask::ClientSecret {
+                self.answered(a, p);
+            }
+            return;
+        }
+        let can = self.rows(1).get(self.sel[1]).is_some_and(|r| matches!(r, Row::Song(..) | Row::Do(Job::OpenLink, ..)));
+        self.want = false;
+        // Enter pressed before the song of a pasted link is here means that song.
+        let can = can && !(self.link_song().is_some() && self.waiting());
+        if can {
+            self.typing = Typing::No;
+            self.activate(1);
+        } else if self.waiting() {
+            self.want = true;
+            // Don't wait for more typing.
+            self.asked = self.asked.map(|_| f64::MIN);
+            self.say("The first result will play when it arrives.");
+        } else {
+            self.say(if self.text.trim().is_empty() { "Type a song or artist first." } else { "Nothing to play. Change the search, or press esc to close it." });
+        }
+    }
+
+
+    fn edit(&mut self, f: impl FnOnce(&mut String)) {
+        if matches!(self.typing, Typing::Line(_)) {
+            return f(&mut self.path);
+        }
+        if std::mem::take(&mut self.fresh) {
+            self.text.clear();
+        }
+        f(&mut self.text);
+        self.searched();
+    }
+
+    fn searched(&mut self) {
+        self.want = false;
+        self.seq += 1;
+        self.found = Default::default();
+        self.asked = Some(self.t);
+        self.hinted = false;
+        self.top();
+    }
+
+    /// Text that arrived all at once. It never runs commands: outside the search box it becomes a search.
+    pub fn paste(&mut self, s: &str) {
+        self.hush();
+        // A file dropped on the window arrives as its path.
+        if let Some(v) = pages::paths(s).filter(|_| !matches!(self.typing, Typing::Line(_)) && !self.small()) {
+            self.say("Opening what you dropped...");
+            return self.cmds.push(Cmd::Dropped(v));
+        }
+        if pages::has_path(s) && !matches!(self.typing, Typing::Line(_)) {
+            return self.warn("That couldn't be opened. Drop files from a drive of this PC, or fewer at once.");
+        }
+        let s: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(400).collect();
+        let s = s.trim();
+        if s.is_empty() || self.small() {
+            return;
+        }
+        if matches!(self.typing, Typing::Line(_)) {
+            self.path.extend(s.chars().take(400usize.saturating_sub(self.path.chars().count())));
+            return;
+        }
+        let link = Self::linked(s);
+        if self.typing == Typing::No || link {
+            self.open_search();
+            self.fresh = true; // takes the place of what was there
+        }
+        self.edit(|t| t.extend(s.chars().take(400usize.saturating_sub(t.chars().count()))));
+        if link {
+            self.asked = self.asked.map(|_| f64::MIN);
+        }
+    }
+
+    fn typed(&mut self, k: Key) {
+        self.hush();
+        match k {
+            Key::Esc => self.back(),
+            Key::Enter => self.submit(),
+            Key::Up | Key::Down if self.typing == Typing::Search => {
+                self.fresh = false;
+                self.step(1, if k == Key::Up { -1 } else { 1 });
+            }
+            Key::PageUp | Key::PageDown if self.typing == Typing::Search => self.page(1, k == Key::PageDown),
+            Key::Tab => {
+                self.typing = Typing::No;
+                self.fresh = false;
+            }
+            Key::Ctrl('u') => self.edit(String::clear),
+            Key::Ctrl('w') => self.edit(|t| {
+                let cut = t.trim_end().rfind(' ').map_or(0, |i| i + 1);
+                t.truncate(cut);
+            }),
+            Key::Backspace => self.edit(|t| {
+                let cut = t.grapheme_indices(true).next_back().map_or(0, |(i, _)| i);
+                t.truncate(cut);
+            }),
+            Key::Char(c) if !c.is_control() => self.edit(|t| {
+                if t.len() < 400 {
+                    t.push(c);
+                }
+            }),
+            _ => {}
+        }
+    }
+
+    fn page(&mut self, p: usize, down: bool) {
+        let per = if self.set.roomy && self.rows(p).iter().any(|r| matches!(r, Row::Song(..))) { 2 } else { 1 };
+        let n = (self.lines(p) / per).saturating_sub(1).max(1) as isize;
+        self.step(p, if down { n } else { -n });
+    }
+
+    fn song(&self) -> Option<(Track, From)> {
+        match self.rows(self.focus).get(self.sel[self.focus]) {
+            Some(Row::Song(t, f)) => Some(((*t).clone(), *f)),
+            _ => None,
+        }
+    }
+
+    /// A song started; say once where Spotify's songs come from.
+    pub fn borrow(&mut self, yes: bool) {
+        self.borrowed = yes;
+        if yes && !std::mem::replace(&mut self.told, true) {
+            self.say("This is the YouTube version. Spotify itself only plays here with Premium.");
+        }
+    }
+
+    /// A media key works whatever is on screen, even while typing.
+    pub fn media_key(&mut self, c: char) {
+        match c {
+            'n' => {
+                self.misses = 0;
+                self.advance_song(false);
+            }
+            _ => self.previous(),
+        }
+    }
+
+    /// Play or pause for certain, also for a song that is still getting ready.
+    pub fn set_playing(&mut self, on: bool) {
+        if !on {
+            // Similar songs that are still looked for don't start the music again.
+            self.more = false;
+        }
+        if let Some(p) = &mut self.pending {
+            p.hold = !on;
+            // The song before it may still be heard, or be left paused until the new one starts.
+            if !on && self.sounding() {
+                self.paused = true;
+                self.cmds.push(Cmd::Pause(true));
+            }
+        } else if on != self.sounding() {
+            self.toggle();
+        }
+    }
+
+    /// Whether music is playing, or will as soon as it is ready.
+    pub fn means_to_play(&self) -> bool {
+        self.pending.as_ref().map_or(self.sounding(), |p| !p.hold)
+    }
+
+    pub fn jump(&mut self, at: f64) {
+        self.seek(at);
+    }
+
+    pub fn key(&mut self, k: Key) {
+        if k == Key::Ctrl('c') {
+            self.quit = true;
+            return;
+        }
+        if self.small() && !matches!(k, Key::Char(' ' | 'n' | 'p' | 'q' | 'm')) {
+            return;
+        }
+        self.carry = None;
+        if self.typing != Typing::No {
+            return self.typed(k);
+        }
+        let k = if k == Key::Char('+') { Key::Char('=') } else { k };
+        if self.wide && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Enter | Key::Tab | Key::BackTab | Key::PageUp | Key::PageDown | Key::Home | Key::End | Key::Delete | Key::Char('j' | 'k' | 'h' | 'l' | 'a' | 'A' | 'x' | 'J' | 'K' | 'g' | 'G' | 'c' | 'f')) {
+            return;
+        }
+        let asked = self.ask == Some(k);
+        self.hush();
+        let p = self.focus;
+        let in_eq = p == 1 && self.mode == Mode::Equalizer;
+        if p == 1 && self.mode == Mode::Surround {
+            if let Some(Row::Sur(r)) = self.rows(1).get(self.sel[1]) {
+                let r = *r;
+                if self.placing && r == SurRow::Map {
+                    let s = self.set.surround.spots[self.spot];
+                    let (x, y) = match k {
+                        Key::Left | Key::Char('h') => (-0.1, 0.0),
+                        Key::Right | Key::Char('l') => (0.1, 0.0),
+                        Key::Up | Key::Char('k') => (0.0, 0.1),
+                        Key::Down | Key::Char('j') => (0.0, -0.1),
+                        _ => (0.0, 0.0),
+                    };
+                    if (x, y) != (0.0, 0.0) {
+                        return self.place_spot(s.x + x, s.y + y);
+                    }
+                }
+                self.placing &= matches!(k, Key::Enter);
+                match k {
+                    Key::Left | Key::Char('h') if !matches!(r, SurRow::Kind(_) | SurRow::Map) => return self.surround_change(r, -1, None),
+                    Key::Right | Key::Char('l') if !matches!(r, SurRow::Kind(_) | SurRow::Map) => return self.surround_change(r, 1, None),
+                    _ => {}
+                }
+            }
+        }
+        if let (1, Key::Left | Key::Right | Key::Char('h' | 'l')) = (p, k) {
+            if let Some(&Row::Set(r)) = self.rows(1).get(self.sel[1]).filter(|r| matches!(r, Row::Set(s) if App::steps(*s))) {
+                return self.set_change(r, if matches!(k, Key::Left | Key::Char('h')) { -1 } else { 1 });
+            }
+        }
+        let eq_row = || match self.rows(1).get(self.sel[1]) {
+            Some(Row::Eq(r)) if in_eq => Some(*r),
+            _ => None,
+        };
+        match k {
+            Key::Up | Key::Char('k') => self.step(p, -1),
+            Key::Down | Key::Char('j') => self.step(p, 1),
+            Key::Left | Key::Char('h') => match eq_row() {
+                Some(r) => self.eq_change(r, -1, None),
+                None => self.go(p.saturating_sub(1)),
+            },
+            Key::Right | Key::Char('l') => match eq_row() {
+                Some(r) => self.eq_change(r, 1, None),
+                None => self.go((p + 1).min(2)),
+            },
+            Key::PageUp => self.page(p, false),
+            Key::PageDown => self.page(p, true),
+            Key::Home | Key::Char('g') => self.step(p, isize::MIN / 2),
+            Key::End | Key::Char('G') => self.step(p, isize::MAX / 2),
+            Key::Tab => self.go((p + 1) % 3),
+            Key::BackTab => self.go((p + 2) % 3),
+            Key::Enter => self.activate(p),
+            Key::Esc => self.back(),
+            Key::Char(c @ '1'..='3') => {
+                if std::mem::take(&mut self.wide) {
+                    self.turn();
+                }
+                self.go(c as usize - '1' as usize);
+            }
+            Key::Char(' ') => self.toggle(),
+            Key::Char('n') => {
+                self.misses = 0;
+                self.advance_song(false);
+            }
+            Key::Char('p') => self.previous(),
+            Key::Char('/') => self.open_search(),
+            Key::Char('w') => self.find_playing(),
+            Key::Char('t') => self.overlay(Mode::Themes),
+            Key::Char('v') => {
+                if self.effects_on() {
+                    self.overlay(Mode::Visualizers);
+                }
+            }
+            Key::Char(c @ ('V' | 'b')) => {
+                if self.effects_on() {
+                    let n = vis::NAMES.len();
+                    self.show_vis((self.vis + if c == 'V' { 1 } else { n - 1 }) % n);
+                    self.set.visualizer = vis::NAMES[self.vis].0.into();
+                    if self.mode == Mode::Visualizers {
+                        self.sel[1] = self.vis;
+                        self.fix(1);
+                    }
+                    self.cmds.push(Cmd::Save);
+                }
+            }
+            Key::Char('z') => {
+                if self.wide || self.effects_on() {
+                    self.wide = !self.wide;
+                    self.turn();
+                }
+            }
+            Key::Char('e') => self.next_effects(),
+            Key::Char('?') => self.overlay(Mode::Help),
+            Key::Char('i') => self.overlay(Mode::Accounts),
+            Key::Char('E') => self.overlay(Mode::Equalizer),
+            Key::Char('S') => self.overlay(Mode::Surround),
+            Key::Char('O') => self.overlay(Mode::Manage),
+            Key::Char('o') => match self.song() {
+                Some((t, _)) => {
+                    self.adding = Some(t);
+                    self.overlay(Mode::AddTo);
+                }
+                None => self.say("Select a song first."),
+            },
+            Key::Char('M') => match self.song().map(|s| s.0).or_else(|| self.now().cloned()) {
+                Some(t) if t.service == Service::YouTube => self.open_link(ListId::YouTube(format!("RD{}", t.id))),
+                Some(_) => self.say("Mixes are made from YouTube songs. Choose one of those."),
+                None => self.say("Select a song first."),
+            },
+            Key::Char('T') => {
+                let left = |a: f64| ((a - self.t) / 60_000.0).round() as i32;
+                let (to, m) = match self.sleep {
+                    None => (Some(Sleep::AfterSong), "The music stops after this song. Press T again for a timer.".to_string()),
+                    Some(Sleep::AfterSong) => (Some(Sleep::At(self.t + 15.0 * 60_000.0)), "The music stops in 15 minutes.".into()),
+                    Some(Sleep::At(a)) if left(a) <= 15 => (Some(Sleep::At(self.t + 30.0 * 60_000.0)), "The music stops in 30 minutes.".into()),
+                    Some(Sleep::At(a)) if left(a) <= 30 => (Some(Sleep::At(self.t + 60.0 * 60_000.0)), "The music stops in 60 minutes.".into()),
+                    _ => (None, "The sleep timer is off.".into()),
+                };
+                self.sleep = to;
+                self.say(m);
+            }
+            Key::Char('D') => self.job(Job::Density),
+            Key::Char('d') if self.focus == 1 && matches!(self.rows(1).get(self.sel[1]), Some(Row::Save(_))) => {
+                let Some(&Row::Save(i)) = self.rows(1).get(self.sel[1]) else { return };
+                if let Some((t, list)) = self.items.get(i).map(|i| (i.track.clone(), i.list.clone())) {
+                    self.save_songs(vec![t], &list);
+                }
+            }
+            Key::Char('d') => match self.song().map(|s| s.0).or_else(|| self.now().cloned()) {
+                Some(t) => self.save_songs(vec![t], ""),
+                None => self.say("Select a song first."),
+            },
+            Key::Char('L') => self.overlay(Mode::Lyrics),
+            Key::Char('H') => self.show_page(Page::Home),
+            Key::Char(c @ ('[' | ']')) => {
+                let n = PAGES.len();
+                let i = self.page as usize;
+                // From a list or an overlay, back to its own page first.
+                let to = if matches!(self.mode, Mode::Page(_)) { (i + if c == ']' { 1 } else { n - 1 }) % n } else { i };
+                self.show_page(PAGES[to].0);
+            }
+            Key::Char('s') => {
+                let on = self.held(0, |a| a.queue.toggle_shuffle());
+                self.say(if on { "Shuffle on. The rest of the list is in a new order." } else { "Shuffle off." });
+            }
+            Key::Char('r') => {
+                let r = self.queue.cycle_repeat();
+                self.say(match r {
+                    Repeat::Off => "Repeat off.",
+                    Repeat::Song => "Repeating this song.",
+                    Repeat::List => "Repeating the whole list.",
+                });
+                self.fix(0);
+            }
+            Key::Char(',') => self.seek(self.at - 10.0),
+            Key::Char('.') => self.seek(self.at + 10.0),
+            Key::Char('-') => self.volume(self.set.volume as i32 - 5),
+            Key::Char('=') => self.volume(self.set.volume as i32 + 5),
+            Key::Char('m') => {
+                self.muted = !self.muted;
+                self.cmds.push(Cmd::Volume(if self.muted { 0 } else { self.set.volume }));
+                let m = if self.muted { "Muted. Press m for sound.".into() } else { format!("Volume {}%.", self.set.volume) };
+                self.say(m);
+            }
+            Key::Char('u') => self.undo(),
+            Key::Char('c') => match self.held(0, |a| a.queue.clear()) {
+                0 => self.say("There is nothing to clear."),
+                n => {
+                    self.undo.push(Step::Queue);
+                    self.say(format!("Cleared {}. Press u to undo.", count(n, "added song")));
+                }
+            },
+            Key::Char(c @ ('a' | 'A')) => match self.song() {
+                Some((t, _)) if p == 1 => self.add(&t, c == 'A'),
+                Some(_) => self.say("That song is already in the queue."),
+                None => self.say("Select a song first."),
+            },
+            Key::Char('f') => match self.song() {
+                Some((t, _)) => self.keep(&t),
+                None => self.say("Select a song first."),
+            },
+            Key::Char('x') | Key::Delete if p == 1 && matches!(self.rows(1).get(self.sel[1]), Some(Row::Save(_))) => {
+                if let Some(&Row::Save(i)) = self.rows(1).get(self.sel[1]) {
+                    self.drop_item(i);
+                }
+            }
+            Key::Char('x') | Key::Delete => match self.song() {
+                Some((t, From::Recent(_) | From::Most(_))) => {
+                    self.history.forget(&t);
+                    self.show_history();
+                    self.cmds.push(Cmd::SaveHistory);
+                    self.say(format!("{} is out of the history.", cut(&t.title, 40)));
+                }
+                Some((t, From::List(_))) if self.mode == Mode::List && self.shelves[self.open].id == ListId::Downloads => {
+                    self.downloads.retain(|d| d.0 != t);
+                    self.refresh(ListId::Downloads);
+                    self.cmds.push(Cmd::SaveDownloads);
+                    self.say(format!("{} is off the list. Its file stays in the folder.", cut(&t.title, 40)));
+                }
+                Some((_, From::Added(u))) => self.remove(u),
+                Some((t, From::List(i))) if self.own_open().is_some() => {
+                    let id = self.own_open().map_or(0, |p| p.id);
+                    self.undo.push(Step::Song(id, i, t.clone()));
+                    self.own.drop_song(id, i);
+                    self.own_changed();
+                    self.say(format!("Took {} out. Press u to undo.", cut(&t.title, 40)));
+                }
+                _ => self.say("Songs can be removed from Up next and from your own playlists."),
+            },
+            Key::Char(c @ ('J' | 'K')) => {
+                let d = if c == 'J' { 1 } else { -1 };
+                let own = self.own_open().map(|p| p.id).filter(|_| p == 1 && self.mode == Mode::List);
+                if p == 0 {
+                    self.swap(d)
+                } else if let (Some(id), Some((_, From::List(i)))) = (own, self.song()) {
+                    if let Some(to) = self.own.shift(id, i, d) {
+                        self.own_changed();
+                        self.sel[1] = to;
+                        self.fix(1);
+                    }
+                } else { self.say("Songs are moved in Up next. Press 1 to go there.") }
+            }
+            Key::Char('q') => {
+                let saving = self.items.iter().filter(|i| busy(&i.state)).count();
+                if asked || (self.paused && saving == 0) {
+                    self.quit = true;
+                } else if saving > 0 {
+                    self.say(format!("{} still being saved. Press q again to quit anyway.", if saving == 1 { "A song is".into() } else { format!("{saving} songs are") }));
+                    self.ask = Some(k);
+                } else {
+                    self.say("Music is playing. Press q again to quit.");
+                    self.ask = Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn effects_on(&mut self) -> bool {
+        if self.set.effects == "off" {
+            self.say("Effects are off. Press e to turn them on.");
+        }
+        self.set.effects != "off"
+    }
+
+    fn next_effects(&mut self) {
+        let (to, m) = match self.set.effects.as_str() {
+            "full" => ("calm", "Effects: calm. Short feedback only, and a slower visualizer."),
+            "calm" => ("off", "Effects: off. Nothing moves except the time."),
+            _ => ("full", "Effects: full."),
+        };
+        self.set.effects = to.into();
+        if to == "off" {
+            self.wide = false;
+            if self.mode == Mode::Visualizers {
+                self.close_overlay();
+            }
+        }
+        self.cmds.push(Cmd::Save);
+        self.say(m);
+    }
+
+    // ---- mouse ----
+
+    /// A click on something: what, and how far along it from 0 to 1.
+    pub fn click(&mut self, act: Act, along: f32) {
+        let again = self.clicked.1 == Some(act) && self.t - self.clicked.0 < 450.0;
+        self.clicked = (self.t, Some(act));
+        if !matches!(act, Act::Key(_)) {
+            self.hush();
+        }
+        match act {
+            Act::Key(k) => {
+                if self.typing != Typing::No && !matches!(k, Key::Esc | Key::Enter | Key::Ctrl(_) | Key::Tab) {
+                    self.typing = Typing::No;
+                }
+                self.key(k);
+            }
+            Act::Search => {
+                if self.typing == Typing::Search { self.fresh = false } else { self.open_search() }
+            }
+            Act::Focus(p) => self.go(p),
+            Act::Page(p) => self.show_page(p),
+            Act::Line(i) => self.go_to_line(i),
+            Act::Cancel => self.cancel(),
+            Act::Seek => {
+                if let Some(s) = self.now().map(|t| t.secs as f64) {
+                    self.seek(along as f64 * s);
+                }
+            }
+            Act::Volume => self.volume((along * MAX_VOLUME as f32 / 5.0).round() as i32 * 5),
+            Act::Move(d) => self.swap(d),
+            Act::Pick(p, i) | Act::Start(p, i) | Act::Button(p, i) => {
+                self.go(p);
+                if self.sel[p] != i {
+                    self.leave(p);
+                }
+                self.sel[p] = i;
+                if p == 1 {
+                    self.try_out();
+                }
+                match act {
+                    Act::Button(..) if again => {} // a double click counts once
+                    Act::Button(1, i) if matches!(self.rows(1).get(i), Some(Row::Save(_))) => {
+                        if let Some(&Row::Save(n)) = self.rows(1).get(i) {
+                            self.drop_item(n);
+                        }
+                    }
+                    Act::Button(..) => match self.song() {
+                        Some((_, From::Added(u))) => self.remove(u),
+                        Some((t, _)) => self.add(&t, false),
+                        None => {}
+                    },
+                    Act::Start(..) => self.activate(p),
+                    _ => {
+                        let one = !matches!(self.rows(p).get(i), Some(Row::Song(..) | Row::Eq(_) | Row::Save(_) | Row::Sur(SurRow::Map | SurRow::Spot | SurRow::Motion | SurRow::Amount | SurRow::Turn | SurRow::Distance | SurRow::Echo | SurRow::Tone | SurRow::Bass)));
+                        if one || (again && self.song().is_some()) {
+                            self.activate(p);
+                        }
+                    }
+                }
+            }
+            Act::Map(line, of) => {
+                let (x, y) = (along * 2.0 - 1.0, 1.0 - (line as f32 + 0.5) / of.max(1) as f32 * 2.0);
+                // A new press takes the nearest sound; while dragging, the same one moves on.
+                if !self.dragging {
+                    let at = crate::spatial::places(&self.set.surround, self.room_clock);
+                    self.spot = (0..at.len()).min_by(|&a, &b| (at[a].0 - x).hypot(at[a].1 - y).total_cmp(&(at[b].0 - x).hypot(at[b].1 - y))).unwrap_or(0);
+                    self.dragging = true;
+                    return;
+                }
+                self.place_spot(x, y);
+            }
+            Act::Step(i, d) => self.eq_click(i, d, None),
+            Act::Slide(i) => self.eq_click(i, 0, Some(along)),
+        }
+    }
+
+    fn eq_click(&mut self, i: usize, d: i32, to: Option<f32>) {
+        self.go(1);
+        self.sel[1] = i;
+        if let Some(&Row::Sur(r)) = self.rows(1).get(i) {
+            return self.surround_change(r, d, to);
+        }
+        if let Some(&Row::Set(r)) = self.rows(1).get(i) {
+            return self.set_change(r, d);
+        }
+        if let Some(&Row::Eq(r)) = self.rows(1).get(i) {
+            self.eq_change(r, d, to);
+        }
+    }
+
+    /// The wheel: volume over the player, otherwise the pane under the pointer.
+    pub fn wheel(&mut self, x: usize, y: usize, down: bool) {
+        if self.small() {
+            return;
+        }
+        if y >= self.h - 4 - self.player_rows() {
+            return self.volume(self.set.volume as i32 + if down { -5 } else { 5 });
+        }
+        if self.wide {
+            return;
+        }
+        let mut at = 0;
+        for (p, w) in self.slots() {
+            if x < at + w {
+                return self.scroll(p, if down { 3 } else { -3 });
+            }
+            at += w + 1;
+        }
+    }
+
+    // ---- news from the rest of the program ----
+
+    pub fn hear(&mut self, e: Event) {
+        match e {
+            Event::Started(t) => {
+                let Some(p) = self.pending.take_if(|p| p.track == t) else { return };
+                let skipped = self.held(0, |a| p.pick.map_or(0, |k| a.queue.commit(k)));
+                // Songs from the quick answers learn their length when they start.
+                if let Some(n) = self.queue.now.as_mut().filter(|n| n.track.secs == 0) {
+                    n.track.secs = t.secs;
+                }
+                self.loaded = true;
+                self.ended = false;
+                self.over = false;
+                self.paused = p.hold;
+                self.at = p.at;
+                self.misses = 0;
+                self.changed = self.t;
+                if p.hold {
+                    self.cmds.push(Cmd::Pause(true));
+                }
+                if skipped > 0 {
+                    self.undo.push(Step::Queue);
+                    self.say(format!("Skipped {}. Press u to undo.", count(skipped, "song")));
+                }
+                self.prep = None;
+                if p.at == 0.0 || self.lyrics.is_none() {
+                    self.fresh_song(&t);
+                }
+                self.cmds.push(Cmd::Cover(t));
+            }
+            Event::Failed(t, why, gone) => {
+                if gone {
+                    self.failed.insert(t.id.clone());
+                }
+                if self.prep.as_ref().is_some_and(|p| p.0 == t) {
+                    self.prep = Some((t.clone(), Ready::No));
+                }
+                let Some(p) = self.pending.take_if(|p| p.track == t) else {
+                    // The song that is playing broke off.
+                    if self.now() == Some(&t) && self.loaded {
+                        self.loaded = false;
+                        self.paused = true;
+                        self.warn(format!("{why} Press space to try again."));
+                    }
+                    return;
+                };
+                self.misses += 1;
+                let title = cut(&t.title, 30);
+                // Carry on past a broken song, but not for ever.
+                if p.auto && gone && self.misses < 4 {
+                    self.advance_song(true);
+                    return self.warn(format!("Skipped {title}. {why}"));
+                }
+                // While songs fade into each other the one before still plays, and ends by itself.
+                if p.auto && self.over {
+                    self.paused = true;
+                    self.loaded = false;
+                    self.over = false;
+                } else {
+                    self.move_on(p.hold);
+                }
+                self.warn(format!("{title} didn't start. {why}"));
+            }
+            Event::Prepared(t) => {
+                if self.prep.as_ref().is_some_and(|p| p.0 == t) {
+                    self.prep = Some((t, Ready::Yes));
+                }
+            }
+            Event::Ended => {
+                if self.pending.is_some() {
+                    self.over = true;
+                    return;
+                }
+                if self.sleep == Some(Sleep::AfterSong) {
+                    self.sleep = None;
+                    self.ended = true;
+                    self.paused = true;
+                    // With a skipped ending the sound isn't over yet.
+                    self.cmds.push(Cmd::Pause(true));
+                    return self.say("Stopped after this song, as you asked.");
+                }
+                if self.queue.repeat == Repeat::Song {
+                    self.at = 0.0;
+                    self.talk = self.all_talk.clone();
+                    self.cmds.push(Cmd::Seek(0.0));
+                } else {
+                    // True until the next song plays, however long that takes.
+                    self.over = true;
+                    self.ask_similar();
+                    self.advance_song(true);
+                }
+            }
+            Event::Hint(seq, v) => {
+                if seq == self.seq && self.found[1].songs.is_none() && !v.is_empty() {
+                    self.hear(Event::Found(seq, Service::YouTube, Ok(v)));
+                    self.found[1].hint = true;
+                }
+            }
+            Event::Found(seq, s, mut r) => {
+                if seq != self.seq {
+                    return;
+                }
+                // The quick answers stay where they are; the full ones fill in their lengths and follow below.
+                let f = &mut self.found[slot(s)];
+                if std::mem::take(&mut f.hint) {
+                    if let Some(Ok(quick)) = f.songs.take() {
+                        let more = r.unwrap_or_default();
+                        let mut all: Vec<Track> = quick.iter().map(|q| more.iter().find(|m| *m == q).unwrap_or(q).clone()).collect();
+                        all.extend(more.into_iter().filter(|m| !quick.contains(m)));
+                        r = Ok(all);
+                    }
+                }
+                let first = self.sel[1] == self.rows(1).iter().position(Row::can).unwrap_or(0);
+                let put = |a: &mut App| a.found[slot(s)].songs = Some(r);
+                if first {
+                    put(self);
+                    self.sel[1] = self.rows(1).iter().position(|r| matches!(r, Row::Song(..))).unwrap_or(0);
+                    self.fix(1);
+                } else {
+                    self.held(1, put);
+                }
+                if self.want && (self.rows(1).iter().any(|r| matches!(r, Row::Song(..))) || !self.waiting()) {
+                    self.submit();
+                }
+            }
+            Event::Loaded(id, r) => {
+                if self.loading.as_ref() != Some(&id) {
+                    return;
+                }
+                self.loading = None;
+                match r {
+                    Ok(mut l) => {
+                        let linked = self.shelves[self.open].service.is_some() && self.shelves[self.open].name == "New playlist";
+                        if linked {
+                            let key = match &id {
+                                ListId::Spotify(s) | ListId::YouTube(s) => s.clone(),
+                                _ => return,
+                            };
+                            self.shelves[self.open].name = l.name.clone();
+                            self.library.playlists.push((key, l.name.clone()));
+                            self.cmds.push(Cmd::Save);
+                        } else {
+                            l.name = self.shelves[self.open].name.clone();
+                        }
+                        l.from = id.key();
+                        self.list = Arc::new(l);
+                    }
+                    Err(e) => {
+                        if self.shelves[self.open].service.is_some() && self.shelves[self.open].name == "New playlist" {
+                            self.shelves.remove(self.open);
+                            self.open = 0;
+                            self.list = Arc::new(List { from: String::new(), name: "Playlist".into(), tracks: Vec::new() });
+                        }
+                        self.load_error = Some(e);
+                    }
+                }
+                if self.mode == Mode::List {
+                    self.top();
+                    self.turn();
+                }
+                self.fix(1);
+            }
+            Event::Shelves(s, r) => match r {
+                Ok(l) => self.shelve(s, l),
+                Err(e) => self.warn(e),
+            },
+            Event::Account(s, a) => {
+                match &a {
+                    Account::Failed(e) => self.warn(format!("{}: {e}", s.name())),
+                    Account::In(_) if matches!(self.accounts[slot(s)], Account::Busy) => {
+                        self.say(format!("Signed in to {}.", s.name()));
+                        self.cmds.push(Cmd::Save);
+                    }
+                    _ => {}
+                }
+                self.accounts[slot(s)] = a;
+                (0..3).for_each(|p| self.fix(p));
+            }
+            Event::Cover(t, id) => {
+                if self.now() == Some(&t) && id != self.cover.0 {
+                    self.cover = (id, self.cover.0, self.t);
+                }
+            }
+            Event::Work(w) => self.held(1, |a| a.work = w),
+            Event::NewList(name, tracks, missing) => {
+                self.work = None;
+                let n = tracks.len();
+                let id = self.own.create(&name);
+                tracks.iter().for_each(|t| {
+                    self.own.add(id, t);
+                });
+                self.own_changed();
+                // Never take the line away from somebody who is typing.
+                if self.typing == Typing::No {
+                    self.open_own(id);
+                }
+                self.say(if missing == 0 { format!("{} in {}.", count(n, "song"), cut(&name, 40)) } else { format!("{} in {}. {} could not be found.", count(n, "song"), cut(&name, 40), count(missing, "song")) });
+            }
+            Event::LinkEnded(s) => {
+                self.linked[slot(s)] = false;
+                self.fix(1);
+            }
+            Event::Linked(s, r) => match r {
+                Ok(()) => {
+                    self.linked[slot(s)] = true;
+                    self.say(format!("{} is linked. Press O on a playlist to save it there.", s.name()));
+                }
+                Err(e) => self.warn(e),
+            },
+            Event::Say(m, bad) => {
+                if bad { self.warn(m) } else { self.say(m) }
+            }
+            e => self.page_news(e),
+        }
+    }
+
+    // ---- time and motion ----
+
+    pub fn ease(&self, from: f64, ms: f64) -> f32 {
+        if self.set.effects == "off" {
+            return 1.0;
+        }
+        let k = ((self.t - from) / ms).clamp(0.0, 1.0);
+        (1.0 - (1.0 - k).powi(3)) as f32
+    }
+    fn vol_goal(&self) -> f32 {
+        if self.muted { 0.0 } else { self.set.volume as f32 }
+    }
+    pub fn loud(&self) -> f32 {
+        self.band.iter().chain(&self.peak).chain(&self.vu).fold(0.0, |m, v| m.max(*v))
+    }
+
+    fn moving(&self) -> bool {
+        let soon = |from: f64, ms: f64| self.t - from < ms;
+        self.fade.is_some_and(|f| soon(f.1, 400.0))
+            || soon(self.changed, 700.0)
+            || self.flash.is_some_and(|f| soon(f.1, 900.0))
+            || soon(self.view, 260.0 + 9.0 * self.body().min(40) as f64)
+            || self.trails.iter().any(|r| soon(r.2, 280.0))
+            || soon(self.line_at, 300.0)
+            || soon(self.vis_at, 350.0)
+            || soon(self.cover.2, 500.0)
+            || self.vol != self.vol_goal()
+            || self.eq_shown != self.set.equalizer.gain
+            || (0..3).any(|p| (self.glide[p] - self.off[p] as f32).abs() > 0.4)
+            || (!self.msg.is_empty() && (soon(self.msg_at, 250.0) || (!self.bad && !soon(self.msg_at, NOTE_MS - 350.0))))
+            || (self.at - self.shown).abs() > 0.4
+    }
+
+    /// Frames a second this moment needs. 0 means the clock is enough.
+    pub fn rate(&self) -> u32 {
+        if self.small() {
+            return 0;
+        }
+        if self.set.effects == "off" {
+            return if self.waiting() { 4 } else { 0 };
+        }
+        if self.moving() {
+            return 30;
+        }
+        if self.mode == Mode::Surround && self.sounding() && self.set.surround.kind != Kind::Off {
+            return 30;
+        }
+        if self.stage_seen() && (self.sounding() || self.loud() > 0.0) {
+            return if self.set.effects == "full" { 30 } else { 15 };
+        }
+        // The progress line moves one dot at a time.
+        let secs = self.now().map_or(0, |t| t.secs).max(1);
+        let line = if self.sounding() { ((self.w * self.dots) as u32).div_ceil(secs).clamp(1, 30) } else { 0 };
+        if self.pending.is_some() || self.waiting() { line.max(12) } else { line }
+    }
+
+    pub fn sounding(&self) -> bool {
+        self.loaded && !self.paused && !self.ended
+    }
+
+    /// Bars rise fast and fall with gravity, peaks hang before they drop, needles swing with weight.
+    fn physics(&mut self, ms: f32, want: &[f32; BANDS]) {
+        let k = ms / 1000.0;
+        let (up, fall) = (1.0 - (-ms / 30.0).exp(), 1.0 - (-ms / 170.0).exp());
+        let sounding = self.sounding();
+        if sounding {
+            self.hits.retain(|h| self.vt - h.1 < 6000.0);
+        }
+        for i in 0..BANDS {
+            let (b, want) = (self.band[i], if sounding { want[i] } else { 0.0 });
+            self.band[i] = b + (want - b) * if want > b { up } else { fall };
+            if self.band[i] >= self.peak[i] {
+                (self.peak[i], self.hold[i]) = (self.band[i], 0.0);
+            } else {
+                self.hold[i] += ms;
+                if self.hold[i] > 260.0 {
+                    self.peak[i] = self.band[i].max(self.peak[i] - (self.hold[i] - 260.0) * 0.003 * k);
+                }
+            }
+        }
+        for c in 0..2 {
+            let f = c as f32;
+            let goal = vis::sample(&self.band, 0.05 + f * 0.04) * 0.5 + vis::sample(&self.band, 0.4 - f * 0.12) * 0.6;
+            self.swing[c] += ((goal - self.vu[c]) * 190.0 - self.swing[c] * 21.0) * k;
+            self.vu[c] = (self.vu[c] + self.swing[c] * k).max(0.0);
+        }
+        if !self.sounding() && self.loud() < 0.015 {
+            (self.band, self.peak, self.vu, self.swing) = ([0.0; BANDS], [0.0; BANDS], [0.0; 2], [0.0; 2]);
+        }
+    }
+
+    /// What the drums and the voice did since the last frame.
+    pub fn beat(&mut self, parts: Parts, hit: [bool; 3], ms: f64) {
+        self.parts = parts;
+        for (i, _) in hit.iter().enumerate().filter(|h| *h.1) {
+            self.hits.push_front((i as u8, self.vt));
+        }
+        self.hits.truncate(48);
+        if self.sounding() {
+            self.travel += ms.min(200.0) * (0.35 + 0.5 * parts.voice as f64 + 1.9 * (parts.kick as f64).powi(2));
+        }
+    }
+
+    /// Time passes. `want` is how loud each band is now.
+    pub fn advance(&mut self, ms: f64, want: &[f32; BANDS]) {
+        self.t += ms;
+        let (still, seen) = (self.set.effects == "off", self.stage_seen());
+        let part = ms.min(400.0);
+        if !still && seen {
+            let mut left = part;
+            while left > 0.0 {
+                let d = left.min(8.0);
+                left -= 8.0;
+                if self.sounding() {
+                    self.vt += d;
+                }
+                self.physics(d as f32, want);
+                if self.vt - self.past_at >= 60.0 {
+                    self.past_at = self.vt;
+                    self.past.push_front(self.band);
+                    self.past.truncate(80);
+                }
+            }
+        } else if self.sounding() {
+            self.vt += part;
+        }
+        if self.fade.is_some_and(|f| self.t - f.1 >= 400.0) {
+            self.fade = None;
+        }
+        let near = |a: f32, b: f32, close: f32, slow: f64| if still || (b - a).abs() < close { b } else { a + (b - a) * (1.0 - (-ms / slow).exp()) as f32 };
+        for p in 0..3 {
+            let to = self.off[p] as f32;
+            self.glide[p] = if (to - self.glide[p]).abs() > 400.0 { to } else { near(self.glide[p], to, 0.3, 75.0) };
+        }
+        for b in 0..10 {
+            self.eq_shown[b] = near(self.eq_shown[b], self.set.equalizer.gain[b], 0.15, 80.0);
+        }
+        self.vol = near(self.vol, self.vol_goal(), 0.6, 80.0);
+        if self.sounding() {
+            self.shown += ms / 1000.0;
+        }
+        self.along(ms);
+        let d = self.at - self.shown;
+        self.shown = if still || d.abs() < 0.05 { self.at } else { self.shown + d * (1.0 - (-ms / 70.0).exp()) };
+        if !self.msg.is_empty() && !self.bad && self.t - self.msg_at >= NOTE_MS {
+            self.hush();
+        }
+        if let Some(Sleep::At(a)) = self.sleep {
+            if self.t >= a {
+                self.sleep = None;
+                if self.more || self.sounding() || self.means_to_play() {
+                    self.set_playing(false);
+                    self.say("The sleep timer stopped the music.");
+                }
+            }
+        }
+        if let Some(a) = self.asked {
+            let (text, link) = (self.text.trim().to_string(), self.is_link());
+            let ask = !text.is_empty() && (!link || self.link_song().is_some());
+            if self.t - a >= HINT_WAIT && !self.hinted {
+                self.hinted = true;
+                if ask && !link {
+                    self.cmds.push(Cmd::Hint(self.seq, text.clone()));
+                }
+            }
+            if self.t - a >= SEARCH_WAIT {
+                self.asked = None;
+                if ask {
+                    self.cmds.push(Cmd::Search(self.seq, text));
+                }
+            }
+        }
+        self.get_ready();
+    }
+
+    /// The YouTube song under the cursor: most likely the one that is played next.
+    fn under_cursor(&self) -> Option<Track> {
+        if self.wide || matches!(self.typing, Typing::Line(_)) || !matches!(self.mode, Mode::List | Mode::Search | Mode::Page(_)) {
+            return None;
+        }
+        let (t, _) = self.song()?;
+        // A file needs no time to open, and one that is only online would be fetched by merely scrolling past.
+        (t.service != Service::Local && (t.service == Service::YouTube || !self.spotify_in()) && self.now() != Some(&t) && !self.failed.contains(&t.id)).then_some(t)
+    }
+
+    fn rest_wait(&self) -> f64 {
+        REST[(self.mode != Mode::Search) as usize]
+    }
+
+    /// Look a song's audio up before it is wanted: the one the cursor rests on, and the next one in good time.
+    fn get_ready(&mut self) {
+        let here = self.under_cursor();
+        if self.rest.as_ref().map(|r| &r.0) != here.as_ref() {
+            self.rest = here.map(|t| (t, self.t));
+        }
+        if self.pending.is_some() {
+            return;
+        }
+        let near_end = self.sounding() && self.now().is_some_and(|t| t.secs as f64 - self.at < 30.0);
+        let want = match &self.rest {
+            Some((t, since)) if !near_end => {
+                if self.t - since < self.rest_wait() {
+                    return;
+                }
+                Some(t.clone())
+            }
+            _ if self.loaded => self.next_up().map(|p| p.track),
+            _ => return,
+        };
+        if self.prep.as_ref().map(|p| &p.0) != want.as_ref() {
+            self.prep = want.clone().map(|t| (t, Ready::Working));
+            if let Some(t) = want {
+                self.cmds.push(Cmd::Prepare(t));
+            }
+        }
+    }
+
+    /// Milliseconds until something is due although nothing moves.
+    pub fn due(&self) -> f64 {
+        let note = if self.msg.is_empty() || self.bad { 1000.0 } else { self.msg_at + NOTE_MS - 350.0 - self.t };
+        let ask = self.asked.map_or(1000.0, |a| a + if self.hinted { SEARCH_WAIT } else { HINT_WAIT } - self.t);
+        let rest = self.rest.as_ref().map_or(1000.0, |r| r.1 + self.rest_wait() - self.t);
+        let line = match &self.lyrics {
+            Some(Lyrics::Timed(v)) if self.sounding() => v.iter().find(|l| l.at as f64 > self.at).map_or(1000.0, |l| (l.at as f64 - self.at) * 1000.0 + 5.0),
+            _ => 1000.0,
+        };
+        note.min(ask).min(line).min(if rest > 0.0 { rest } else { 1000.0 }).clamp(10.0, 1000.0)
+    }
+
+    pub fn colours(&self) -> super::theme::Theme {
+        match self.fade {
+            Some((from, t)) => THEMES[from].between(&THEMES[self.theme], self.ease(t, 400.0)),
+            None => THEMES[self.theme].clone(),
+        }
+    }
+
+    pub fn resize(&mut self, w: usize, h: usize) {
+        if (w, h) != (self.w, self.h) {
+            (self.w, self.h) = (w, h);
+            if !self.small() {
+                (0..3).for_each(|p| self.fix(p));
+                (0..3).for_each(|p| self.glide[p] = self.off[p] as f32);
+            }
+        }
+    }
+}
+
+const HELP_A: &[(&str, &str)] = &[
+    ("FIND", ""),
+    ("/", "search everything"),
+    ("ctrl+V", "paste a song or playlist link"),
+    ("enter", "play the selected song"),
+    ("w", "go to the playing song"),
+    ("1  2  3", "queue, browse, lyrics"),
+    ("[  ]  H", "page before, next page, Home"),
+    ("tab, arrows", "move between panes and rows"),
+    ("page up, down", "move a page"),
+    ("g  G", "first row, last row"),
+    ("", ""),
+    ("PLAY", ""),
+    ("space", "pause or play"),
+    ("n  p", "next, previous"),
+    (",  .", "back or forward 10 seconds"),
+    ("-  =  m", "volume (up to 200%), mute"),
+    ("E  S", "equalizer, surround sound"),
+    ("T", "stop after this song, or a sleep timer"),
+    ("s  r", "shuffle, repeat"),
+];
+const HELP_B: &[(&str, &str)] = &[
+    ("QUEUE", ""),
+    ("a  A", "add to the end, play next"),
+    ("x", "remove"),
+    ("J  K", "move down, move up, or drag"),
+    ("c", "clear the songs you added"),
+    ("u", "undo, step by step"),
+    ("f", "keep in Saved songs, or let go"),
+    ("", ""),
+    ("PLAYLISTS", ""),
+    ("o", "put the song into a playlist"),
+    ("O", "export, carry over, rename, delete"),
+    ("M", "a mix from a YouTube song"),
+    ("d", "save the song to this PC"),
+    ("", ""),
+    ("LOOK", ""),
+    ("v", "choose a visualizer"),
+    ("V  b", "next or previous visualizer"),
+    ("z", "visualizer on the full screen"),
+    ("e", "effects: full, calm, off"),
+    ("t  D", "themes, roomy or compact rows"),
+    ("L", "lyrics in the middle"),
+    ("", ""),
+    ("OTHER", ""),
+    ("i", "accounts and memory"),
+    ("esc", "close, or cancel a starting song"),
+    ("q", "quit"),
+    ("mouse", "click, double-click, wheel, drag"),
+];

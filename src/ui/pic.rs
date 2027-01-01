@@ -1,0 +1,485 @@
+//! Icons, service logos and song covers, drawn as small pictures (sixel) in the grid.
+use super::theme::{Pen, Rgb};
+use crate::model::Service;
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Icon {
+    Play,
+    Pause,
+    Next,
+    Previous,
+    Plus,
+    Cross,
+    Up,
+    Down,
+    Left,
+    Right,
+    Shuffle,
+    Repeat,
+    RepeatOne,
+    Volume,
+    Muted,
+    Search,
+    Note,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Pic {
+    Icon(Icon),
+    Logo(Service),
+    AppleMusic,
+    /// TermiPlay's own mark.
+    Mark,
+    /// Cover number, the cover it replaces (0 for none), and how far the change is, 0 to 24.
+    Cover(u32, u32, u8),
+    /// One cell of the song's progress: how many dots are played, and the colour of the rest.
+    Line(u8, Rgb),
+    /// One cell of the volume wedge: which cell of how many, how many dots are on, and the colour of the rest.
+    Wedge(u8, u8, u8, Rgb),
+}
+
+fn inside(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> bool {
+    let dx = (x0 + r - x).max(x - (x1 - r)).max(0.0);
+    let dy = (y0 + r - y).max(y - (y1 - r)).max(0.0);
+    dx.hypot(dy) <= r && x >= x0 && x <= x1 && y >= y0 && y <= y1
+}
+
+/// A thick line with round ends.
+fn stroke(x: f32, y: f32, a: (f32, f32), b: (f32, f32), thick: f32) -> bool {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let t = (((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+    (x - a.0 - t * dx).hypot(y - a.1 - t * dy) <= thick
+}
+
+fn triangle(x: f32, y: f32, left: f32, right: f32, half: f32) -> bool {
+    x >= left && x <= right && (y - 0.5).abs() <= half * (right - x) / (right - left)
+}
+
+/// Is this point (0 to 1 across and down) part of the icon?
+fn icon(i: Icon, x: f32, y: f32) -> bool {
+    let ring = |cx: f32, cy: f32, r: f32, t: f32| ((x - cx).hypot(y - cy) - r).abs() <= t;
+    match i {
+        Icon::Play => triangle(x, y, 0.24, 0.84, 0.36),
+        Icon::Pause => inside(x, y, 0.24, 0.16, 0.42, 0.84, 0.05) || inside(x, y, 0.58, 0.16, 0.76, 0.84, 0.05),
+        Icon::Next => triangle(x, y, 0.18, 0.66, 0.32) || inside(x, y, 0.68, 0.18, 0.81, 0.82, 0.04),
+        Icon::Previous => icon(Icon::Next, 1.0 - x, y),
+        Icon::Plus => stroke(x, y, (0.5, 0.22), (0.5, 0.78), 0.06) || stroke(x, y, (0.22, 0.5), (0.78, 0.5), 0.06),
+        Icon::Cross => stroke(x, y, (0.29, 0.29), (0.71, 0.71), 0.06) || stroke(x, y, (0.71, 0.29), (0.29, 0.71), 0.06),
+        Icon::Up => stroke(x, y, (0.25, 0.62), (0.5, 0.36), 0.065) || stroke(x, y, (0.5, 0.36), (0.75, 0.62), 0.065),
+        Icon::Down => icon(Icon::Up, x, 1.0 - y),
+        Icon::Left => icon(Icon::Up, y, x),
+        Icon::Right => icon(Icon::Up, y, 1.0 - x),
+        Icon::Shuffle => {
+            let way = |y: f32| stroke(x, y, (0.1, 0.3), (0.3, 0.3), 0.05) || stroke(x, y, (0.3, 0.3), (0.62, 0.7), 0.05) || stroke(x, y, (0.62, 0.7), (0.88, 0.7), 0.05) || stroke(x, y, (0.76, 0.57), (0.9, 0.7), 0.05) || stroke(x, y, (0.76, 0.83), (0.9, 0.7), 0.05);
+            way(y) || way(1.0 - y)
+        }
+        Icon::Repeat | Icon::RepeatOne => {
+            let half = |x: f32, y: f32| stroke(x, y, (0.14, 0.52), (0.14, 0.38), 0.05) || stroke(x, y, (0.14, 0.38), (0.24, 0.28), 0.05) || stroke(x, y, (0.24, 0.28), (0.84, 0.28), 0.05) || stroke(x, y, (0.72, 0.14), (0.86, 0.28), 0.05) || stroke(x, y, (0.72, 0.42), (0.86, 0.28), 0.05);
+            half(x, y) || half(1.0 - x, 1.0 - y) || (i == Icon::RepeatOne && inside(x, y, 0.45, 0.4, 0.55, 0.6, 0.02))
+        }
+        Icon::Volume | Icon::Muted => {
+            let body = inside(x, y, 0.08, 0.37, 0.3, 0.63, 0.03) || (x > 0.2 && x < 0.46 && (y - 0.5).abs() < 0.1 + (x - 0.2) * 0.9);
+            let side = if i == Icon::Muted { stroke(x, y, (0.6, 0.38), (0.86, 0.62), 0.05) || stroke(x, y, (0.86, 0.38), (0.6, 0.62), 0.05) } else { x > 0.5 && (y - 0.5).abs() < (x - 0.36) * 1.1 && (ring(0.42, 0.5, 0.2, 0.045) || ring(0.42, 0.5, 0.38, 0.045)) };
+            body || side
+        }
+        Icon::Search => ring(0.43, 0.43, 0.26, 0.06) || stroke(x, y, (0.63, 0.63), (0.84, 0.84), 0.07),
+        Icon::Note => ((x - 0.34) / 0.15).hypot((y - 0.76) / 0.11) < 1.0 || stroke(x, y, (0.45, 0.74), (0.45, 0.16), 0.045) || stroke(x, y, (0.45, 0.18), (0.74, 0.34), 0.06),
+    }
+}
+
+/// The TermiPlay mark: a terminal's prompt that is also a play button, and the sound coming out of it.
+pub fn mark(x: f32, y: f32) -> Option<Rgb> {
+    if !inside(x, y, 0.02, 0.02, 0.98, 0.98, 0.25) {
+        return None;
+    }
+    let prompt = stroke(x, y, (0.24, 0.27), (0.48, 0.5), 0.075) || stroke(x, y, (0.48, 0.5), (0.24, 0.73), 0.075);
+    let bar = |at: f32, half: f32| stroke(x, y, (at, 0.5 - half), (at, 0.5 + half), 0.05);
+    if prompt || bar(0.66, 0.2) || bar(0.82, 0.09) {
+        return Some([255; 3]);
+    }
+    // Violet at the top left to warm pink at the bottom right.
+    let k = ((x + y) / 2.0).clamp(0.0, 1.0);
+    let mix = |a: f32, b: f32| (a + (b - a) * k) as u8;
+    Some([mix(108.0, 255.0), mix(60.0, 72.0), mix(255.0, 120.0)])
+}
+
+fn logo(p: Pic, x: f32, y: f32) -> Option<Rgb> {
+    if p == Pic::Mark {
+        return mark(x, y);
+    }
+    // The mark keeps clear space around it.
+    let (x, y) = ((x - 0.5) / 0.9 + 0.5, (y - 0.5) / 0.9 + 0.5);
+    match p {
+        Pic::Logo(Service::Spotify) => {
+            let arc = |half: f32, top: f32, sag: f32, thick: f32| {
+                let r = (half * half + sag * sag) / (2.0 * sag);
+                ((x - 0.49).hypot(y - top - r) - r).abs() < thick && (x - 0.49).abs() <= half && y < top + sag + thick
+            };
+            if (x - 0.5).hypot(y - 0.5) > 0.49 {
+                None
+            } else if arc(0.29, 0.29, 0.085, 0.042) || arc(0.245, 0.455, 0.072, 0.036) || arc(0.2, 0.61, 0.058, 0.03) {
+                Some([18, 18, 18])
+            } else {
+                Some([30, 215, 96])
+            }
+        }
+        Pic::Logo(Service::YouTube) => {
+            if !inside(x, y, 0.01, 0.15, 0.99, 0.85, 0.17) {
+                None
+            } else if x > 0.39 && x < 0.67 && (y - 0.5).abs() < (0.67 - x) * 0.6 {
+                Some([255; 3])
+            } else {
+                Some([255, 0, 0])
+            }
+        }
+        _ => {
+            if !inside(x, y, 0.02, 0.02, 0.98, 0.98, 0.22) {
+                return None;
+            }
+            let slope = (0.72 - x) * 0.17;
+            let top = y > 0.2 + slope && y < 0.33 + slope && x > 0.36 && x < 0.74;
+            let stems = ((x - 0.39).abs() < 0.035 && y > 0.27 && y < 0.7) || ((x - 0.71).abs() < 0.035 && y > 0.22 && y < 0.63);
+            let heads = ((x - 0.325) / 0.105).hypot((y - 0.71) / 0.085) < 1.0 || ((x - 0.645) / 0.105).hypot((y - 0.64) / 0.085) < 1.0;
+            Some(if top || stems || heads { [255; 3] } else { [251, (92.0 - 56.0 * y) as u8, (116.0 - 50.0 * y) as u8] })
+        }
+    }
+}
+
+/// A square cover, kept small: 160 dots a side is more than any window shows.
+struct Cover {
+    id: u32,
+    side: usize,
+    dots: Vec<u8>,
+}
+
+const SIDE: usize = 160;
+const KEEP: usize = 4;
+
+/// What was asked for, its size in cells, which row, and the two colours it was mixed with.
+type Key = (Pic, u8, u8, u8, Option<Rgb>, Rgb);
+
+pub struct Pictures {
+    /// Size of one cell in dots.
+    pub cell: (usize, usize),
+    covers: Vec<Cover>,
+    last: u32,
+    ready: HashMap<Key, Rc<str>>,
+    held: usize,
+}
+
+impl Pictures {
+    pub fn new(cell: (usize, usize)) -> Pictures {
+        Pictures { cell, covers: Vec::new(), last: 0, ready: HashMap::new(), held: 0 }
+    }
+
+    /// Keep a cover. Returns its number.
+    pub fn add(&mut self, (dots, side): Small) -> u32 {
+        self.last += 1;
+        self.covers.push(Cover { id: self.last, side, dots });
+        if self.covers.len() > KEEP {
+            self.covers.remove(0);
+        }
+        self.last
+    }
+
+    /// Add one row of a picture to `o`.
+    pub fn row(&mut self, o: &mut String, p: Pic, w: usize, rows: usize, row: usize, pen: Pen) {
+        let Some(bg) = pen.bg else { return };
+        let key: Key = (p, w as u8, rows as u8, row as u8, if matches!(p, Pic::Icon(_) | Pic::Line(..) | Pic::Wedge(..)) { pen.fg } else { None }, bg);
+        if let Some(s) = self.ready.get(&key) {
+            o.push_str(s);
+            return;
+        }
+        let s: Rc<str> = self.draw(p, w * self.cell.0, self.cell.1 * rows, row * self.cell.1, self.cell.1, pen.fg.unwrap_or([255; 3]), bg).into();
+        o.push_str(&s);
+        // Steps of a change are seen once; keeping them would only use memory.
+        let passing = matches!(p, Pic::Cover(_, _, k) if k < 24) || matches!(p, Pic::Line(n, _) | Pic::Wedge(_, _, n, _) if n > 0 && (n as usize) < self.cell.0);
+        if !passing {
+            self.held += s.len();
+            if self.held > 400_000 {
+                self.ready.clear();
+                self.held = s.len();
+            }
+            self.ready.insert(key, s);
+        }
+    }
+
+    fn draw(&self, p: Pic, w: usize, full: usize, y0: usize, h: usize, fg: Rgb, bg: Rgb) -> String {
+        let side = w.min(full);
+        let (left, top) = ((w - side) / 2, (full - side) / 2);
+        let mut dots: Vec<Option<[f32; 3]>> = vec![None; w * h];
+        if let Pic::Cover(id, old, k) = p {
+            let at = |id: u32| self.covers.iter().find(|c| c.id == id).map(|c| resize(&c.dots, c.side, side));
+            let Some(new) = at(id) else { return String::new() };
+            let k = k as f32 / 24.0;
+            let before = if k < 1.0 && old > 0 { at(old) } else { None };
+            for y in 0..h {
+                let Some(q) = (y + y0).checked_sub(top).filter(|q| *q < side) else { continue };
+                for x in 0..side {
+                    let i = (q * side + x) * 3;
+                    dots[y * w + x + left] = Some([0, 1, 2].map(|m| new[i + m] * k + before.as_ref().map_or(bg[m] as f32, |b| b[i + m]) * (1.0 - k)));
+                }
+            }
+            return encode(&dots, w, h, 48);
+        }
+        if let Pic::Line(n, rest) = p {
+            let (thick, thin) = ((h / 5).max(3), (h / 14).max(1));
+            for y in 0..h {
+                let near = |t: usize| (h - t) / 2 <= y && y < (h - t) / 2 + t;
+                for x in 0..w {
+                    let (on, c) = if x < n as usize { (near(thick), fg) } else { (near(thin), rest) };
+                    dots[y * w + x] = on.then(|| c.map(|v| v as f32));
+                }
+            }
+            return encode(&dots, w, h, 4);
+        }
+        if let Pic::Wedge(i, n, on, rest) = p {
+            let (all, base) = ((n as usize * w) as f32, h - (h / 6).max(1));
+            for x in 0..w {
+                let k = (i as usize * w + x) as f32 / all;
+                // A small gap marks 100%, the sound as recorded.
+                if (i as usize * w + x) * 2 + 2 >= all as usize && (i as usize * w + x) * 2 < all as usize {
+                    continue;
+                }
+                let tall = ((0.12 + 0.88 * k) * h as f32 * 0.68).max(1.0);
+                for y in 0..base {
+                    let part = (y as f32 + 1.0 - (base as f32 - tall)).clamp(0.0, 1.0);
+                    if part > 0.0 {
+                        let c = if x < on as usize { fg } else { rest };
+                        dots[y * w + x] = Some([0, 1, 2].map(|m| c[m] as f32 * part + bg[m] as f32 * (1.0 - part)));
+                    }
+                }
+            }
+            return encode(&dots, w, h, 8);
+        }
+        const N: usize = 4;
+        for y in 0..h {
+            for x in 0..w {
+                let (mut c, mut hit) = ([0f32; 3], false);
+                for s in 0..N * N {
+                    let u = (x as f32 + ((s % N) as f32 + 0.5) / N as f32 - left as f32) / side as f32;
+                    let v = ((y + y0) as f32 + ((s / N) as f32 + 0.5) / N as f32 - top as f32) / side as f32;
+                    let d = match p {
+                        Pic::Icon(i) => icon(i, u, v).then_some(fg),
+                        _ => logo(p, u, v),
+                    };
+                    hit |= d.is_some();
+                    (0..3).for_each(|m| c[m] += d.unwrap_or(bg)[m] as f32 / (N * N) as f32);
+                }
+                if hit {
+                    dots[y * w + x] = Some(c);
+                }
+            }
+        }
+        encode(&dots, w, h, 16)
+    }
+}
+
+/// Average the dots of a square picture down (or up) to `to` a side.
+/// A small square picture: its dots, and how many a side has.
+pub type Small = (Vec<u8>, usize);
+
+/// Make a cover small, JPEG or PNG. None when it isn't a picture that can be read. A large one takes a moment, so not while drawing.
+pub fn read(b: &[u8]) -> Option<Small> {
+    if b.starts_with(b"\x89PNG") { png(b) } else { jpeg(b) }
+}
+
+/// The middle square of a picture that arrives row by row, made small on the way.
+struct Shrink {
+    w: usize,
+    h: usize,
+    side: usize,
+    to: usize,
+    sum: Vec<u32>,
+    /// Dots added up in each column and each row of the small picture.
+    wide: Vec<u32>,
+    high: Vec<u32>,
+}
+
+impl Shrink {
+    fn new(w: usize, h: usize) -> Option<Shrink> {
+        let side = w.min(h);
+        let to = side.min(SIDE);
+        if side == 0 {
+            return None;
+        }
+        let mut wide = vec![0; to];
+        (0..side).for_each(|x| wide[x * to / side] += 1);
+        Some(Shrink { w, h, side, to, sum: vec![0; to * to * 3], wide, high: vec![0; to] })
+    }
+
+    fn row(&mut self, y: usize, dot: impl Fn(usize) -> [u8; 3]) {
+        let (left, top) = ((self.w - self.side) / 2, (self.h - self.side) / 2);
+        if y < top || y >= top + self.side {
+            return;
+        }
+        let to = (y - top) * self.to / self.side;
+        self.high[to] += 1;
+        for x in 0..self.side {
+            let i = x * self.to / self.side;
+            for (m, v) in dot(left + x).into_iter().enumerate() {
+                self.sum[(to * self.to + i) * 3 + m] += v as u32;
+            }
+        }
+    }
+
+    fn done(self) -> Small {
+        let dots = self.sum.iter().enumerate().map(|(i, v)| (v / (self.wide[i / 3 % self.to] * self.high[i / 3 / self.to]).max(1)) as u8).collect();
+        (dots, self.to)
+    }
+}
+
+fn jpeg(b: &[u8]) -> Option<Small> {
+    use zune_jpeg::JpegDecoder;
+    use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    // The whole picture is in memory for a moment, so it can't be of any size.
+    let o = DecoderOptions::default().set_max_width(1800).set_max_height(1800).jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut d = JpegDecoder::new_with_options(ZCursor::new(b), o);
+    let p = d.decode().ok()?;
+    let (w, h) = d.dimensions()?;
+    let mut s = Shrink::new(w, h).filter(|_| p.len() >= w * h * 3)?;
+    for y in 0..h {
+        s.row(y, |x| p[(y * w + x) * 3..][..3].try_into().unwrap());
+    }
+    Some(s.done())
+}
+
+/// Read line by line, so even a large one takes hardly any memory.
+fn png(b: &[u8]) -> Option<Small> {
+    let mut d = png::Decoder::new_with_limits(std::io::Cursor::new(b), png::Limits { bytes: 4 << 20 });
+    d.set_transformations(png::Transformations::normalize_to_color8());
+    let mut r = d.read_info().ok()?;
+    let (w, h, woven) = (r.info().width as usize, r.info().height as usize, r.info().interlaced);
+    if woven || w > 6000 || h > 6000 {
+        return None;
+    }
+    let n = r.output_color_type().0.samples();
+    let mut s = Shrink::new(w, h)?;
+    for y in 0..h {
+        let row = r.next_row().ok()??;
+        let row = row.data();
+        if row.len() < w * n {
+            return None;
+        }
+        s.row(y, |x| {
+            let p = &row[x * n..][..n];
+            let c = if n < 3 { [p[0]; 3] } else { [p[0], p[1], p[2]] };
+            // See-through parts are white, as on most covers' pages.
+            let a = if n == 2 || n == 4 { p[n - 1] as u32 } else { 255 };
+            c.map(|v| ((v as u32 * a + 255 * (255 - a)) / 255) as u8)
+        });
+    }
+    Some(s.done())
+}
+
+fn resize(dots: &[u8], from: usize, to: usize) -> Vec<f32> {
+    let mut o = Vec::with_capacity(to * to * 3);
+    for y in 0..to {
+        let (y0, y1) = (y * from / to, ((y + 1) * from / to).max(y * from / to + 1));
+        for x in 0..to {
+            let (x0, x1) = (x * from / to, ((x + 1) * from / to).max(x * from / to + 1));
+            for m in 0..3 {
+                let s: u32 = (y0..y1).flat_map(|j| (x0..x1).map(move |i| (j, i))).map(|(j, i)| dots[(j * from + i) * 3 + m] as u32).sum();
+                o.push(s as f32 / ((x1 - x0) * (y1 - y0)) as f32);
+            }
+        }
+    }
+    o
+}
+
+/// Sixel text with at most `most` colours: the widest group of colours is split in half until there are enough.
+fn encode(dots: &[Option<[f32; 3]>], w: usize, h: usize, most: usize) -> String {
+    let pts: Vec<usize> = (0..dots.len()).filter(|&i| dots[i].is_some()).collect();
+    let at = |i: usize| dots[i].unwrap_or_default();
+    let span = |g: &[usize]| {
+        (0..3).map(|m| {
+            let (lo, hi) = g.iter().fold((255f32, 0f32), |(a, b), &i| (a.min(at(i)[m]), b.max(at(i)[m])));
+            (hi - lo, m)
+        }).fold((0.0, 0), |a, b| if b.0 > a.0 { b } else { a })
+    };
+    let mut sets = vec![(span(&pts), pts)];
+    while sets.len() < most {
+        let Some(i) = (0..sets.len()).max_by(|&a, &b| sets[a].0.0.total_cmp(&sets[b].0.0)) else { break };
+        if sets[i].0.0 < 4.0 {
+            break;
+        }
+        let ((_, axis), mut g) = sets.swap_remove(i);
+        g.sort_by(|&a, &b| at(a)[axis].total_cmp(&at(b)[axis]));
+        let tail = g.split_off(g.len() / 2);
+        sets.push((span(&g), g));
+        sets.push((span(&tail), tail));
+    }
+    let mut pix = vec![u8::MAX; w * h];
+    let mut o = format!("\x1bP0;1;0q\"1;1;{w};{h}");
+    for (n, (_, g)) in sets.iter().enumerate() {
+        let c = [0, 1, 2].map(|m| (g.iter().map(|&i| at(i)[m]).sum::<f32>() / g.len().max(1) as f32 / 2.55).round() as u32);
+        let _ = write!(o, "#{n};2;{};{};{}", c[0], c[1], c[2]);
+        g.iter().for_each(|&i| pix[i] = n as u8);
+    }
+    for y in (0..h).step_by(6) {
+        if y > 0 {
+            o.push('-');
+        }
+        let mut first = true;
+        for n in 0..sets.len() {
+            let bits = |x: usize| (0..6.min(h - y)).filter(|j| pix[(y + j) * w + x] == n as u8).fold(0u8, |b, j| b | 1 << j);
+            if (0..w).all(|x| bits(x) == 0) {
+                continue;
+            }
+            if !std::mem::take(&mut first) {
+                o.push('$');
+            }
+            let _ = write!(o, "#{n}");
+            let mut x = 0;
+            while x < w {
+                let b = bits(x);
+                let mut e = x + 1;
+                while e < w && bits(e) == b {
+                    e += 1;
+                }
+                let c = (63 + b) as char;
+                if e - x > 3 {
+                    let _ = write!(o, "!{}{c}", e - x);
+                } else {
+                    (x..e).for_each(|_| o.push(c));
+                }
+                x = e;
+            }
+        }
+    }
+    o.push_str("\x1b\\");
+    o
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::*;
+
+    fn made(w: u32, h: u32, color: png::ColorType, dot: impl Fn(u32, u32) -> Vec<u8>) -> Vec<u8> {
+        let mut o = Vec::new();
+        let mut e = png::Encoder::new(&mut o, w, h);
+        e.set_color(color);
+        e.set_depth(png::BitDepth::Eight);
+        let all: Vec<u8> = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).flat_map(|(x, y)| dot(x, y)).collect();
+        e.write_header().unwrap().write_image_data(&all).unwrap();
+        o
+    }
+
+    #[test]
+    fn png_covers_are_read() {
+        let mut p = Pictures::new((10, 20));
+        // Left half red, right half blue, with sides that are cut off.
+        let b = made(1000, 700, png::ColorType::Rgb, |x, _| if x < 500 { vec![200, 0, 0] } else { vec![0, 0, 90] });
+        let id = p.add(read(&b).unwrap());
+        let c = p.covers.iter().find(|c| c.id == id).unwrap();
+        assert_eq!((c.side, c.dots.len()), (SIDE, SIDE * SIDE * 3));
+        assert_eq!((&c.dots[..3], &c.dots[SIDE * 3 - 3..SIDE * 3]), (&[200, 0, 0][..], &[0, 0, 90][..]));
+        // Small, grey and see-through ones.
+        assert_eq!(&read(&made(3, 5, png::ColorType::Grayscale, |_, _| vec![70])).unwrap().0[..3], [70, 70, 70]);
+        assert_eq!(&read(&made(9, 9, png::ColorType::Rgba, |_, _| vec![0, 0, 0, 0])).unwrap().0[..3], [255, 255, 255]);
+        assert!(read(&b[..300]).is_none() && read(b"\x89PNG").is_none() && read(b"").is_none());
+    }
+}

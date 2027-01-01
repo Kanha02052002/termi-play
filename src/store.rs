@@ -1,0 +1,250 @@
+//! What is kept between runs, under %APPDATA%\termi-play. Each file is replaced in one step, so a crash can't leave half of one.
+use crate::dsp::Equalizer;
+use crate::model::Track;
+use crate::queue::{Context, Entry, Repeat};
+use crate::youtube::Login;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+fn base(var: &str) -> PathBuf {
+    std::env::var_os(var).map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+}
+
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("TERMI_PLAY_HOME").map(PathBuf::from).unwrap_or_else(|| base("APPDATA").join("termi-play"))
+}
+
+/// Where the program and yt-dlp live.
+pub fn tools_dir() -> PathBuf {
+    std::env::var_os("TERMI_PLAY_TOOLS").map(PathBuf::from).unwrap_or_else(|| base("LOCALAPPDATA").join("Programs").join("termi-play"))
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: String,
+    pub visualizer: String,
+    /// full, calm or off
+    pub effects: String,
+    pub roomy: bool,
+    pub volume: u16,
+    /// False in settings from before the volume got its present curve, where 200 was far quieter.
+    #[serde(default)]
+    pub cubed: bool,
+    pub equalizer: Equalizer,
+    pub surround: crate::spatial::Surround,
+    pub youtube: Option<Login>,
+    /// Everything about saving songs to the PC.
+    pub saving: crate::save::Saving,
+    /// Seconds over which one song fades into the next; 0 for none.
+    pub fade: u8,
+    /// Similar songs follow when the queue ends.
+    pub endless: bool,
+    /// Leave out the talking in music videos.
+    pub skip: bool,
+    pub lyrics: bool,
+    /// Folders with the user's own music.
+    pub folders: Vec<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { theme: "Festival".into(), visualizer: "Bars".into(), effects: "full".into(), roomy: false, volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), youtube: None, saving: Default::default(), fade: 0, endless: true, skip: true, lyrics: true, folders: Vec::new() }
+    }
+}
+
+/// Songs saved on this PC, and playlists added by link: (id, name).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Library {
+    pub saved: Vec<Track>,
+    pub playlists: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Session {
+    pub added: Vec<Entry>,
+    pub context: Option<Context>,
+    pub now: Option<Track>,
+    pub at: f64,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+}
+
+/// A file was damaged and has been put aside.
+pub static DAMAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Files that couldn't be read at the start. They are never written over.
+static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn load<T: DeserializeOwned + Default>(name: &str) -> T {
+    let p = data_dir().join(name);
+    // A virus scanner or a backup may hold the file for a moment.
+    for _ in 0..8 {
+        match std::fs::read(&p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(std::time::Duration::from_millis(60)),
+            Err(_) => return T::default(),
+            Ok(b) => return parse(&p, &b),
+        }
+    }
+    log(&format!("{name} couldn't be read"));
+    HELD.lock().unwrap().push(name.into());
+    T::default()
+}
+
+/// The first file that couldn't be read at the start.
+pub fn held() -> Option<String> {
+    HELD.lock().unwrap().first().cloned()
+}
+
+/// What another TermiPlay window wrote into this file, if it isn't what this one read or wrote last.
+pub fn news<T: DeserializeOwned + Serialize>(name: &str, last: &T) -> Option<T> {
+    let b = bytes(&data_dir().join(name)).ok()??;
+    if serde_json::to_vec(last).is_ok_and(|l| l == b) {
+        return None;
+    }
+    serde_json::from_slice(&b).ok()
+}
+
+/// Take in what another window changed. `base` is what both started from; where both changed the same thing, mine stays.
+pub fn merge<T: Clone>(mine: &mut Vec<T>, base: &[T], theirs: Vec<T>, one: impl Fn(&T, &T) -> bool, same: impl Fn(&T, &T) -> bool) {
+    mine.retain(|m| !base.iter().any(|b| one(b, m) && same(b, m)) || theirs.iter().any(|t| one(t, m)));
+    for (i, t) in theirs.into_iter().enumerate() {
+        let was = base.iter().find(|b| one(b, &t));
+        match mine.iter_mut().find(|m| one(m, &t)) {
+            Some(m) => {
+                if was.is_some_and(|b| same(b, m) && !same(b, &t)) {
+                    *m = t;
+                }
+            }
+            None if was.is_none() => mine.insert(i.min(mine.len()), t),
+            None => {}
+        }
+    }
+}
+
+/// What is in this file now; None when it isn't there or is damaged. After an error it must not be written over: another window's changes may be in it.
+pub fn current<T: DeserializeOwned>(name: &str) -> Result<Option<T>, String> {
+    let b = bytes(&data_dir().join(name)).map_err(|_| format!("{name} is in use by another program. It is saved later."))?;
+    Ok(b.and_then(|b| serde_json::from_slice(&b).ok()))
+}
+
+/// A virus scanner or a backup may hold a file for a moment.
+fn bytes(p: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let mut left = 4;
+    loop {
+        match std::fs::read(p) {
+            Ok(b) => return Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if left == 0 => return Err(e),
+            Err(_) => left -= 1,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+
+#[cfg(test)]
+fn load_from<T: DeserializeOwned + Default>(path: &Path) -> T {
+    std::fs::read(path).map_or_else(|_| T::default(), |b| parse(path, &b))
+}
+
+fn parse<T: DeserializeOwned + Default>(path: &Path, b: &[u8]) -> T {
+    serde_json::from_slice(b).unwrap_or_else(|_| {
+        // Keep a file that can't be read, so nothing is lost for good.
+        let to = (1..100).map(|n| path.with_extension(if n == 1 { "damaged".into() } else { format!("damaged{n}") })).find(|p| !p.exists());
+        let _ = to.map(|to| std::fs::rename(path, to));
+        DAMAGED.store(true, std::sync::atomic::Ordering::Relaxed);
+        T::default()
+    })
+}
+
+pub fn save<T: Serialize>(name: &str, v: &T) -> Result<(), String> {
+    if HELD.lock().unwrap().iter().any(|h| h == name) {
+        return Err(format!("{name} couldn't be read at the start, so it isn't changed. Start TermiPlay again."));
+    }
+    replace(&data_dir().join(name), &serde_json::to_vec(v).map_err(|e| e.to_string())?)
+}
+
+/// Write a file beside the old one, then swap them.
+pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path.parent().ok_or("no folder")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    // Each window writes its own file. It must be on the disk before it takes the old one's place.
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let new = path.with_extension(format!("new{}-{n}", std::process::id()));
+    let write = || {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&new)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&new, path)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&new);
+    }).map_err(|e| format!("Couldn't save: {e}"))
+}
+
+/// A short log, started again when it reaches 256 KB. Never give it links, searches or logins.
+pub fn log(line: &str) {
+    use std::io::Write;
+    let p = data_dir().join("termi-play.log");
+    let big = std::fs::metadata(&p).is_ok_and(|m| m.len() > 256 * 1024);
+    let _ = std::fs::create_dir_all(data_dir());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).write(true).append(!big).truncate(big).open(&p) {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _ = writeln!(f, "{t} {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_windows_keep_each_others_changes() {
+        // (key, value)
+        let m = |mine: &[(u8, u8)], base: &[(u8, u8)], theirs: &[(u8, u8)]| {
+            let mut v = mine.to_vec();
+            merge(&mut v, base, theirs.to_vec(), |a, b| a.0 == b.0, |a, b| a.1 == b.1);
+            v
+        };
+        let base = [(1, 0), (2, 0), (3, 0)];
+        assert_eq!(m(&[(1, 0), (2, 0), (3, 0), (4, 0)], &base, &[(1, 0), (2, 0), (3, 0), (5, 0)]), [(1, 0), (2, 0), (3, 0), (5, 0), (4, 0)]);
+        assert_eq!(m(&[(1, 0), (2, 0), (3, 0)], &base, &[(1, 7), (3, 0)]), [(1, 7), (3, 0)], "their change and removal");
+        assert_eq!(m(&[(1, 9), (3, 0)], &base, &[(1, 7), (2, 0), (3, 0)]), [(1, 9), (3, 0)], "my change and removal");
+        assert_eq!(m(&[(1, 9), (2, 0), (3, 0)], &base, &[(2, 0), (3, 0)]), [(1, 9), (2, 0), (3, 0)], "changed here, removed there");
+    }
+
+    #[test]
+    fn a_file_in_use_is_not_taken_for_an_empty_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let p = std::env::temp_dir().join(format!("tp-store-held-{}.json", std::process::id()));
+        assert!(matches!(bytes(&p), Ok(None)));
+        std::fs::write(&p, b"[1]").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        assert!(bytes(&p).is_err());
+        drop(held);
+        assert_eq!(bytes(&p).unwrap().unwrap(), b"[1]");
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn round_trip_old_and_damaged_files() {
+        let d = std::env::temp_dir().join(format!("tp-store-{}", std::process::id()));
+        let p = d.join("config.json");
+        let s = Settings { volume: 150, roomy: true, ..Default::default() };
+        replace(&p, &serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(load_from::<Settings>(&p), s);
+        std::fs::write(&p, br#"{"theme":"Mist"}"#).unwrap();
+        let old: Settings = load_from(&p);
+        assert_eq!((old.theme.as_str(), old.volume), ("Mist", 100));
+        std::fs::write(&p, b"{half").unwrap();
+        assert_eq!(load_from::<Settings>(&p), Settings::default());
+        assert!(d.join("config.damaged").exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

@@ -1,0 +1,417 @@
+//! The one output device. Both services push sound into a short buffer; the device takes it from there.
+use crate::dsp::{Dsp, Equalizer, FFT};
+use crate::spatial::Surround;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// Everything runs at this rate. Windows converts for the device.
+pub const RATE: u32 = 44100;
+/// About 2 seconds of sound.
+const HOLD: usize = RATE as usize * 2 * 2;
+
+struct Ring {
+    sound: VecDeque<f32>,
+    /// Which song the sound belongs to. Sound from an older song is refused.
+    turn: u64,
+    ended: bool,
+    /// The song before, while it fades out.
+    old: Option<Old>,
+}
+
+/// A song that is fading out under the next one.
+struct Old {
+    sound: VecDeque<f32>,
+    turn: u64,
+    /// Frames of the fade that were played, and its whole length.
+    at: u32,
+    of: u32,
+}
+
+impl Ring {
+    /// The buffer of this song, if it is still wanted.
+    fn of(&mut self, turn: u64) -> Option<&mut VecDeque<f32>> {
+        if self.turn == turn { Some(&mut self.sound) } else { self.old.as_mut().filter(|o| o.turn == turn).map(|o| &mut o.sound) }
+    }
+}
+
+struct Shared {
+    ring: Mutex<Ring>,
+    room: Condvar,
+    paused: AtomicBool,
+    /// Frames of the current song that reached the device.
+    played: AtomicU64,
+    /// Where the current song started, in frames.
+    from: AtomicU64,
+    volume: AtomicU16,
+    eq: Mutex<Option<Equalizer>>,
+    surround: Mutex<Option<Surround>>,
+    /// The surround movement's clock, as the bits of an f32.
+    clock: AtomicU32,
+    heard: Mutex<Heard>,
+    broken: AtomicBool,
+}
+
+struct Heard {
+    last: Box<[f32; FFT]>,
+    at: usize,
+}
+
+/// The way in for decoded sound. Cheap to clone and send to a decoder thread.
+#[derive(Clone)]
+pub struct Feed(Arc<Shared>);
+
+impl Feed {
+    /// Add left and right samples. Waits while the buffer is full. False when this song is no longer wanted.
+    pub fn push(&self, turn: u64, mut sound: &[f32]) -> bool {
+        let mut r = self.0.ring.lock().unwrap();
+        while !sound.is_empty() {
+            let Some(to) = r.of(turn) else { return false };
+            let n = (HOLD - to.len().min(HOLD)).min(sound.len());
+            if n == 0 {
+                r = self.0.room.wait_timeout(r, Duration::from_millis(200)).unwrap().0;
+                continue;
+            }
+            to.extend(&sound[..n]);
+            sound = &sound[n..];
+        }
+        r.of(turn).is_some()
+    }
+    /// No more sound will come for this song.
+    pub fn end(&self, turn: u64) {
+        let mut r = self.0.ring.lock().unwrap();
+        if r.turn == turn {
+            r.ended = true;
+        }
+    }
+    pub fn current(&self, turn: u64) -> bool {
+        self.0.ring.lock().unwrap().of(turn).is_some()
+    }
+}
+
+pub struct Output {
+    shared: Arc<Shared>,
+    stream: Option<cpal::Stream>,
+    device: Option<String>,
+}
+
+impl Output {
+    pub fn new() -> Output {
+        let shared = Arc::new(Shared {
+            ring: Mutex::new(Ring { sound: VecDeque::new(), turn: 0, ended: false, old: None }),
+            room: Condvar::new(),
+            paused: AtomicBool::new(false),
+            played: AtomicU64::new(0),
+            from: AtomicU64::new(0),
+            volume: AtomicU16::new(70),
+            eq: Mutex::new(None),
+            surround: Mutex::new(None),
+            clock: AtomicU32::new(0),
+            heard: Mutex::new(Heard { last: Box::new([0.0; FFT]), at: 0 }),
+            broken: AtomicBool::new(false),
+        });
+        Output { shared, stream: None, device: None }
+    }
+
+    pub fn feed(&self) -> Feed {
+        Feed(self.shared.clone())
+    }
+
+    fn default_device() -> Option<(cpal::Device, String)> {
+        let d = cpal::default_host().default_output_device()?;
+        let id = d.id().ok()?.to_string();
+        Some((d, id))
+    }
+
+    /// Open the default device, or move to it when it has changed. True when sound can play.
+    pub fn open(&mut self, eq: &Equalizer, around: &Surround) -> Result<(), String> {
+        let (d, id) = Output::default_device().ok_or("No speakers or headphones were found.")?;
+        if self.stream.is_some() && self.device.as_ref() == Some(&id) && !self.shared.broken.load(Relaxed) {
+            return Ok(());
+        }
+        self.stream = None;
+        self.shared.broken.store(false, Relaxed);
+        let (s, e) = (self.shared.clone(), self.shared.clone());
+        let mut dsp = Dsp::new(RATE);
+        dsp.set_equalizer(eq);
+        dsp.set_surround(around);
+        dsp.start_at(self.shared.volume.load(Relaxed));
+        let config = cpal::StreamConfig { channels: 2, sample_rate: RATE, buffer_size: cpal::BufferSize::Default };
+        let stream = d.build_output_stream(config, move |out: &mut [f32], _| fill(&s, &mut dsp, out), move |_| e.broken.store(true, Relaxed), None).map_err(|_| "The sound device couldn't be opened.")?;
+        stream.play().map_err(|_| "The sound device couldn't be started.")?;
+        self.stream = Some(stream);
+        self.device = Some(id);
+        Ok(())
+    }
+
+    /// Get ready for another song, or another place in this one. Returns the turn its sound must carry.
+    pub fn start(&self, at_secs: f64) -> u64 {
+        self.start_over(at_secs, 0.0)
+    }
+
+    /// The same, while the song before fades out for so many seconds.
+    pub fn start_over(&self, at_secs: f64, fade: f32) -> u64 {
+        let mut r = self.shared.ring.lock().unwrap();
+        r.old = (fade > 0.0).then(|| Old { sound: std::mem::take(&mut r.sound), turn: r.turn, at: 0, of: (fade * RATE as f32) as u32 });
+        r.sound.clear();
+        r.ended = false;
+        r.turn += 1;
+        self.shared.played.store(0, Relaxed);
+        self.shared.from.store((at_secs.max(0.0) * RATE as f64) as u64, Relaxed);
+        self.shared.room.notify_all();
+        r.turn
+    }
+
+    pub fn set_paused(&self, p: bool) {
+        self.shared.paused.store(p, Relaxed);
+    }
+    pub fn paused(&self) -> bool {
+        self.shared.paused.load(Relaxed)
+    }
+    pub fn set_volume(&self, percent: u16) {
+        self.shared.volume.store(percent, Relaxed);
+    }
+    pub fn set_equalizer(&self, eq: &Equalizer) {
+        *self.shared.eq.lock().unwrap() = Some(eq.clone());
+    }
+
+    pub fn set_surround(&self, v: &Surround) {
+        *self.shared.surround.lock().unwrap() = Some(v.clone());
+    }
+
+    pub fn surround_clock(&self) -> f32 {
+        f32::from_bits(self.shared.clock.load(Relaxed))
+    }
+
+    /// Seconds into the song.
+    pub fn position(&self) -> f64 {
+        (self.shared.from.load(Relaxed) + self.shared.played.load(Relaxed)) as f64 / RATE as f64
+    }
+    /// The song before is still heard.
+    pub fn fading(&self) -> bool {
+        self.shared.ring.lock().unwrap().old.is_some()
+    }
+    /// True once the last sound of the song has played.
+    pub fn finished(&self) -> bool {
+        let r = self.shared.ring.lock().unwrap();
+        r.ended && r.sound.is_empty()
+    }
+    /// Nothing left to play although the song isn't over.
+    pub fn starved(&self) -> bool {
+        let r = self.shared.ring.lock().unwrap();
+        !r.ended && r.sound.is_empty()
+    }
+    pub fn broken(&self) -> bool {
+        self.shared.broken.load(Relaxed)
+    }
+
+    /// The newest sound, oldest sample first.
+    pub fn heard(&self, out: &mut [f32; FFT]) {
+        let h = self.shared.heard.lock().unwrap();
+        let (new, old) = h.last.split_at(h.at);
+        out[..old.len()].copy_from_slice(old);
+        out[old.len()..].copy_from_slice(new);
+    }
+}
+
+fn fill(s: &Shared, dsp: &mut Dsp, out: &mut [f32]) {
+    if let Some(eq) = s.eq.try_lock().ok().and_then(|mut e| e.take()) {
+        dsp.set_equalizer(&eq);
+    }
+    if let Some(v) = s.surround.try_lock().ok().and_then(|mut v| v.take()) {
+        dsp.set_surround(&v);
+    }
+    s.clock.store(dsp.clock().to_bits(), Relaxed);
+    dsp.set_volume(s.volume.load(Relaxed));
+    if !s.paused.load(Relaxed) {
+        let mut r = s.ring.lock().unwrap();
+        let n = out.len().min(r.sound.len()) & !1;
+        for (o, x) in out.iter_mut().zip(r.sound.drain(..n)) {
+            *o = x;
+        }
+        s.played.fetch_add(n as u64 / 2, Relaxed);
+        out[n..].fill(0.0);
+        if let Some(o) = &mut r.old {
+            for f in out.chunks_exact_mut(2) {
+                // Equal power: two different songs together stay as loud as one.
+                let k = (o.at as f32 / o.of as f32).min(1.0) * std::f32::consts::FRAC_PI_2;
+                let (new, old) = k.sin_cos();
+                f[0] = f[0] * new + o.sound.pop_front().unwrap_or(0.0) * old;
+                f[1] = f[1] * new + o.sound.pop_front().unwrap_or(0.0) * old;
+                o.at += 1;
+            }
+            if o.at >= o.of {
+                r.old = None;
+            }
+        }
+        drop(r);
+        s.room.notify_all();
+    } else {
+        out.fill(0.0);
+    }
+    match s.heard.try_lock() {
+        Ok(mut h) => dsp.process(out, |x| {
+            let at = h.at;
+            h.last[at] = x;
+            h.at = (at + 1) % FFT;
+        }),
+        Err(_) => dsp.process(out, |_| {}),
+    }
+}
+
+/// Turn decoded sound of any rate or channel count into stereo at RATE. Keeps its place between calls.
+pub struct Fit {
+    step: f64,
+    at: f64,
+    last: [[f32; 2]; 4],
+    primed: bool,
+}
+
+impl Fit {
+    pub fn new(rate: u32) -> Fit {
+        Fit { step: rate as f64 / RATE as f64, at: 0.0, last: [[0.0; 2]; 4], primed: false }
+    }
+    pub fn run(&mut self, sound: &[f32], channels: usize, out: &mut Vec<f32>) {
+        out.clear();
+        for f in sound.chunks_exact(channels.max(1)) {
+            let s = match channels {
+                0 | 1 => [f[0], f[0]],
+                2 => [f[0], f[1]],
+                // centre and surrounds fold into both sides
+                _ => {
+                    let rest: f32 = f[2..].iter().sum::<f32>() * 0.5;
+                    [f[0] * 0.7 + rest * 0.4, f[1] * 0.7 + rest * 0.4]
+                }
+            };
+            if self.step == 1.0 {
+                out.extend(s);
+                continue;
+            }
+            if !self.primed {
+                self.last = [s; 4];
+                self.primed = true;
+            }
+            self.last.rotate_left(1);
+            self.last[3] = s;
+            while self.at < 1.0 {
+                let t = self.at as f32;
+                for c in 0..2 {
+                    let [a, b, d, e] = [0, 1, 2, 3].map(|i| self.last[i][c]);
+                    out.push(b + 0.5 * t * (d - a + t * (2.0 * a - 5.0 * b + 4.0 * d - e + t * (3.0 * (b - d) + e - a))));
+                }
+                self.at += self.step;
+            }
+            self.at -= 1.0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the screen could have to wait for, on this PC: cargo test -- --ignored --nocapture live_waits
+    #[test]
+    #[ignore]
+    fn live_waits() {
+        use std::time::{Duration, Instant};
+        let show = |what: &str, n: usize, f: &mut dyn FnMut()| {
+            let mut v: Vec<f64> = (0..n).map(|_| { let t = Instant::now(); f(); let d = t.elapsed().as_secs_f64() * 1000.0; std::thread::sleep(Duration::from_millis(120)); d }).collect();
+            v.sort_by(f64::total_cmp);
+            println!("{what}: middle {:.1} ms, longest {:.1} ms", v[n / 2], v[n - 1]);
+        };
+        show("asking for the speakers", 40, &mut || { let _ = Output::default_device(); });
+        show("saving the place", 40, &mut || { let _ = crate::store::save("waits.json", &vec![1u32; 4000]); });
+        show("memory figure", 10, &mut || { crate::win::memory_mb(); });
+        show("giving memory back", 10, &mut crate::win::trim);
+    }
+
+    #[test]
+    fn sound_of_an_older_song_is_refused() {
+        let o = Output::new();
+        let f = o.feed();
+        let a = o.start(0.0);
+        assert!(f.push(a, &[0.1; 100]));
+        let b = o.start(30.0);
+        assert!(!f.push(a, &[0.1; 100]));
+        assert!(f.push(b, &[0.1; 100]));
+        assert_eq!(o.position(), 30.0);
+        f.end(a);
+        assert!(!o.finished());
+    }
+
+    #[test]
+    fn one_song_fades_into_the_next() {
+        let o = Output::new();
+        let f = o.feed();
+        o.set_volume(100);
+        let a = o.start(0.0);
+        assert!(f.push(a, &[0.5; 2000]));
+        let b = o.start_over(0.0, 1000.0 / RATE as f32);
+        // The old song goes on decoding while it fades.
+        assert!(f.push(a, &[0.5; 200]) && f.push(b, &[-0.5; 4000]) && o.fading());
+        let mut d = Dsp::new(RATE);
+        let (mut all, mut out) = (Vec::new(), [0.0; 200]);
+        for _ in 0..11 {
+            fill(&o.shared, &mut d, &mut out);
+            all.extend(out);
+        }
+        assert!(all[0] > 0.49 && (all[1000]).abs() < 0.01 && (all[2100] + 0.5).abs() < 1e-3, "{} {} {}", all[0], all[1000], all[2100]);
+        assert!(all.windows(3).all(|w| (w[2] - w[0]).abs() < 0.01), "a click");
+        assert!(!o.fading() && !f.push(a, &[0.5; 2]) && !f.current(a));
+        assert_eq!(o.shared.played.load(Relaxed), 1100);
+        // A jump ends a fade at once.
+        let c = o.start_over(0.0, 5.0);
+        assert!(f.current(b));
+        o.start(9.0);
+        assert!(!f.current(b) && !f.current(c) && !o.fading());
+    }
+
+    #[test]
+    fn a_waiting_decoder_is_released_when_the_song_changes() {
+        let o = Output::new();
+        let f = o.feed();
+        let a = o.start(0.0);
+        let t = std::thread::spawn(move || f.push(a, &vec![0.0; HOLD * 2]));
+        std::thread::sleep(Duration::from_millis(50));
+        o.start(0.0);
+        assert!(!t.join().unwrap());
+    }
+
+    #[test]
+    fn device_side_plays_counts_and_finishes() {
+        let o = Output::new();
+        let f = o.feed();
+        let a = o.start(0.0);
+        f.push(a, &[0.5; 8]);
+        f.end(a);
+        o.set_volume(100);
+        let mut d = Dsp::new(RATE);
+        let mut out = [9.0; 12];
+        fill(&o.shared, &mut d, &mut out);
+        assert!((out[7] - 0.5).abs() < 1e-3 && out[8] == 0.0);
+        assert!(o.finished());
+        assert_eq!(o.shared.played.load(Relaxed), 4);
+        o.set_paused(true);
+        let b = o.start(0.0);
+        f.push(b, &[0.5; 8]);
+        fill(&o.shared, &mut d, &mut out);
+        assert_eq!(out, [0.0; 12]);
+    }
+
+    #[test]
+    fn rate_change_keeps_length_and_pitch() {
+        let mut f = Fit::new(48000);
+        let (mut all, mut o) = (Vec::new(), Vec::new());
+        let src: Vec<f32> = (0..48000).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48000.0).sin()).collect();
+        for c in src.chunks(1000) {
+            f.run(c, 1, &mut o);
+            all.extend_from_slice(&o);
+        }
+        assert!((all.len() as i64 / 2 - 44100).abs() < 4);
+        let ups = all.chunks(2).map(|f| f[0]).collect::<Vec<_>>().windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        assert!((439..=441).contains(&ups), "{ups}");
+    }
+}
