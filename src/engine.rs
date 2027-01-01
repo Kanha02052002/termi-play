@@ -266,6 +266,18 @@ impl Engine {
         }
         self.wanted = None;
         self.turn = self.change(at);
+        // The same song can come from another file than before, and a Spotify song from YouTube isn't the same recording.
+        let other = match t.service {
+            Service::Local => song.stamp,
+            Service::Spotify => 1,
+            Service::YouTube => 0,
+        };
+        self.out.energy().begin(self.turn, &t, at, other);
+        // A song on this PC can be read to its end now. From the web nothing is fetched for this.
+        let file = if t.service == Service::Local { Some(PathBuf::from(&*t.id)) } else { self.files.get(&*t.id).cloned() };
+        if let Some(f) = file {
+            self.out.energy().read(&t, f);
+        }
         self.told = false;
         self.out.set_paused(false);
         let (tx, rx) = channel();
@@ -293,6 +305,7 @@ impl Engine {
         } else {
             self.change(at)
         };
+        self.out.energy().begin(self.turn, &t, at, 0);
         self.told = false;
         self.out.set_paused(false);
         if let Some(s) = &self.spotify {
@@ -308,6 +321,7 @@ impl Engine {
         }
         let Some((t, p)) = &self.now else { return };
         self.turn = self.out.start(at);
+        self.out.energy().jump(self.turn, at);
         self.told = false;
         match p {
             Player::YouTube(tx, _) => {

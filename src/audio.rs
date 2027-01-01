@@ -1,5 +1,6 @@
 //! The one output device. Both services push sound into a short buffer; the device takes it from there.
 use crate::dsp::{Dsp, Equalizer, FFT};
+use crate::energy::Energy;
 use crate::spatial::Surround;
 use crate::hearing::{Curves, Desk, Tone};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -67,6 +68,7 @@ struct Shared {
     /// Microseconds from now until the sound the device takes now is heard.
     late: AtomicU32,
     broken: AtomicBool,
+    energy: Energy,
     /// A new hearing profile, and the tones of its test.
     ears: Mutex<Option<Option<Curves>>>,
     desk: Arc<Desk>,
@@ -88,6 +90,7 @@ pub struct Feed(Arc<Shared>);
 impl Feed {
     /// Add left and right samples. Waits while the buffer is full. False when this song is no longer wanted.
     pub fn push(&self, turn: u64, mut sound: &[f32]) -> bool {
+        self.0.energy.add(turn, sound);
         let mut r = self.0.ring.lock().unwrap();
         while !sound.is_empty() {
             let Some(to) = r.of(turn) else { return false };
@@ -103,6 +106,7 @@ impl Feed {
     }
     /// No more sound will come for this song.
     pub fn end(&self, turn: u64) {
+        self.0.energy.end(turn);
         let mut r = self.0.ring.lock().unwrap();
         if r.turn == turn {
             r.ended = true;
@@ -135,6 +139,7 @@ impl Output {
             heard: Mutex::new(Heard { last: vec![0.0; BACK], at: BACK as u64, from: BACK as u64, when: Instant::now() }),
             late: AtomicU32::new(0),
             broken: AtomicBool::new(false),
+            energy: Energy::default(),
             ears: Mutex::new(None),
             desk: Arc::default(),
         });
@@ -143,6 +148,11 @@ impl Output {
 
     pub fn feed(&self) -> Feed {
         Feed(self.shared.clone())
+    }
+
+    /// How loud the songs are at each place.
+    pub fn energy(&self) -> Energy {
+        self.shared.energy.clone()
     }
 
     fn default_device() -> Option<(cpal::Device, String)> {
@@ -443,6 +453,23 @@ mod tests {
         assert_eq!(o.position(), 30.0);
         f.end(a);
         assert!(!o.finished());
+    }
+
+    #[test]
+    fn each_song_gets_the_loudness_of_its_own_sound() {
+        let song = |id: &str| crate::model::Track { service: crate::model::Service::YouTube, id: id.into(), title: "".into(), artist: "".into(), secs: 2, cover: None };
+        let (o, a, b) = (Output::new(), song("a"), song("b"));
+        let (f, e) = (o.feed(), o.energy());
+        let one = o.start(0.0);
+        e.begin(one, &a, 0.0, 0);
+        assert!(f.push(one, &[0.5; RATE as usize]));
+        let two = o.start_over(0.0, 5.0);
+        e.begin(two, &b, 0.0, 0);
+        // Both decode at once while the first fades out.
+        assert!(f.push(two, &[0.02; RATE as usize]) && f.push(one, &[0.5; RATE as usize / 2]));
+        let (a, b) = (e.steps(Some(&a)), e.steps(Some(&b)));
+        assert!(a[..40].iter().all(|v| *v == a[0]) && b[..28].iter().all(|v| *v == b[0]) && a[0] > b[0] && b[0] > 0, "{a:?} {b:?}");
+        assert!(a[50] == 0 && b[35] == 0);
     }
 
     #[test]

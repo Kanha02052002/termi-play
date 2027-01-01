@@ -1,4 +1,5 @@
 //! The few things asked of Windows directly: memory limits and figures, hidden helper windows, stored logins.
+use std::path::{Component, Path, Prefix};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
@@ -10,7 +11,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot
 use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject};
 use windows_sys::Win32::System::Memory::{QUOTA_LIMITS_HARDWS_MAX_ENABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE, SetProcessWorkingSetSizeEx};
 use windows_sys::Win32::System::ProcessStatus::{K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, SetThreadPriority, THREAD_PRIORITY_LOWEST};
 
 /// Start a helper without a flash of a console window.
 pub fn no_window(c: &mut Command) {
@@ -19,6 +20,26 @@ pub fn no_window(c: &mut Command) {
 
 fn limit(process: HANDLE, mb: usize) {
     unsafe { SetProcessWorkingSetSizeEx(process, 1 << 20, mb << 20, QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE) };
+}
+
+/// Let everything else go before this thread.
+pub fn behind() {
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
+}
+
+/// Whether a file is on another computer. May ask the disk, so not while drawing.
+pub fn far(file: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const REMOTE: u32 = 4;
+    let there = |p: &Path| match p.components().next() {
+        Some(Component::Prefix(d)) => match d.kind() {
+            Prefix::Disk(c) | Prefix::VerbatimDisk(c) => unsafe { GetDriveTypeW([c as u16, b':' as u16, b'\\' as u16, 0].as_ptr()) == REMOTE },
+            _ => true,
+        },
+        _ => false,
+    };
+    // A link on this PC can lead away from it.
+    there(file) || std::fs::canonicalize(file).is_ok_and(|p| there(&p))
 }
 
 /// Give memory that is no longer used back to Windows.
