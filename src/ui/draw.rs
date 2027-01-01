@@ -930,7 +930,7 @@ impl Draw<'_> {
                 let k = a.ease(a.changed, 450.0);
                 let n = self.s.text(x, top, w - x - 2, &t.title, th.mix(Accent, Fg, a.ease(a.changed, 600.0)).bold());
                 self.s.hit(x, top, n, find);
-                let note = a.practice_note();
+                let note = a.practice_note(w.saturating_sub(x + 28));
                 let more = if note.is_empty() { 0 } else { note.len() + 2 };
                 let n = self.s.text(x, top + 1, (w - x - 16).saturating_sub(more), &t.artist, th.pen(H3));
                 let gap = if n > 0 { 2 } else { 0 };
@@ -1224,6 +1224,14 @@ impl Draw<'_> {
                 (_, Mode::Broken | Mode::Best) => vec![("enter", if song { "play" } else { "choose" }, Some(Enter), true), ("a", "add", Some(Char('a')), song), ("x", "leave out", Some(Char('x')), song && a.mode == Mode::Broken), esc],
                 (_, Mode::AddTo | Mode::Reuse | Mode::Manage | Mode::Link(_)) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
                 (_, Mode::Accounts) => vec![("enter", "choose", Some(Enter), true), esc],
+                (_, Mode::Practice) if matches!(r, Some(Row::Set(SetRow::Loop))) => {
+                    let what = match a.practice.part {
+                        None => "mark the start",
+                        Some((_, None)) => "mark the end",
+                        _ => "stop repeating",
+                    };
+                    vec![("enter", what, Some(Enter), true), ("up/down", "move", None, true), esc]
+                }
                 (_, Mode::Practice) => vec![("left/right", "change", None, true), ("enter", "back to normal", Some(Enter), true), ("X", "repeat a part", Some(Char('X')), true), esc],
                 (_, m) => vec![("enter", "play", Some(Enter), song), ("a", "add", Some(Char('a')), song), ("A", "play next", Some(Char('A')), song), ("f", "keep", Some(Char('f')), song), ("d", "save", Some(Char('d')), song), ("o", "to playlist", Some(Char('o')), song), ("O", "copy, export", Some(Char('O')), m == Mode::List), if m == Mode::Search { esc } else { tab }],
             }

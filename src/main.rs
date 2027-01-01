@@ -449,7 +449,10 @@ impl Main {
         loop {
             // Sleep until something happens or the next frame is due.
             let mut batch = Vec::new();
-            match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+            let wait = due.saturating_duration_since(Instant::now());
+            // A long part has to jump back at its end.
+            let wait = self.engine.out.until_again().map_or(wait, |s| wait.min(Duration::from_secs_f64(s.max(0.004))));
+            match rx.recv_timeout(wait) {
                 Ok(m) => batch.push(m),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -487,6 +490,8 @@ impl Main {
             if self.engine.playing() && self.app.pending.is_none() {
                 self.app.at = self.engine.out.position();
                 self.app.practice.part = self.engine.out.part();
+            } else if !self.engine.playing() {
+                self.app.practice.part = None;
             }
             if (self.app.stage_seen() || self.app.glowing()) && self.app.sounding() && self.app.set.effects != "off" {
                 self.engine.heard(&mut sound);
@@ -572,7 +577,7 @@ impl Main {
 
             if let Some(p) = &self.panel {
                 let a = &self.app;
-                p.show(a.now().filter(|_| self.engine.playing()).map(|t| media::Now { title: &t.title, artist: &t.artist, cover: t.cover.as_deref(), secs: t.secs as f64, at: a.at, playing: a.means_to_play() }).as_ref());
+                p.show(a.now().filter(|_| self.engine.playing()).map(|t| media::Now { title: &t.title, artist: &t.artist, cover: t.cover.as_deref(), secs: t.secs as f64, at: a.at, playing: a.means_to_play(), rate: a.pace() }).as_ref());
             }
             let fps = self.app.rate();
             pace.step("media keys");

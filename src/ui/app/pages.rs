@@ -444,7 +444,8 @@ impl App {
             self.cmds.push(Cmd::SaveHistory);
             self.show_history();
         }
-        if self.pending.is_some() || self.looping() {
+        // Whoever has marked where a part starts wants to hear the rest up to its end.
+        if self.pending.is_some() || self.looping() || matches!(self.practice.part, Some((_, None))) {
             return;
         }
         if self.set.skip {

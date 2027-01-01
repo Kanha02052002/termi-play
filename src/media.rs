@@ -34,6 +34,8 @@ pub struct Now<'a> {
     pub secs: f64,
     pub at: f64,
     pub playing: bool,
+    /// Seconds of the song that pass in one second.
+    pub rate: f64,
 }
 
 /// What Windows was last told.
@@ -44,13 +46,14 @@ struct Told {
     secs: f64,
     at: f64,
     playing: bool,
+    rate: f64,
     when: Instant,
 }
 
 #[derive(Debug, PartialEq)]
 enum Change {
     Gone,
-    To { song: Option<Song>, time: Option<(f64, f64)>, playing: Option<bool> },
+    To { song: Option<Song>, time: Option<(f64, f64)>, playing: Option<bool>, rate: Option<f64> },
 }
 
 #[derive(Debug, PartialEq)]
@@ -66,8 +69,8 @@ fn change(told: &mut Option<Told>, now: Option<&Now>, when: Instant) -> Option<C
         return told.take().map(|_| Change::Gone);
     };
     let Some(t) = told else {
-        *told = Some(Told { title: n.title.into(), artist: n.artist.into(), cover: n.cover.map(Into::into), secs: n.secs, at: n.at, playing: n.playing, when });
-        return Some(Change::To { song: Some(Song { title: n.title.into(), artist: n.artist.into(), cover: n.cover.map(Into::into) }), time: Some((n.secs, n.at)), playing: Some(n.playing) });
+        *told = Some(Told { title: n.title.into(), artist: n.artist.into(), cover: n.cover.map(Into::into), secs: n.secs, at: n.at, playing: n.playing, rate: n.rate, when });
+        return Some(Change::To { song: Some(Song { title: n.title.into(), artist: n.artist.into(), cover: n.cover.map(Into::into) }), time: Some((n.secs, n.at)), playing: Some(n.playing), rate: Some(n.rate) });
     };
     let song = (t.title != n.title || t.artist != n.artist || t.cover.as_deref() != n.cover).then(|| {
         (t.title, t.artist, t.cover) = (n.title.into(), n.artist.into(), n.cover.map(Into::into));
@@ -75,14 +78,15 @@ fn change(told: &mut Option<Told>, now: Option<&Now>, when: Instant) -> Option<C
     });
     // Windows counts on by itself; it needs the position after a jump, and every few seconds to stay right.
     let gone = when.duration_since(t.when).as_secs_f64();
-    let expected = if t.playing { t.at + gone } else { t.at };
+    let expected = if t.playing { t.at + gone * t.rate } else { t.at };
     let playing = (t.playing != n.playing).then_some(n.playing);
-    let time = (song.is_some() || playing.is_some() || span(t.secs) != span(n.secs) || (n.at - expected).abs() > 1.0 || (n.playing && gone >= 5.0)).then_some((n.secs, n.at));
+    let rate = (t.rate != n.rate).then_some(n.rate);
+    let time = (song.is_some() || playing.is_some() || rate.is_some() || span(t.secs) != span(n.secs) || (n.at - expected).abs() > 1.0 || (n.playing && gone >= 5.0)).then_some((n.secs, n.at));
     if time.is_some() {
         (t.secs, t.at, t.when) = (n.secs, n.at, when);
     }
-    t.playing = n.playing;
-    (song.is_some() || time.is_some() || playing.is_some()).then_some(Change::To { song, time, playing })
+    (t.playing, t.rate) = (n.playing, n.rate);
+    (song.is_some() || time.is_some() || playing.is_some()).then_some(Change::To { song, time, playing, rate })
 }
 
 /// Seconds as Windows counts them. Not a number becomes 0.
@@ -219,7 +223,7 @@ fn listen(c: &SystemMediaTransportControls, changes: &Receiver<Change>) {
 }
 
 fn apply(c: &SystemMediaTransportControls, x: Change) -> Result<()> {
-    let Change::To { song, time, playing } = x else { return clear(c) };
+    let Change::To { song, time, playing, rate } = x else { return clear(c) };
     if let Some(s) = song {
         c.SetIsEnabled(true)?;
         let d = c.DisplayUpdater()?;
@@ -233,6 +237,9 @@ fn apply(c: &SystemMediaTransportControls, x: Change) -> Result<()> {
     }
     if let Some(p) = playing {
         c.SetPlaybackStatus(if p { MediaPlaybackStatus::Playing } else { MediaPlaybackStatus::Paused })?;
+    }
+    if let Some(r) = rate {
+        c.SetPlaybackRate(r)?;
     }
     if let Some((secs, at)) = time {
         let t = SystemMediaTransportControlsTimelineProperties::new()?;
@@ -258,7 +265,7 @@ mod tests {
     use super::*;
 
     fn now(title: &str, at: f64, playing: bool) -> Now<'_> {
-        Now { title, artist: "b", cover: None, secs: 200.0, at, playing }
+        Now { title, artist: "b", cover: None, secs: 200.0, at, playing, rate: 1.0 }
     }
 
     #[test]
@@ -267,23 +274,36 @@ mod tests {
         let after = |s: f64| t + Duration::from_secs_f64(s);
         assert_eq!(change(&mut told, None, t), None);
         let song = |title: &str| Some(Song { title: title.into(), artist: "b".into(), cover: None });
-        assert_eq!(change(&mut told, Some(&now("a", 0.0, true)), t), Some(Change::To { song: song("a"), time: Some((200.0, 0.0)), playing: Some(true) }));
+        assert_eq!(change(&mut told, Some(&now("a", 0.0, true)), t), Some(Change::To { song: song("a"), time: Some((200.0, 0.0)), playing: Some(true), rate: Some(1.0) }));
         // It plays on as expected.
         assert_eq!(change(&mut told, Some(&now("a", 2.0, true)), after(2.0)), None);
         // A jump.
-        assert_eq!(change(&mut told, Some(&now("a", 90.0, true)), after(3.0)), Some(Change::To { song: None, time: Some((200.0, 90.0)), playing: None }));
+        assert_eq!(change(&mut told, Some(&now("a", 90.0, true)), after(3.0)), Some(Change::To { song: None, time: Some((200.0, 90.0)), playing: None, rate: None }));
         // Now and then.
-        assert_eq!(change(&mut told, Some(&now("a", 95.0, true)), after(8.0)), Some(Change::To { song: None, time: Some((200.0, 95.0)), playing: None }));
+        assert_eq!(change(&mut told, Some(&now("a", 95.0, true)), after(8.0)), Some(Change::To { song: None, time: Some((200.0, 95.0)), playing: None, rate: None }));
         // Paused, and then nothing for as long as it stays so.
-        assert_eq!(change(&mut told, Some(&now("a", 96.0, false)), after(9.0)), Some(Change::To { song: None, time: Some((200.0, 96.0)), playing: Some(false) }));
+        assert_eq!(change(&mut told, Some(&now("a", 96.0, false)), after(9.0)), Some(Change::To { song: None, time: Some((200.0, 96.0)), playing: Some(false), rate: None }));
         assert_eq!(change(&mut told, Some(&now("a", 96.0, false)), after(99.0)), None);
-        assert_eq!(change(&mut told, Some(&now("c", 96.0, false)), after(99.0)), Some(Change::To { song: song("c"), time: Some((200.0, 96.0)), playing: None }));
+        assert_eq!(change(&mut told, Some(&now("c", 96.0, false)), after(99.0)), Some(Change::To { song: song("c"), time: Some((200.0, 96.0)), playing: None, rate: None }));
         // A length nobody knows isn't sent over and over.
         let unknown = Now { secs: f64::NAN, ..now("c", 0.0, false) };
         assert!(change(&mut told, Some(&unknown), after(99.0)).is_some());
         assert_eq!(change(&mut told, Some(&unknown), after(99.0)), None);
         assert_eq!(change(&mut told, None, after(99.0)), Some(Change::Gone));
         assert_eq!(change(&mut told, None, after(99.0)), None);
+    }
+
+    #[test]
+    fn a_slow_song_is_counted_slowly() {
+        let (mut told, t) = (None, Instant::now());
+        let after = |s: f64| t + Duration::from_secs_f64(s);
+        let at = |at: f64, rate: f64| Now { rate, ..now("a", at, true) };
+        change(&mut told, Some(&at(0.0, 0.5)), t);
+        assert_eq!(change(&mut told, Some(&at(2.0, 0.5)), after(4.0)), None, "half as far in four seconds");
+        assert!(change(&mut told, Some(&at(4.0, 0.5)), after(4.5)).is_some(), "a jump");
+        // Another speed has to be told at once, or Windows counts on with the old one.
+        assert!(change(&mut told, Some(&at(4.5, 1.5)), after(5.5)).is_some());
+        assert_eq!(change(&mut told, Some(&at(10.5, 1.5)), after(9.5)), None);
     }
 
     #[test]

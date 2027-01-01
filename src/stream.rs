@@ -139,14 +139,19 @@ impl MediaSource for Remote {
     }
 }
 
+type Source = Box<dyn Fn() -> Option<Box<dyn MediaSource>> + Send>;
+
 /// A song that is open and ready to give sound.
 pub struct Song {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track: u32,
     fit: Option<(u32, Fit)>,
-    /// Frames to leave out after a jump: songs can only be entered at certain places.
-    early: usize,
+    /// The second that was jumped to. Songs can only be entered at certain places, so what comes before it is left out.
+    enter: Option<f64>,
+    /// The end was reached. The reader for m4a can't go back from there, so a jump opens the song again with `again`.
+    over: bool,
+    again: Option<(Source, String)>,
     raw: Vec<f32>,
     pub out: Vec<f32>,
     /// Length in seconds, 0 when unknown.
@@ -158,8 +163,10 @@ pub struct Song {
 impl Song {
     pub fn open(id: &str, link: Link, stop: Arc<AtomicBool>) -> Result<Song, String> {
         let (len, secs) = (link.len, link.secs);
-        let r = Remote { id: id.into(), link: Arc::new(Mutex::new(link)), len, at: 0, piece: Vec::new(), from: 0, stop, renewed: false, get: youtube::piece, next: None };
-        Song::from_source(Box::new(r), "m4a").map(|s| Song { secs, ..s })
+        let (id, link) = (id.to_string(), Arc::new(Mutex::new(link)));
+        let open = move || Remote { id: id.clone(), link: link.clone(), len, at: 0, piece: Vec::new(), from: 0, stop: stop.clone(), renewed: false, get: youtube::piece, next: None };
+        let s = Song::from_source(Box::new(open()), "m4a")?;
+        Ok(Song { secs, again: Some((Box::new(move || Some(Box::new(open()))), "m4a".into())), ..s })
     }
 
     /// A song in a file on this PC.
@@ -173,6 +180,8 @@ impl Song {
         let mut s = Song::from_source(Box::new(f), &kind)?;
         let secs = |t: &symphonia::core::formats::Track| Some(t.time_base?.calc_time(Timestamp::new(i64::try_from(t.num_frames?).ok()?))?.as_secs_f64().round() as u32);
         s.stamp = stamp;
+        let p = p.to_path_buf();
+        s.again = Some((Box::new(move || Some(Box::new(std::fs::File::open(&p).ok()?))), kind));
         s.secs = s.format.default_track(TrackType::Audio).and_then(secs).unwrap_or(0);
         Ok(s)
     }
@@ -187,7 +196,7 @@ impl Song {
         let params = t.codec_params.as_ref().and_then(|p| p.audio()).ok_or("This song has no audio.")?;
         let decoder = symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default()).map_err(bad)?;
         let track = t.id;
-        Ok(Song { format, decoder, track, fit: None, early: 0, raw: Vec::new(), out: Vec::new(), secs: 0, stamp: 0 })
+        Ok(Song { format, decoder, track, fit: None, enter: None, over: false, again: None, raw: Vec::new(), out: Vec::new(), secs: 0, stamp: 0 })
     }
 
     /// The next bit of sound in `out`. False at the end of the song.
@@ -196,14 +205,22 @@ impl Song {
         loop {
             let p = match self.format.next_packet() {
                 Ok(Some(p)) => p,
-                Ok(None) => return Ok(false),
-                Err(Fault::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => return Ok(false),
+                Ok(None) => {
+                    self.over = true;
+                    return Ok(false);
+                }
+                Err(Fault::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => {
+                    self.over = true;
+                    return Ok(false);
+                }
                 Err(Fault::IoError(e)) => return Err(e.to_string()),
                 Err(_) => return Err("This song's audio is damaged.".into()),
             };
             if p.track_id != self.track {
                 continue;
             }
+            // The decoder leaves out what the encoder put before the song.
+            let begins = p.pts.saturating_add(p.trim_start);
             match self.decoder.decode(&p) {
                 Ok(b) => {
                     let (rate, ch) = (b.spec().rate(), b.spec().channels().count());
@@ -219,9 +236,7 @@ impl Song {
                     if let Some((_, f)) = &mut self.fit {
                         f.run(&self.raw, ch, &mut self.out);
                     }
-                    let n = self.early.min(self.out.len() / 2);
-                    self.out.drain(..n * 2);
-                    self.early -= n;
+                    self.trim(begins);
                     return Ok(true);
                 }
                 Err(Fault::DecodeError(_)) if bad < 50 => bad += 1,
@@ -231,15 +246,32 @@ impl Song {
     }
 
     pub fn seek(&mut self, secs: f64) -> Result<(), String> {
-        let time = Time::try_from_secs_f64(secs.max(0.0)).ok_or("That place doesn't exist.")?;
-        let to = self.format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track) }).map_err(|_| "Couldn't jump there.")?;
+        if std::mem::take(&mut self.over) {
+            if let Some((s, kind)) = self.again.as_ref().and_then(|(open, kind)| Some((open()?, kind))) {
+                let s = Song::from_source(s, kind).map_err(|_| "Couldn't jump there.")?;
+                (self.format, self.decoder, self.track) = (s.format, s.decoder, s.track);
+            }
+        }
+        // A little sooner: the first packet after a jump can be faded or silent.
+        let time = Time::try_from_secs_f64((secs - 0.1).max(0.0)).ok_or("That place doesn't exist.")?;
+        self.format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track) }).map_err(|_| "Couldn't jump there.")?;
         self.decoder.reset();
         self.fit = None;
-        let base = self.format.tracks().iter().find(|t| t.id == self.track).and_then(|t| t.time_base);
-        let at = |t| base.and_then(|b| b.calc_time(t)).map(|t| t.as_secs_f64());
-        let early = at(to.required_ts).zip(at(to.actual_ts)).map_or(0.0, |(a, b)| a - b);
-        self.early = if early < 2.0 { (early.max(0.0) * RATE as f64).round() as usize } else { 0 };
+        self.enter = Some(secs.max(0.0));
         Ok(())
+    }
+
+    /// Leave out what lies before the place that was jumped to. `begins` is where the sound in `out` begins.
+    fn trim(&mut self, begins: Timestamp) {
+        let Some(to) = self.enter else { return };
+        let base = self.format.tracks().iter().find(|t| t.id == self.track).and_then(|t| t.time_base);
+        let n = base.and_then(|b| b.calc_time(begins)).map_or(0, |t| (to * RATE as f64) as i64 - (t.as_secs_f64() * RATE as f64).round() as i64);
+        // Too far off to be right: better too early than silent.
+        let n = if n < 2 * RATE as i64 { n.max(0) as usize } else { 0 };
+        if n < self.out.len() / 2 {
+            self.enter = None;
+        }
+        self.out.drain(..n.min(self.out.len() / 2) * 2);
     }
 }
 
@@ -311,6 +343,37 @@ mod tests {
         }
         drop(s);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The first packet after a jump can be faded or silent, so the sound there has to be as if the song had been played up to it.
+    #[test]
+    fn a_jump_in_a_compressed_song_lands_exactly() {
+        let songs: [(&str, &[u8]); 3] = [("m4a", include_bytes!("samples/jump.m4a")), ("ogg", include_bytes!("samples/jump.ogg")), ("mp3", include_bytes!("samples/jump.mp3"))];
+        let mut wrong = Vec::new();
+        for (kind, b) in songs {
+            let path = std::env::temp_dir().join(format!("termi-play-jump-{}.{kind}", std::process::id()));
+            std::fs::write(&path, b).unwrap();
+            let mut s = Song::open_file(&path).unwrap();
+            let mut all = Vec::new();
+            while s.next().unwrap() {
+                all.extend_from_slice(&s.out);
+            }
+            assert!(all.len() > 2 * 2 * RATE as usize, "{kind}");
+            for frame in [0usize, 1, 700, 12_345, 44_100, 45_056, 70_001, 30_000] {
+                s.seek((frame as f64 + 0.5) / RATE as f64).unwrap();
+                let mut got = Vec::new();
+                while got.len() < 6000 && s.next().unwrap_or_else(|e| panic!("{kind}, {frame}: {e}")) {
+                    got.extend_from_slice(&s.out);
+                }
+                let off = all[frame * 2..].iter().zip(&got).take(6000).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                if off > 0.001 {
+                    wrong.push((kind, frame, off));
+                }
+            }
+            drop(s);
+            let _ = std::fs::remove_file(&path);
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     /// Half a second per answer, as on a slow evening. The sound must not have to wait for it.

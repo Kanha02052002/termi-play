@@ -3358,6 +3358,7 @@ impl App {
                     if self.now() == Some(&t) && self.loaded {
                         self.loaded = false;
                         self.paused = true;
+                        self.practice.part = None;
                         self.warn(format!("{why} Press space to try again."));
                     }
                     return;

@@ -35,6 +35,12 @@ impl App {
 
     /// Start of a part, its end, and off again.
     pub(super) fn loop_key(&mut self) {
+        // This has to work whatever else is going on.
+        if matches!(self.practice.part, Some((_, Some(_)))) {
+            self.practice.part = None;
+            self.say("The song goes on after this part.");
+            return self.cmds.push(Cmd::Mark(Mark::Off));
+        }
         if self.pending.is_some() {
             return self.say("Another song is starting. Press X when it plays.");
         }
@@ -48,18 +54,13 @@ impl App {
                 self.say(format!("The part starts at {}. Press X again at its end.", clock(at as u32)));
                 Mark::Start
             }
-            Some((from, None)) if (at - from).abs() < SHORT => return self.say("That part is too short. Press X again a little later."),
-            Some((from, None)) => {
+            Some((from, _)) if (at - from).abs() < SHORT => return self.say("That part is too short. Press X again a little later."),
+            Some((from, _)) => {
                 let (a, b) = (from.min(at), from.max(at));
                 self.practice.part = Some((a, Some(b)));
                 let long = (b - a) * crate::audio::RATE as f64 > crate::practice::KEPT as f64;
                 self.say(format!("Repeating {} to {}. Press X to go on.{}", clock(a as u32), clock(b as u32), if long { " So long a part starts again with a short gap." } else { "" }));
                 Mark::End
-            }
-            Some(_) => {
-                self.practice.part = None;
-                self.say("The song goes on after this part.");
-                Mark::Off
             }
         };
         self.cmds.push(Cmd::Mark(m));
@@ -102,7 +103,7 @@ impl App {
         let p = &self.practice;
         match r {
             SetRow::Speed => ("Speed", format!("{}%", p.speed), "the pitch stays the same"),
-            SetRow::Pitch => ("Pitch", if p.pitch == 0 { "as recorded".into() } else { format!("{:+} half steps", p.pitch) }, "the speed stays the same"),
+            SetRow::Pitch => ("Pitch", if p.pitch == 0 { "as recorded".into() } else { format!("{:+} half step{}", p.pitch, if p.pitch.abs() == 1 { "" } else { "s" }) }, "the speed stays the same"),
             _ => ("Repeat a part", match p.part {
                 None => "off".into(),
                 Some((a, None)) => format!("{} to ...", clock(a as u32)),
@@ -111,12 +112,21 @@ impl App {
         }
     }
 
-    /// Speed and pitch in a few letters for the player, when they aren't the song's own.
-    pub fn practice_note(&self) -> String {
+    /// The part that is repeated, or its start, for the player.
+    pub fn part_note(&self) -> Option<String> {
+        self.practice.part.map(|(a, b)| match b {
+            Some(b) => format!("repeats {}-{}", clock(a as u32), clock(b as u32)),
+            None => format!("part from {}", clock(a as u32)),
+        })
+    }
+
+    /// Speed, pitch and the part in a few letters for the player, when the song isn't played as it is. Where there is little room only the part.
+    pub fn practice_note(&self, room: usize) -> String {
         let p = &self.practice;
         let speed = (p.speed != 100).then(|| format!("{}%", p.speed));
         let pitch = (p.pitch != 0).then(|| format!("pitch {:+}", p.pitch));
-        [speed, pitch].into_iter().flatten().collect::<Vec<_>>().join(", ")
+        let all = [speed, pitch, self.part_note()].into_iter().flatten().collect::<Vec<_>>().join(", ");
+        if all.len() <= room { all } else { self.part_note().unwrap_or(all) }
     }
 
     /// The ends of the part on the line that fills as the song plays.
@@ -185,6 +195,7 @@ mod tests {
         assert_eq!(a.practice.part, Some((30.0, Some(90.0))));
         // Another song has no part.
         press(&mut a, 'n');
+        press(&mut a, 'X');
         assert_eq!(press(&mut a, 'X'), [], "the other song is on its way");
         a.hear(Event::Started(song("b", 200)));
         assert_eq!(a.practice.part, None);
@@ -201,6 +212,84 @@ mod tests {
         assert!(!pass(&mut a, 30.0).iter().any(|c| matches!(c, Cmd::Fade(_) | Cmd::Start(..) | Cmd::Seek(_))), "neither the next song nor a jump");
         a.practice.part = None;
         assert!(pass(&mut a, 30.0).iter().any(|c| matches!(c, Cmd::Seek(_) | Cmd::Start(..))));
+    }
+
+    #[test]
+    fn nothing_is_skipped_or_faded_while_only_the_start_is_marked() {
+        for part in [None, Some((180.0, None))] {
+            let mut a = playing(200);
+            a.set.fade = 5;
+            a.set.skip = true;
+            a.prep = Some((song("b", 200), Ready::Yes));
+            a.talk = vec![Part { from: 190.0, to: 192.0 }];
+            a.practice.part = part;
+            a.at = 191.0;
+            assert_eq!(pass(&mut a, 30.0).iter().any(|c| matches!(c, Cmd::Seek(_))), part.is_none());
+            a.at = 197.0;
+            assert_eq!(pass(&mut a, 30.0).iter().any(|c| matches!(c, Cmd::Fade(_))), part.is_none());
+        }
+    }
+
+    #[test]
+    fn a_repeat_can_always_be_ended() {
+        let mut a = playing(200);
+        a.practice.part = Some((50.0, Some(100.0)));
+        a.loaded = false;
+        assert_eq!(press(&mut a, 'X'), [Cmd::Mark(Mark::Off)]);
+        assert_eq!(a.practice.part, None);
+        let mut a = playing(200);
+        a.practice.part = Some((50.0, Some(100.0)));
+        a.key(Key::Char('n'));
+        a.cmds.clear();
+        assert_eq!(press(&mut a, 'X'), [Cmd::Mark(Mark::Off)], "while another song is on its way");
+        // A song that breaks off has no part any more.
+        let mut a = playing(200);
+        a.practice.part = Some((50.0, Some(100.0)));
+        a.hear(Event::Failed(song("a", 200), "The connection was lost.".into(), false));
+        assert_eq!(a.practice.part, None);
+        assert_eq!(press(&mut a, 'X'), []);
+    }
+
+    #[test]
+    fn the_player_says_what_is_repeated() {
+        for secs in [200, 0] {
+            for (w, h) in [(64, 18), (80, 24), (160, 42)] {
+                let mut a = playing(secs);
+                a.resize(w, h);
+                let shown = |a: &App| {
+                    let s = draw(a, false);
+                    (0..h).map(|y| s.row(y)).collect::<Vec<_>>().join("\n")
+                };
+                a.practice.part = Some((50.0, None));
+                assert!(shown(&a).contains("part from 0:50"), "{w}x{h}");
+                a.practice.part = Some((50.0, Some(100.0)));
+                for (speed, pitch) in [(100, 0), (90, 1)] {
+                    (a.practice.speed, a.practice.pitch) = (speed, pitch);
+                    assert!(shown(&a).contains("repeats 0:50-1:40"), "{w}x{h}, {speed}, length {secs}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_hints_say_what_enter_does() {
+        let mut a = playing(200);
+        press(&mut a, 'Y');
+        let last = |a: &App| draw(a, true).row(41);
+        assert!(last(&a).contains("enter back to normal"), "{}", last(&a));
+        a.key(Key::Down);
+        a.key(Key::Down);
+        a.at = 50.0;
+        assert!(last(&a).contains("enter mark the start") && !last(&a).contains("back to normal"), "{}", last(&a));
+        a.key(Key::Enter);
+        a.at = 60.0;
+        assert!(last(&a).contains("enter mark the end"), "{}", last(&a));
+        a.key(Key::Enter);
+        assert!(last(&a).contains("enter stop repeating"), "{}", last(&a));
+        for (n, t) in [(1, "+1 half step"), (-1, "-1 half step"), (2, "+2 half steps")] {
+            a.practice.pitch = n;
+            assert_eq!(a.practice_row(SetRow::Pitch).1, t);
+        }
     }
 
     #[test]
@@ -221,7 +310,7 @@ mod tests {
     #[test]
     fn speed_and_pitch_have_their_rows() {
         let mut a = playing(0);
-        assert_eq!(a.practice_note(), "");
+        assert_eq!(a.practice_note(99), "");
         press(&mut a, 'Y');
         assert!(a.mode == Mode::Practice);
         a.key(Key::Left);
@@ -229,7 +318,7 @@ mod tests {
         a.key(Key::Down);
         a.key(Key::Right);
         assert_eq!(a.cmds.pop(), Some(Cmd::Pace(90, 1)));
-        assert_eq!(a.practice_note(), "90%, pitch +1");
+        assert_eq!(a.practice_note(99), "90%, pitch +1");
         for (w, h) in [(64, 18), (84, 24), (160, 42)] {
             a.resize(w, h);
             let s = draw(&a, true);

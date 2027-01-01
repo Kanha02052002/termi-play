@@ -345,6 +345,12 @@ impl Engine {
                 self.news.push(News::Failed(t.clone(), e, gone));
             }
             self.quiet();
+            // A part that is repeated comes from memory and would go on for ever.
+            if matches!(self.out.part(), Some((_, Some(_)))) {
+                self.turn = self.out.start(self.out.position());
+            } else {
+                self.out.mark(crate::practice::Mark::Off);
+            }
         }
     }
 
@@ -429,6 +435,28 @@ mod tests {
             let t = Track { service: Service::Spotify, id: "spotify:track:x".into(), title: title.into(), artist: artist.into(), secs, cover: None };
             let id = elsewhere(&t).unwrap();
             println!("{title}: {:?}", youtube::one(&id).map(|v| format!("{} by {}, {} s", v[0].title, v[0].artist, v[0].secs)));
+        }
+    }
+
+    /// A part that came from memory would go on for ever, and the key for it asks for a song that plays.
+    #[test]
+    fn a_song_that_breaks_off_lets_its_part_go() {
+        use crate::practice::Mark;
+        let (tx, _all) = channel();
+        let mut e = Engine::new(tx, Equalizer::default(), Surround::default(), 50);
+        let t = Track { service: Service::YouTube, id: "x".into(), title: "x".into(), artist: "x".into(), secs: 200, cover: None };
+        for ended in [true, false] {
+            let (to, _jumps) = channel();
+            e.turn = e.out.start(10.0);
+            e.now = Some((t.clone(), Player::YouTube(to, Arc::default())));
+            e.mark(Mark::Start);
+            if ended {
+                e.mark(Mark::End);
+            }
+            assert!(e.out.part().is_some());
+            e.broke(e.turn, "the connection".into(), false);
+            assert!(e.out.part().is_none() && !e.playing());
+            assert!((e.out.position() - 10.0).abs() < 0.01, "the place is kept for another try");
         }
     }
 

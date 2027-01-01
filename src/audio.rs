@@ -223,6 +223,7 @@ impl Output {
         if same {
             r.play.take_part(&mut play);
         }
+        let parts = play.leave();
         // What is left over is thrown away after the lock, or the sound would wait for it.
         let (mut play, mut before) = (Some(play), r.old.take());
         r.old = play.take_if(|_| fade > 0.0).map(|play| {
@@ -248,7 +249,7 @@ impl Output {
         self.shared.room.notify_all();
         let turn = r.turn;
         drop(r);
-        drop((play, before));
+        drop((play, before, parts));
         turn
     }
 
@@ -275,8 +276,19 @@ impl Output {
 
     /// Start or end a part that is repeated, or let it go. Gives the second to jump to when its sound isn't here.
     pub fn mark(&self, m: Mark) -> Option<f64> {
-        // Windows gives the memory only as it is filled.
-        let room = if m == Mark::Off { Vec::new() } else { Vec::with_capacity(KEPT) };
+        let mut r = self.shared.ring.lock().unwrap();
+        let waste = (r.gone.take(), r.play.sweep());
+        let (n, mine) = r.play.parts();
+        let n = n + r.old.as_ref().map_or(0, |o| o.play.parts().0);
+        drop(r);
+        drop(waste);
+        // Never more than two parts: one that was let go and is played to its end, and this one. A third isn't kept and has to jump.
+        let needed = match m {
+            Mark::Start => n - usize::from(mine) < 2,
+            Mark::End => !mine && n < 2,
+            Mark::Off => false,
+        };
+        let room = if needed { Vec::with_capacity(KEPT) } else { Vec::new() };
         let mut r = self.shared.ring.lock().unwrap();
         let ring = &mut *r;
         let (to, gone) = ring.play.mark(m, &mut ring.sound, room);
@@ -288,6 +300,18 @@ impl Output {
     /// The part that is repeated, in seconds.
     pub fn part(&self) -> Option<(f64, Option<f64>)> {
         self.shared.ring.lock().unwrap().play.part().map(|p| (second(p.0), p.1.map(second)))
+    }
+
+    /// Seconds until a part starts again that has to jump for it: then `tidy` should be called.
+    pub fn until_again(&self) -> Option<f64> {
+        if self.paused() { None } else { self.shared.ring.lock().unwrap().play.until_again() }
+    }
+
+    /// Bytes that the sound of parts takes.
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        let r = self.shared.ring.lock().unwrap();
+        r.play.bytes() + [&r.old, &r.gone].into_iter().flatten().map(|o| o.play.bytes()).sum::<usize>()
     }
 
     /// Now and then: throw away what the sound's thread has left. Gives the second to jump to when a long part starts again.
@@ -712,6 +736,72 @@ mod tests {
         o.mark(Mark::Start);
         o.start(0.0);
         assert!(o.part().is_none());
+    }
+
+    #[test]
+    fn parts_take_little_memory() {
+        let most = 2 * 45 * RATE as usize * 4;
+        let (o, mut d) = (Output::new(), Dsp::new(RATE));
+        let f = o.feed();
+        let a = o.start(0.0);
+        assert!(f.push(a, &tone(200.0, 1.9, 0.5)));
+        play(&o, &mut d, 0.1);
+        o.mark(Mark::Start);
+        assert!(o.bytes() > 0 && o.bytes() <= most / 2, "a start without an end: {}", o.bytes());
+        play(&o, &mut d, 0.3);
+        o.mark(Mark::End);
+        // Let go, and at once again.
+        let mut widest = 0;
+        for m in [Mark::Off, Mark::Start, Mark::End, Mark::Off, Mark::Start, Mark::Off, Mark::Start] {
+            if let Some(at) = o.mark(m) {
+                let b = o.jump(at);
+                assert!(f.push(b, &tone(200.0, 1.0, 0.5)));
+            }
+            play(&o, &mut d, 0.02);
+            widest = widest.max(o.bytes());
+        }
+        // A part of this song fades out with it, and the next song gets its own at once.
+        for _ in 0..3 {
+            let b = o.start_over(0.0, 1.5);
+            assert!(f.push(b, &tone(200.0, 1.9, 0.5)));
+            play(&o, &mut d, 0.05);
+            for m in [Mark::Start, Mark::End, Mark::Off, Mark::Start] {
+                if let Some(at) = o.mark(m) {
+                    o.jump(at);
+                }
+                play(&o, &mut d, 0.1);
+                widest = widest.max(o.bytes());
+            }
+        }
+        assert!(widest <= most, "{widest} bytes, not {most}");
+    }
+
+    #[test]
+    fn a_long_part_says_when_it_starts_again() {
+        for speed in [1.0, 0.5] {
+            let (o, mut d) = (Output::new(), Dsp::new(RATE));
+            let f = o.feed();
+            o.set_pace(speed, 0.0);
+            let a = o.start(0.0);
+            assert!(f.push(a, &tone(200.0, 1.9, 0.5)));
+            play(&o, &mut d, 0.1);
+            o.mark(Mark::Start);
+            play(&o, &mut d, 0.8);
+            assert_eq!(o.until_again(), None);
+            // As if it were longer than what is kept.
+            o.shared.ring.lock().unwrap().play.forget();
+            let b = o.jump(o.mark(Mark::End).unwrap());
+            assert!(f.push(b, &tone(200.0, 1.9, 0.5)));
+            o.shared.ring.lock().unwrap().play.forget();
+            let (from, to) = o.part().unwrap();
+            let long = (to.unwrap() - from) / speed;
+            assert!((o.until_again().unwrap() - long).abs() < 0.001, "{:?}, not {long}", o.until_again());
+            play(&o, &mut d, long as f32 - 0.1);
+            // Slowed down, the very last moment is played at the song's own speed.
+            assert!(o.tidy().is_none() && (o.until_again().unwrap() - 0.1).abs() < 0.05, "{:?}", o.until_again());
+            play(&o, &mut d, 0.12);
+            assert!(o.until_again() == Some(0.0) && o.tidy().is_some() && o.until_again().is_none());
+        }
     }
 
     /// The visualizers must see what is heard at this moment, not what the device has taken for later.
