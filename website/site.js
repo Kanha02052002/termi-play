@@ -213,13 +213,13 @@ function drawBars(b, t, dt) {
 
 // ---- 107 blocks become the player ----
 
-const melt = $('.melt'), proof = $('.proof'), counts = { them: $('.them .n'), us: $('.us .n') }, MANY = Math.round(428 / 4), FEW = Math.round(30 / 4);
+const melt = $('.melt'), proof = $('.proof'), MANY = Math.round(428 / 4), FEW = Math.round(30 / 4);
 let meltWas = '';
 function drawMelt(p, force) {
   const w = melt.clientWidth, h = melt.clientHeight, dpr = Math.min(2, devicePixelRatio || 1);
   const key = [Math.round(proof.getBoundingClientRect().top), w, h, look.name].join();
   // The window in it plays on, so the last part is always drawn.
-  if (key === meltWas && !force && (p < .7 || paused)) return;
+  if (key === meltWas && !force && (p < .58 || paused)) return;
   meltWas = key;
   if (melt.width !== Math.round(w * dpr) || melt.height !== Math.round(h * dpr)) { melt.width = Math.round(w * dpr); melt.height = Math.round(h * dpr); }
   const c = melt.getContext('2d');
@@ -227,7 +227,7 @@ function drawMelt(p, force) {
   c.clearRect(0, 0, w, h);
   const css = getComputedStyle(root), bulk = css.getPropertyValue('--bulk').trim(), mine = css.getPropertyValue('--mine').trim();
   // On phones the middle of the window is shown, large enough to read.
-  const from = w > 700 ? 0 : 36, wide = w > 700 ? W : 78, ww = Math.min(w, h * wide * 10 / 840), wh = ww * 840 / (wide * 10), wx = (w - ww) / 2, wy = (h - wh) / 2;
+  const from = w > 700 ? 0 : 37, wide = w > 700 ? W : 75, ww = Math.min(w, h * wide * 10 / 840), wh = ww * 840 / (wide * 10), wx = (w - ww) / 2, wy = (h - wh) / 2;
   const cols = w > 700 ? 22 : 12, rows = Math.ceil(MANY / cols), bw = Math.min(w / cols, h / rows / 1.4), bh = bw * 1.4, gx = (w - bw * cols) / 2, gy = (h - bh * rows) / 2, gap = bw * .12;
   const place = i => [gx + i % cols * bw + gap / 2, gy + Math.floor(i / cols) * bh + gap / 2, bw - gap, bh - gap];
   if (calm.matches) {
@@ -237,10 +237,7 @@ function drawMelt(p, force) {
     return;
   }
   // The blocks start to come while the stage is still arriving.
-  const r = proof.getBoundingClientRect(), early = innerHeight * .7, fill = clamp((68 - r.top + early) / (early + (r.height - innerHeight) * .2)) * MANY, drain = smooth((p - .28) / .26) * (MANY - FEW), flat = smooth((p - .56) / .13), open = smooth((p - .7) / .26);
-  counts.them.textContent = Math.min(428, Math.round(fill * 4));
-  counts.us.closest('p').classList.toggle('later', p < .27);
-  counts.us.textContent = Math.round(428 - drain / (MANY - FEW) * 398);
+  const r = proof.getBoundingClientRect(), early = innerHeight * .7, fill = clamp((68 - r.top + early) / (early + (r.height - innerHeight) * .2)) * MANY, drain = smooth((p - .22) / .28) * (MANY - FEW), flat = smooth((p - .46) / .16), open = smooth((p - .56) / .3);
   const ly = wy + wh * 36.5 / H;
   if (open > 0) {
     // Whole rows at a time, outwards from the line.
@@ -260,7 +257,7 @@ function drawMelt(p, force) {
       c.globalAlpha = left;
       c.fillRect(x, y, a, b * size);
       c.fillStyle = mine;
-      c.globalAlpha = left * smooth((p - .46) / .08);
+      c.globalAlpha = left * smooth((p - .38) / .08);
       c.fillRect(x, y, a, b * size);
     } else {
       c.fillStyle = bulk;
@@ -285,11 +282,16 @@ function readable(c, on, least = 4.6) {
   return end;
 }
 
+// Red to orange, and not a grey.
+const warm = h => { const [r, g, b] = rgb(h), top = Math.max(r, g, b), low = Math.min(r, g, b); return r === top && top - low > 50 && g - b < (top - low) * .72 && b - g < (top - low) * .5; };
+
 const HOME = { dark: 'Festival', light: 'Paper' };
-let look, chosen = null;
+let look, chosen = null, before = null;
 function palette(l) {
   const [bg, , fg, dim, line, key, ...hues] = l.roles, pane = mix(bg, fg, .07), on = [bg, pane], text = readable(fg, on, 7), lead = readable(key, on);
-  const v = { '--bg': bg, '--pane': pane, '--fg': text, '--dim': readable(dim, on), '--rule': mix(line, fg, .12), '--key': lead, '--on-key': contrast(lead, '#000000') > contrast(lead, '#ffffff') ? '#000000' : '#ffffff', '--mine': readable(hues[3], on), '--bulk': readable(hues[0], on) };
+  const v = { '--bg': bg, '--pane': pane, '--fg': text, '--dim': readable(dim, on), '--rule': mix(line, fg, .12), '--key': lead, '--on-key': contrast(lead, '#000000') > contrast(lead, '#ffffff') ? '#000000' : '#ffffff', '--mine': readable(hues[3], on), '--bulk': readable(hues.find(warm) || '#ff7a6b', on) };
+  // Heavy is always a warm colour and light never is, whatever a theme calls its first colours.
+  if (warm(hues[3])) v['--mine'] = readable(hues.find(h => !warm(h)) || '#45e0c0', on);
   hues.forEach((h, i) => { v['--h' + (i + 1)] = h; });
   return v;
 }
@@ -303,9 +305,10 @@ function wear() {
   views.forEach(v => v.paint(look));
   bars.forEach(b => drawBars(b, performance.now() / 1000, .1));
   drawMelt(proofAt(), true);
-  all('.picks button').forEach(b => { const on = b.dataset.name === look.name; b.setAttribute('aria-checked', on); b.tabIndex = on ? 0 : -1; });
+  all('.picks button').forEach(b => { const on = b.dataset.name === look.name; b.setAttribute('aria-checked', on); b.tabIndex = on ? 0 : -1; if (on) b.hidden = false; });
   $('.wearing span').textContent = `This page is wearing ${look.name}.`;
-  $('.back').hidden = !chosen;
+  $('.back').hidden = !chosen && !before;
+  $('.back').textContent = chosen ? "Back to TermiPlay's own" : `Back to ${before}`;
   $('.switch').setAttribute('aria-pressed', light());
   return vars;
 }
@@ -317,17 +320,19 @@ function change(from, set) {
   document.startViewTransition(go);
 }
 const middle = e => { const r = e.getBoundingClientRect(); return r.left + r.width / 2; };
-$('.switch').onclick = e => change(middle(e.currentTarget), () => { root.dataset.theme = light() ? 'dark' : 'light'; chosen = null; });
-$('.back').onclick = e => { change(middle(e.currentTarget), () => { chosen = null; }); $('.picks [aria-checked=true]').focus({ preventScroll: true }); };
+$('.switch').onclick = e => change(middle(e.currentTarget), () => { root.dataset.theme = light() ? 'dark' : 'light'; before = chosen || before; chosen = null; });
+$('.back').onclick = e => { change(middle(e.currentTarget), () => { [chosen, before] = chosen ? [null, chosen] : [before, null]; }); };
 matchMedia('(prefers-color-scheme: light)').addEventListener('change', e => { if (!store.get('look')) { root.dataset.theme = e.matches ? 'light' : 'dark'; wear(); } });
 
-const picks = $('.picks');
-S.groups.flatMap(g => g.themes).sort((a, b) => b[3] - a[3] || a[2] - b[2] || a[0].localeCompare(b[0])).forEach((t, n) => {
+const picks = $('.picks'), every = $('.every'), FIRST = ['Festival', 'Paper', 'Mist', 'Midnight', 'Tokyo Night', 'Catppuccin Latte', 'Gruvbox', 'Hackerman'];
+const rank = t => { const i = FIRST.indexOf(t[0]); return i < 0 ? FIRST.length : i; };
+S.groups.flatMap(g => g.themes).sort((a, b) => rank(a) - rank(b) || a[2] - b[2] || a[0].localeCompare(b[0])).forEach((t, n) => {
   const b = document.createElement('button'), c = t[4];
   b.type = 'button';
   b.setAttribute('role', 'radio');
   b.dataset.name = t[0];
   b.style.setProperty('--i', n);
+  b.hidden = n >= FIRST.length;
   // The colours come from the program and are six hexadecimal digits each.
   b.innerHTML = `<svg width="42" height="28" aria-hidden="true"><rect width="42" height="28" fill="#${c[0]}"/>${[[5, 9], [0, 15], [1, 11], [3, 17]].map(([m, tall], k) => `<rect class="bar" x="${5 + k * 8.5}" y="${23 - tall}" width="6.5" height="${tall}" fill="#${m === 5 ? c[5] : c[6 + m]}"/>`).join('')}</svg>`;
   b.append(t[0]);
@@ -335,7 +340,7 @@ S.groups.flatMap(g => g.themes).sort((a, b) => b[3] - a[3] || a[2] - b[2] || a[0
   picks.append(b);
 });
 picks.addEventListener('keydown', e => {
-  const list = all('button', picks), at = list.indexOf(document.activeElement);
+  const list = all('button:not([hidden])', picks), at = list.indexOf(document.activeElement);
   const to = { ArrowRight: at + 1, ArrowDown: at + 1, ArrowLeft: at - 1, ArrowUp: at - 1, Home: 0, End: list.length - 1 }[e.key];
   if (to === undefined || at < 0) return;
   e.preventDefault();
@@ -344,6 +349,14 @@ picks.addEventListener('keydown', e => {
   b.click();
 });
 
+every.hidden = false;
+function showAll(on = true) {
+  all('button', picks).forEach((b, i) => { b.hidden = !on && i >= FIRST.length && b.getAttribute('aria-checked') !== 'true'; });
+  every.setAttribute('aria-expanded', on);
+  every.textContent = on ? 'Show fewer' : 'Show all 38 themes';
+}
+every.onclick = () => showAll(every.getAttribute('aria-expanded') !== 'true');
+
 // ---- pausing ----
 
 const pause = $('.pause');
@@ -351,9 +364,23 @@ function showPause() { pause.setAttribute('aria-pressed', paused); }
 pause.onclick = () => { paused = !paused; store.set('paused', paused ? '1' : null); showPause(); };
 showPause();
 
+// ---- the sections, on small screens ----
+
+const menu = $('.menu'), nav = $('#sections');
+function fold(open) { nav.classList.toggle('open', open); menu.setAttribute('aria-expanded', open); }
+menu.onclick = () => fold(!nav.classList.contains('open'));
+addEventListener('click', e => { if (!menu.contains(e.target)) fold(false); });
+addEventListener('keydown', e => { if (e.key === 'Escape' && nav.classList.contains('open')) { fold(false); menu.focus(); } });
+
 // ---- what the scroll position decides ----
 
-const steps = all('.walk li'), verse = all('.verse p'), links = all('.top nav a'), parts = links.map(a => $(a.hash)), played = $('.played i'), dots = steps.map(() => $('.place').appendChild(document.createElement('i')));
+const steps = all('.walk li'), verse = all('.verse p'), links = all('.top nav a, .top .get'), parts = links.map(a => $(a.hash)), played = $('.played i'), dots = steps.map(s => {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.setAttribute('aria-label', $('h3', s).textContent);
+  b.onclick = () => { const r = s.getBoundingClientRect(), y = scrollY + r.top + (innerWidth > 860 ? r.height / 2 - innerHeight / 2 : 20 - innerHeight * .6); if (calm.matches) scrollTo(0, y); else glide(y); };
+  return $('.place').appendChild(b);
+}), apart = $('.apart');
 let step = null, line = -2, part = -2;
 function follow() {
   played.style.transform = `scaleX(${clamp(scrollY / Math.max(1, root.scrollHeight - innerHeight))})`;
@@ -362,13 +389,14 @@ function follow() {
   const at = steps.findLast(s => s.getBoundingClientRect().top < mid) || steps[0];
   if (at !== step) {
     step = at;
-    steps.forEach((s, i) => { s.classList.toggle('now', s === at); dots[i].classList.toggle('on', s === at); });
+    steps.forEach((s, i) => { s.classList.toggle('now', s === at); if (s === at) dots[i].setAttribute('aria-current', 'step'); else dots[i].removeAttribute('aria-current'); });
     tour.aim(at);
+    $('.name').textContent = $('h3', at).textContent;
   }
   const sung = verse.findLastIndex(p => p.getBoundingClientRect().top < innerHeight * .62);
-  if (sung !== line) { line = sung; verse.forEach((p, i) => { p.classList.toggle('sung', i <= sung); p.classList.toggle('now', i === sung); }); }
+  if (sung !== line) { line = sung; verse.forEach((p, i) => { p.classList.toggle('sung', i <= sung); p.classList.toggle('now', i === sung); }); apart.dataset.line = sung; }
   const here = parts.findLastIndex(p => p.getBoundingClientRect().top < innerHeight * .4);
-  if (here !== part) { part = here; links.forEach((a, i) => i === here ? a.setAttribute('aria-current', 'true') : a.removeAttribute('aria-current')); }
+  if (here !== part) { part = here; links.forEach(a => a.hash === links[here]?.hash ? a.setAttribute('aria-current', 'true') : a.removeAttribute('aria-current')); }
 }
 
 const vis = $('.vis');
@@ -381,7 +409,7 @@ credits.forEach(c => { c.addEventListener('pointerenter', () => credit(c)); c.ad
 
 // ---- arriving, once ----
 
-const waiting = [...all('section:not(.limits) h2'), ...all('.rest, .picks, .impact table, .credits, .line')];
+const waiting = [...all('#tour h2, #themes h2, #install h2'), ...all('.rest, .picks, .impact table, .credits, .line')];
 all('.rest li, .credits dl div').forEach(e => e.style.setProperty('--i', [...e.parentElement.children].indexOf(e)));
 const arrive = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) { e.target.classList.remove('wait'); arrive.unobserve(e.target); } }), { rootMargin: '1000000px 0px -18% 0px' });
 const watch = new IntersectionObserver(es => es.forEach(e => {
@@ -408,7 +436,7 @@ addEventListener('click', e => {
   if (!goal || a.classList.contains('skip') || e.ctrlKey || e.metaKey || e.shiftKey) return;
   e.preventDefault();
   if (location.hash !== a.hash) history.pushState(null, '', a.hash);
-  const y = a.hash === '#top' ? 0 : goal.getBoundingClientRect().top + scrollY - 60, head = $('h1, h2', goal);
+  const y = a.hash === '#top' ? 0 : goal.getBoundingClientRect().top + scrollY - 60, head = $('h1, h2', goal) || goal;
   if (calm.matches) scrollTo(0, y); else glide(y);
   head.tabIndex = -1;
   head.focus({ preventScroll: true });
@@ -427,7 +455,7 @@ function tick(ms) {
   }
   follow();
   if (!calm.matches) {
-    if (scrollY < innerHeight * 1.5 && innerWidth > 860) {
+    if (!paused && scrollY < innerHeight * 1.5 && innerWidth > 860) {
       // The text drifts, and the bars sink behind the window, the far ones faster.
       words.style.transform = `translate3d(0, ${scrollY * .14}px, 0)`;
       for (const b of layers) b.canvas.style.transform = `translate3d(0, ${Math.min(scrollY * (b.far ? .34 : .18), 190)}px, 0)`;
@@ -438,14 +466,22 @@ function tick(ms) {
     if (proof.seen) drawMelt(p);
     const n = Math.floor(ms / 1000 * FPS), next = n !== shown && !paused ? n : null;
     shown = n;
-    for (const v of views) if (v.sweep || v.seen || v === hero && p > .7) v.tick(performance.now(), next);
+    for (const v of views) if (v.sweep || v.seen || v === hero && p > .56) v.tick(performance.now(), next);
     if (!paused || bars.some(b => ms / 1000 - b.born < 1)) for (const b of bars) if (b.seen) drawBars(b, ms / 1000, dt);
+  }
+  else if (!paused) {
+    // Less motion was asked for; pressing Play asks for the pictures all the same.
+    const n = Math.floor(ms / 1000 * FPS);
+    if (n !== shown) { shown = n; for (const v of views) if (v.seen) v.tick(ms, n); }
   }
   requestAnimationFrame(tick);
 }
-addEventListener('resize', () => { tour.place(); proofs.place(); drawMelt(proofAt(), true); bars.forEach(b => drawBars(b, performance.now() / 1000, .1)); });
+addEventListener('resize', () => { if (!look) return; tour.place(); proofs.place(); drawMelt(proofAt(), true); bars.forEach(b => drawBars(b, performance.now() / 1000, .1)); });
 
 // ---- copying and sending ----
+
+const system = navigator.userAgentData?.platform || navigator.platform || '';
+$('.other').hidden = !system || /win/i.test(system) || matchMedia('(pointer: coarse)').matches;
 
 const command = $('.line code'), row = $('.line');
 $('.copy').onclick = async e => {
@@ -455,15 +491,16 @@ $('.copy').onclick = async e => {
   setTimeout(() => { b.textContent = 'Copy'; done.textContent = ''; row.classList.remove('hit'); }, 2500);
 };
 if (matchMedia('(pointer: coarse) and (max-width: 860px)').matches) {
-  const send = $('.send'), sent = $('.sent'), address = location.href.split('#')[0];
-  send.hidden = false;
+  const address = location.href.split('#')[0];
+  $('.acts .send').hidden = $('.touch').hidden = false;
   $('.acts a.main').hidden = true;
-  send.onclick = async () => {
+  all('.send').forEach(b => b.onclick = async () => {
+    const sent = $('.sent', b.closest('.words, .touch'));
     try {
       if (navigator.share) await navigator.share({ title: 'TermiPlay', url: address });
       else { await navigator.clipboard.writeText(address); sent.textContent = 'Link copied. Open it on your PC.'; }
     } catch (e) { if (e.name !== 'AbortError') sent.textContent = `Open this on your PC: ${address}`; }
-  };
+  });
 }
 
 // ---- start ----
@@ -475,10 +512,13 @@ ready.finally(() => {
   if (scrollY < 200) hero.paint(look, 0, 800);
   bars.forEach(b => { b.born = performance.now() / 1000; });
   credit(credits[0]);
+  all('[data-logo]').forEach(c => c.getContext('2d').drawImage(signs[c.dataset.logo], 0, 0, 48, 48));
   follow();
   if (innerWidth <= 860) all('.pan').forEach(p => { p.scrollLeft = p.scrollWidth * .225; });
   // Only now may anything hide, so a page whose script failed shows everything.
   waiting.forEach(e => { e.classList.add('wait'); arrive.observe(e); });
   root.classList.add('js');
+  // The blocks only have a size from here on.
+  drawMelt(proofAt(), true);
   requestAnimationFrame(tick);
 });
