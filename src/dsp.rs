@@ -1,5 +1,6 @@
 //! What happens to the sound between the decoder and the speakers:
-//! preamp, equalizer, width and balance, volume, limiter. Also the levels the visualizers draw.
+//! karaoke, preamp, equalizer, width and balance, volume, limiter. Also the levels the visualizers draw.
+use crate::karaoke::Karaoke;
 use crate::limiter::Limiter;
 use crate::spatial::{Kind, Spatial, Surround};
 use serde::{Deserialize, Serialize};
@@ -106,13 +107,14 @@ pub struct Dsp {
     goal: f32,
     limiter: Limiter,
     spatial: Spatial,
+    pub karaoke: Karaoke,
     /// Surround is on, so peaks can rise above the input's.
     around: bool,
 }
 
 impl Dsp {
     pub fn new(rate: u32) -> Dsp {
-        Dsp { rate: rate as f32, filters: [Filter::default(); 10], used: [false; 10], pre: 1.0, eq: Equalizer::default(), volume: 1.0, goal: 1.0, limiter: Limiter::new(rate as f32), spatial: Spatial::new(rate), around: false }
+        Dsp { rate: rate as f32, filters: [Filter::default(); 10], used: [false; 10], pre: 1.0, eq: Equalizer::default(), volume: 1.0, goal: 1.0, limiter: Limiter::new(rate as f32), spatial: Spatial::new(rate), karaoke: Karaoke::new(rate as f32), around: false }
     }
 
     pub fn set_equalizer(&mut self, eq: &Equalizer) {
@@ -137,6 +139,10 @@ impl Dsp {
         self.spatial.set(s);
     }
 
+    pub fn set_karaoke(&mut self, k: crate::karaoke::Settings) {
+        self.karaoke.set(k);
+    }
+
     /// Seconds the surround movement has run.
     pub fn clock(&self) -> f32 {
         self.spatial.clock()
@@ -152,12 +158,17 @@ impl Dsp {
         self.goal = goal;
     }
 
-    /// Interleaved left and right samples. `heard` sees the sound after the equalizer and before the volume.
     /// Frames between in and out.
     pub fn delay(&self) -> usize {
+        self.karaoke.delay() + self.limiter.delay()
+    }
+
+    /// Frames between what `heard` sees and out.
+    pub fn rest(&self) -> usize {
         self.limiter.delay()
     }
 
+    /// Interleaved left and right samples. `heard` sees the sound after karaoke and the equalizer, and before the volume.
     pub fn process(&mut self, buf: &mut [f32], mut heard: impl FnMut(f32)) {
         let on = self.eq.on;
         let side = self.eq.width.min(200) as f32 / 100.0;
@@ -165,7 +176,7 @@ impl Dsp {
         let (gl, gr) = (1.0 - bal.max(0.0), 1.0 + bal.min(0.0));
         let glide = 1.0 - (-1.0 / (0.015 * self.rate)).exp();
         for f in buf.chunks_exact_mut(2) {
-            let (mut l, mut r) = (f[0], f[1]);
+            let (mut l, mut r) = self.karaoke.run(f[0], f[1]);
             if on {
                 l *= self.pre;
                 r *= self.pre;
@@ -194,7 +205,7 @@ impl Dsp {
             // Sound that isn't boosted in any way passes unchanged.
             let loud = self.volume > 1.0;
             let more = (self.volume.cbrt() - 1.0).clamp(0.0, 1.0);
-            let top = if !self.eq.limiter { None } else if loud { Some(1.0 + more * 0.6) } else if on || self.around { Some(0.98) } else { None };
+            let top = if !self.eq.limiter { None } else if loud { Some(1.0 + more * 0.6) } else if on || self.around || self.karaoke.works() { Some(0.98) } else { None };
             (l, r) = self.limiter.run(l, r, top);
             if self.eq.limiter && loud {
                 // Not all at once just above 100.

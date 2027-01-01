@@ -224,6 +224,7 @@ impl Draw<'_> {
             Mode::Manage => "This playlist",
             Mode::Link(_) => "Link an account",
             Mode::Visualizers => "Visualizers",
+            Mode::Lyrics if a.set.karaoke.on => "Karaoke",
             Mode::Lyrics => "Lyrics",
             _ => "",
         };
@@ -1181,7 +1182,7 @@ impl Draw<'_> {
                 (0, _) if matches!(r, Some(Row::Fold(_))) => vec![("enter", "fold or unfold", Some(Enter), true), tab],
                 (0, _) => vec![("enter", "play", Some(Enter), song), ("x", "remove", Some(Char('x')), mine), ("J/K or drag", "move", None, mine && a.queue.added.len() > 1), tab],
                 (2, _) => vec![("up/down", "scroll", None, true), ("L", "larger", Some(Char('L')), true), ("click a line", "go there", None, a.lit().is_some()), tab],
-                (_, Mode::Lyrics) => vec![("up/down", "scroll", None, true), ("click a line", "go there", None, a.lit().is_some()), esc],
+                (_, Mode::Lyrics) => vec![("up/down", "scroll", None, true), ("click a line", "go there", None, a.lit().is_some()), ("y", if a.set.karaoke.on { "karaoke off" } else { "karaoke" }, Some(Char('y')), true), esc],
                 (_, Mode::Page(q)) if !song => {
                     let what = match r {
                         Some(Row::Set(s)) if App::steps(*s) => ("left/right", "change", None, true),

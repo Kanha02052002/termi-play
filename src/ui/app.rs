@@ -114,6 +114,7 @@ pub enum Cmd {
     SignOut(Service),
     Save,
     Surround,
+    Karaoke,
     /// Keep the playlists made here.
     SaveLists,
     Export(Playlist, Format),
@@ -227,6 +228,7 @@ pub enum SetRow {
     Endless,
     Skip,
     Lyrics,
+    Singer,
     Dir,
     Name,
     Folders,
@@ -612,6 +614,9 @@ pub struct App {
     /// The lyrics couldn't be asked for.
     pub no_answer: bool,
     told: bool,
+    /// The song that the user knows karaoke can't do much for, and whether karaoke opened the lyrics.
+    karaoke_told: Option<Arc<str>>,
+    karaoke_opened: bool,
     /// The song ended while the next one was still getting ready.
     over: bool,
 
@@ -859,6 +864,8 @@ impl App {
             sleep: None,
             borrowed: false,
             told: false,
+            karaoke_told: None,
+            karaoke_opened: false,
             over: false,
             set,
             library,
@@ -2962,6 +2969,7 @@ impl App {
             Key::Char('i') => self.overlay(Mode::Accounts),
             Key::Char('E') => self.overlay(Mode::Equalizer),
             Key::Char('S') => self.overlay(Mode::Surround),
+            Key::Char('y') => self.karaoke(),
             Key::Char('O') => self.overlay(Mode::Manage),
             Key::Char('o') => match self.song() {
                 Some((t, _)) => {
@@ -3764,6 +3772,7 @@ const HELP_A: &[(&str, &str)] = &[
     (",  .", "back or forward 10 seconds"),
     ("-  =  m", "volume (up to 200%), mute"),
     ("E  S", "equalizer, surround sound"),
+    ("y", "karaoke: turn the singer down"),
     ("T", "stop after this song, or a sleep timer"),
     ("s  r", "shuffle, repeat"),
 ];

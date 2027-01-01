@@ -5,6 +5,7 @@ mod dsp;
 mod engine;
 mod explore;
 mod history;
+mod karaoke;
 mod limiter;
 mod link;
 mod local;
@@ -488,6 +489,7 @@ impl Main {
             beats.stretch(&mut want);
             self.app.beat(parts, hit, ms);
             self.app.room_clock = self.engine.out.surround_clock();
+            self.app.karaoke_found(self.engine.out.karaoke_found());
             self.app.clock = seconds();
             self.app.advance(ms, &want);
             if self.app.mode == ui::app::Mode::Accounts && memory.elapsed() > Duration::from_secs(1) {
@@ -700,6 +702,7 @@ impl Main {
                 }
             }),
             Cmd::Surround => self.engine.set_surround(&self.app.set.surround.clone()),
+            Cmd::Karaoke => self.engine.out.set_karaoke(self.app.set.karaoke),
             Cmd::SaveLists => self.save_lists(),
             Cmd::Export(p, f) => match export(&p, f) {
                 Ok(to) => self.app.say(format!("Saved as {}", to.display())),

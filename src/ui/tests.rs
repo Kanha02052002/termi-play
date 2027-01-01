@@ -127,7 +127,7 @@ fn nothing_breaks_or_moves_over_many_actions() {
 }
 
 fn many_actions(pics: bool, w: usize, h: usize) {
-    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGP/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}R";
+    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGP/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}Ry";
     let mut a = app();
     let id = a.own.create("Road trip 夜");
     (0..9).for_each(|i| assert!(a.own.add(id, &t(if i % 2 == 0 { Service::Spotify } else { Service::YouTube }, i))));
@@ -1380,6 +1380,64 @@ fn lyrics_follow_the_song_and_lead_back_to_it() {
     assert!(a.off[2] > 0);
     a.click(Act::Line(10), 0.0);
     assert!(a.cmds.contains(&Cmd::Seek(30.0)));
+}
+
+#[test]
+fn karaoke_opens_the_words_and_says_when_it_cannot_work() {
+    use crate::karaoke::Found;
+    for (w, h) in [(80, 24), (160, 42)] {
+        let mut a = playing();
+        a.resize(w, h);
+        let now = a.now().cloned().unwrap();
+        let l = Lyrics::Timed((0..40).map(|i| Line { at: i as f32 * 3.0, text: format!("line {i}") }).collect());
+        a.hear(Event::Lyrics(now, Ok(l)));
+        let was = a.mode;
+        a.at = 45.5;
+        a.karaoke_found(Found::Mono);
+        assert!(!a.msg.contains("mono"), "karaoke is off");
+        a.key(Key::Char('y'));
+        assert!(a.set.karaoke.on && a.mode == Mode::Lyrics && a.cmds.contains(&Cmd::Karaoke));
+        assert!(a.msg.contains("middle"), "{}", a.msg);
+        (0..80).for_each(|_| pass(&mut a, 30.0));
+        let s = draw(&a, true);
+        assert!((0..h).any(|y| s.row(y).contains("line 15")) && (0..h).any(|y| s.row(y).contains("Karaoke")) && (0..h).any(|y| s.row(y).contains("karaoke off")));
+        a.karaoke_found(Found::Good);
+        a.karaoke_found(Found::Nothing);
+        assert!(!a.msg.contains("can't work"));
+        a.karaoke_found(Found::Mono);
+        assert!(a.msg.contains("mono"));
+        a.say("something else");
+        a.karaoke_found(Found::Mono);
+        assert_eq!(a.msg, "something else", "said once");
+        a.key(Key::Char('y'));
+        assert!(!a.set.karaoke.on && a.mode == was);
+        // Words that the user opened stay open, and where there are none nothing opens.
+        a.key(Key::Char('L'));
+        a.key(Key::Char('y'));
+        a.key(Key::Char('y'));
+        assert_eq!(a.mode, Mode::Lyrics);
+        a.key(Key::Char('L'));
+        a.lyrics = Some(Lyrics::None);
+        a.key(Key::Char('y'));
+        assert!(a.set.karaoke.on && a.mode == was && a.msg.contains("without words"));
+    }
+}
+
+#[test]
+fn the_strength_of_karaoke_is_a_setting() {
+    let mut a = playing();
+    a.show_page(Page::Settings);
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Set(SetRow::Singer))).unwrap();
+    a.key(Key::Left);
+    assert!(a.set.karaoke.strength == 80 && a.cmds.contains(&Cmd::Karaoke) && a.cmds.contains(&Cmd::Save));
+    (0..20).for_each(|_| a.key(Key::Left));
+    assert_eq!(a.set.karaoke.strength, 0);
+    a.key(Key::Char('y'));
+    assert!(a.msg.contains("0%"), "{}", a.msg);
+    a.show_page(Page::Settings);
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Set(SetRow::Singer))).unwrap();
+    (0..20).for_each(|_| a.key(Key::Right));
+    assert_eq!(a.set.karaoke.strength, 100);
 }
 
 #[test]
