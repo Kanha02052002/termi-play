@@ -818,6 +818,84 @@ fn a_song_is_dropped_on_a_playlist_on_the_left() {
 }
 
 #[test]
+fn a_playlist_starts_with_the_first_song_that_works() {
+    let (mut a, _) = with_list();
+    a.click(Act::Focus(0), 0.0);
+    a.sel[0] = left(&a, |r| matches!(r, Row::Shelf(1))).unwrap();
+    keys(&mut a, "P");
+    a.hear(Event::Failed(t(Service::YouTube, 0), "Gone.".into(), true));
+    assert_eq!(a.pending.as_ref().map(|p| p.track.clone()), Some(t(Service::YouTube, 1)));
+    answer(&mut a);
+    // Known to be broken now, so it isn't even tried.
+    a.cmds.clear();
+    keys(&mut a, "P");
+    assert!(a.cmds.contains(&Cmd::Start(t(Service::YouTube, 1), 0.0)));
+}
+
+#[test]
+fn a_later_choice_wins_over_a_playlist_that_still_loads() {
+    let mut a = playing();
+    let mix = ListId::YouTube("PLx".into());
+    let songs = || Ok(List { from: String::new(), name: "Mix".into(), tracks: vec![t(Service::YouTube, 50)] });
+    let i = a.shelves.iter().position(|f| f.id == mix).unwrap();
+    open(&mut a, i);
+    // P while it loads is remembered.
+    keys(&mut a, "P");
+    assert!(a.pending.is_none());
+    keys(&mut a, "n");
+    let chosen = a.pending.as_ref().unwrap().track.clone();
+    a.hear(Event::Loaded(mix, songs()));
+    assert_eq!(a.pending.as_ref().unwrap().track, chosen);
+}
+
+#[test]
+fn two_playlists_are_copied_at_once() {
+    let mut a = app();
+    a.resize(160, 42);
+    a.hear(Event::Shelves(Service::YouTube, Ok(vec![(ListId::YouTube("A".into()), "Aa".into()), (ListId::YouTube("B".into()), "Bb".into())])));
+    for n in ["Aa", "Bb"] {
+        a.show_page(Page::Playlists);
+        choose(&mut a, "From a playlist I already have");
+        a.key(Key::Enter);
+        choose(&mut a, n);
+        a.key(Key::Enter);
+    }
+    for n in ["A", "B"] {
+        a.hear(Event::Loaded(ListId::YouTube(n.into()), Ok(List { from: String::new(), name: n.into(), tracks: vec![t(Service::YouTube, 1)] })));
+    }
+    assert_eq!(a.own.all.iter().map(|p| &*p.name).collect::<Vec<_>>(), ["Aa", "Bb"]);
+}
+
+#[test]
+fn the_left_selection_stays_on_its_playlist() {
+    let (mut a, _) = with_list();
+    a.click(Act::Focus(0), 0.0);
+    let name = |a: &App| match a.rows(0)[a.sel[0]] {
+        Row::Shelf(n) => a.shelves[n].name.clone(),
+        _ => String::new(),
+    };
+    a.sel[0] = left(&a, |r| matches!(r, Row::Shelf(n) if a.shelves[*n].name == "Mix")).unwrap();
+    a.hear(Event::NewList("New one".into(), vec![t(Service::YouTube, 9)], 0));
+    assert_eq!(name(&a), "Mix");
+    a.hear(Event::Account(Service::Spotify, Account::In("me".into())));
+    assert_eq!(name(&a), "Mix");
+    a.resize(120, 24);
+    assert_eq!(name(&a), "Mix");
+    a.resize(160, 42);
+    assert_eq!(name(&a), "Mix");
+}
+
+#[test]
+fn similar_songs_of_an_older_version_do_not_start_again() {
+    let mut a = playing();
+    let mut s = a.session();
+    Arc::make_mut(&mut s.context.as_mut().unwrap().list).from.clear();
+    (s.looped, s.repeat) = (false, Repeat::Off);
+    a.restore(s);
+    assert!(a.queue.repeat == Repeat::List && !a.queue.loops());
+}
+
+#[test]
 fn ctrl_e_opens_the_search() {
     let (mut a, _) = with_list();
     a.key(Key::Ctrl('e'));
@@ -1732,10 +1810,10 @@ fn music(t: f32, loud: f32, see: impl FnOnce(&vis::Scene)) {
     let wave = std::array::from_fn(|i| (i as f32 * 0.11 + t / 90.0).sin() * 0.8);
     let mut hits = Vec::new();
     for (drum, every, late) in [(0, 500.0, 0.0), (1, 1000.0, 500.0), (2, 250.0, 125.0)] {
-        hits.extend((0..12).map(|i| (drum, (t - late).rem_euclid(every) + i as f32 * every)).filter(|_| loud > 0.0));
+        hits.extend((0..12).map(|i| (drum, (t - late).rem_euclid(every) + i as f32 * every, loud)).filter(|_| loud > 0.0));
     }
     let hit = |every: f32, late: f32| loud * (1.0 - (t - late).rem_euclid(every) / 250.0).max(0.0);
-    let parts = crate::dsp::Parts { kick: hit(500.0, 0.0), snare: hit(1000.0, 500.0), hat: hit(250.0, 125.0), voice: loud * 0.5 };
+    let parts = crate::dsp::Parts { kick: hit(500.0, 0.0), snare: hit(1000.0, 500.0), hat: hit(250.0, 125.0), voice: loud * 0.5, level: loud, light: loud, low: loud * 0.6, mid: loud * 0.5, high: loud * 0.3 };
     let now = band(t);
     see(&vis::Scene { t, band: &now, peak: &now, vu: [loud * (0.5 + 0.3 * (t / 210.0).sin()), loud * 0.6], past: &past, title: "Paper Lanterns", artist: "The Night Ferry", done: 0.4, parts, hits: &hits, wave: &wave, travel: t });
 }

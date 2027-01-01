@@ -816,13 +816,22 @@ mod tests {
         let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
         let null = std::ptr::null_mut;
         let (mut d, mut s) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // Windows shortens well-known accounts, such as the built-in administrator to LA. Written by the same rules, both sides look alike.
+        let me = me().unwrap();
+        let short = unsafe {
+            let (mut d, mut s) = (std::ptr::null_mut(), std::ptr::null_mut());
+            assert_ne!(ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(&format!("O:{me}")).as_ptr(), SDDL_REVISION_1, &mut d, std::ptr::null_mut()), 0);
+            assert_ne!(ConvertSecurityDescriptorToStringSecurityDescriptorW(d, SDDL_REVISION_1, OWNER_SECURITY_INFORMATION, &mut s, std::ptr::null_mut()), 0);
+            LocalFree(d);
+            taken(s)
+        };
+        let me = short.strip_prefix("O:").unwrap();
         let text = unsafe {
             assert_eq!(GetSecurityInfo(f.as_raw_handle(), SE_KERNEL_OBJECT, what, null(), null(), std::ptr::null_mut(), std::ptr::null_mut(), &mut d), 0);
             assert_ne!(ConvertSecurityDescriptorToStringSecurityDescriptorW(d, SDDL_REVISION_1, what, &mut s, std::ptr::null_mut()), 0);
             LocalFree(d);
             taken(s)
         };
-        let me = me().unwrap();
         assert!(text.starts_with(&format!("O:{me}")), "{text}");
         assert!(text.contains(&format!("D:P(A;;FA;;;{me})S:")) && text.contains("(ML;;NWNR;;;ME)"), "{text}");
         assert_eq!(text.matches("(A;").count(), 1, "{text}");
