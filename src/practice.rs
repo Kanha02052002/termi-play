@@ -45,6 +45,10 @@ const MOST: usize = 2400;
 const LEAST: usize = 256;
 /// So far from its ideal place the sound no longer waits for hits to pass.
 const LOST: i64 = 3000;
+/// Near hits there are fewer places for a cut. When even the best one fits worse than this, a held note would dip for a moment, so the
+/// cut waits. Further off than the first of these places it becomes less strict, and at the second one it takes what there is.
+const FITS: f32 = 0.7;
+const WAITS: [f64; 2] = [1000.0, 2000.0];
 /// Frames that one frame between two others is made of, and the places between two frames that are worked out beforehand.
 const TAPS: usize = 32;
 const HALF: usize = TAPS / 2;
@@ -52,7 +56,8 @@ const PHASES: usize = 128;
 
 /// Changes the speed of sound and keeps its pitch, or the other way round. Works alone: give it the sound through `pull` and
 /// call `set` as often as you like while it runs; a change is heard within 25 ms and never clicks, so tempos can glide. Around
-/// drums the sound can be up to 70 ms beside its place for a moment. It reads about 0.1 s ahead.
+/// drums it can be beside its place for a moment: for the listener up to 139 ms at speed 0.5 with very dense hits, up to 85 ms at
+/// 0.7; see `beside`. It reads about 0.1 s ahead.
 /// At speed 1 and 0 half steps the sound passes bit for bit. `run` takes no memory and never waits.
 pub struct Stretch {
     speed: f64,
@@ -135,10 +140,14 @@ impl Stretch {
         self.glide(f64::MAX);
     }
 
-    /// Speed as a factor (1 is the song's own) from 0.5 to 1.5, pitch in half steps from -6 to 6. The buffers hold no more.
+    /// Speed as a factor (1 is the song's own) from 0.5 to 1.5 and 2% more, pitch in half steps from -6 to 6. The buffers hold no more.
     pub fn set(&mut self, speed: f64, half_steps: f64) {
-        self.speed = speed.clamp(*SPEEDS.start() as f64 / 100.0, *SPEEDS.end() as f64 / 100.0);
+        self.set_speed(speed);
         self.goal = (half_steps.clamp(*STEPS.start() as f64, *STEPS.end() as f64) / 12.0).exp2();
+    }
+
+    pub fn set_speed(&mut self, speed: f64) {
+        self.speed = speed.clamp(*SPEEDS.start() as f64 / 102.0, *SPEEDS.end() as f64 / 98.0);
     }
 
     pub fn speed(&self) -> f64 {
@@ -150,10 +159,17 @@ impl Stretch {
         self.b.len() - self.c
     }
 
-    /// How many frames of the source the place that is heard lies behind the last one that was pulled.
-    pub fn behind(&self) -> usize {
+    /// How many frames of the source the place that is heard lies behind the last one that was pulled, when so many frames that were made
+    /// are still on their way.
+    pub fn behind(&self, inside: usize) -> usize {
         let wait = (self.mid.len() - self.m.min(self.mid.len())) as f64 * self.speed / self.ratio;
-        (self.b.len() as f64 - self.t + wait).round().max(0.0) as usize
+        (self.b.len() as f64 - self.t + wait + inside as f64 * self.speed).round().max(0.0) as usize
+    }
+
+    /// How far the sound is from its ideal place now, in frames of the source: more than 0 when it is ahead. For mixing beat on beat.
+    #[allow(dead_code)]
+    pub fn beside(&self) -> f64 {
+        self.c as f64 - self.t
     }
 
     /// Nothing is left that could be heard.
@@ -323,6 +339,12 @@ impl Stretch {
         last.is_none_or(|l| at as i64 - l > 2 * AHEAD as i64) && next.is_none_or(|n| n > (at + AHEAD) as i64)
     }
 
+    /// How well a cut has to fit here. In steady sound there is always a place.
+    fn must_fit(&self) -> f32 {
+        let [from, to] = WAITS;
+        if self.steady(self.c) { 0.0 } else { FITS * ((to - self.beside().abs()) / (to - from)).clamp(0.0, 1.0) as f32 }
+    }
+
     /// Where the sound may go on with a cut made now: from, to, and the best place for it. None when it is better to wait.
     fn plan(&self, pace: f64) -> Option<(usize, usize, usize)> {
         const S: i64 = SEEK as i64;
@@ -415,8 +437,8 @@ impl Stretch {
             self.t = self.t.clamp(self.c as f64 - FAR as f64, (self.c + FAR) as f64).max(0.0);
             self.have(self.c.max(self.t as usize) + AHEAD + BLOCK, pull);
             self.search();
-            if let Some((lo, hi, ideal)) = self.plan(pace).filter(|p| p.1.max(self.c) + LAP <= self.b.len()) {
-                let (p, like) = self.best(lo, hi, ideal);
+            let plan = self.plan(pace).filter(|p| p.1.max(self.c) + LAP <= self.b.len());
+            if let Some((p, like)) = plan.map(|(lo, hi, ideal)| self.best(lo, hi, ideal)).filter(|b| b.1 >= self.must_fit()) {
                 for i in 0..LAP {
                     let k = (i as f32 + 0.5) / LAP as f32;
                     let new = k * k * (3.0 - 2.0 * k);
@@ -523,8 +545,10 @@ struct Tape {
     part: Option<Part>,
     /// A part that was let go. It is played to its end; there the buffer goes on.
     rest: Option<Part>,
-    /// Frames read since the place last jumped back.
+    /// Frames read since the place last jumped back, and from which part it did; and all of them.
     since: usize,
+    was: Option<(u64, u64)>,
+    all: usize,
     /// What would have followed the end of the part.
     tail: [Frame; JOIN],
     /// The end of a part that isn't kept whole was read. Nothing more is, until the jump back.
@@ -562,6 +586,7 @@ impl Tape {
                 p.next = Some(i + n);
                 self.at += n as u64;
                 self.since += n;
+                self.all += n;
                 if i + n == p.kept.len() {
                     self.turn(sound);
                 }
@@ -582,6 +607,7 @@ impl Tape {
         self.keep(&out[..n]);
         self.at += n as u64;
         self.since += n;
+        self.all += n;
         if let Some(p) = self.part.as_ref().filter(|p| n > 0 && p.to == Some(self.at)) {
             if p.whole() { self.turn(sound) } else { self.again = true }
         }
@@ -607,14 +633,16 @@ impl Tape {
             *t = if sound.len() >= join * 2 { [sound[i * 2], sound[i * 2 + 1]] } else { large(&p.kept[p.kept.len() - 1 - i]) };
         }
         p.next = Some(0);
+        self.was = p.to.map(|to| (p.from, to));
         self.at = p.from;
         self.since = 0;
     }
 
-    /// The place so many frames before the next one.
+    /// The place so many frames before the next one. Never before the place where the song was entered: what came before was another one.
     fn back(&self, n: usize) -> u64 {
+        let n = n.min(self.all);
         let over = n.saturating_sub(self.since) as u64;
-        match self.part.as_ref().filter(|p| p.next.is_some()).or(self.rest.as_ref()).and_then(|p| Some((p.from, p.to?))) {
+        match self.was {
             Some((from, to)) if over > 0 => to - 1 - (over - 1) % (to - from),
             _ => self.at.saturating_sub(n as u64),
         }
@@ -629,7 +657,7 @@ pub struct Play {
 
 impl Play {
     pub fn new(at: u64) -> Play {
-        Play { stretch: Stretch::new(), tape: Tape { at, part: None, rest: None, since: 0, tail: [[0.0; 2]; JOIN], again: false, told: false } }
+        Play { stretch: Stretch::new(), tape: Tape { at, part: None, rest: None, since: 0, was: None, all: 0, tail: [[0.0; 2]; JOIN], again: false, told: false } }
     }
 
     /// Take the part over from before a jump in the same song.
@@ -663,9 +691,14 @@ impl Play {
         out[n..].fill([0.0; 2]);
     }
 
-    /// The frame of the song that is played now.
-    pub fn place(&self) -> u64 {
-        self.tape.back(self.stretch.behind())
+    /// The frame of the song that is heard when so many frames that were played already still have to come out.
+    pub fn place(&self, inside: usize) -> u64 {
+        self.tape.back(self.stretch.behind(inside))
+    }
+
+    /// Sound from memory is heard.
+    pub fn repeats(&self) -> bool {
+        self.round() || self.resting() > 0
     }
 
     /// The part comes from memory, so it goes on whatever the buffer does.
@@ -684,7 +717,7 @@ impl Play {
 
     /// Seconds until the sound that is here is over, with so many frames in the buffer. None when a part goes on for ever.
     pub fn left(&self, buffer: usize) -> Option<f32> {
-        (!self.round()).then(|| ((self.stretch.behind() + self.resting() + buffer) as f64 / self.stretch.speed / RATE as f64) as f32)
+        (!self.round()).then(|| ((self.stretch.behind(0) + self.resting() + buffer) as f64 / self.stretch.speed / RATE as f64) as f32)
     }
 
     /// Start or end a part here, or let it go. `room` is for its sound. Says where to jump when its sound isn't all here,
@@ -711,6 +744,7 @@ impl Play {
                     p.kept.truncate(n);
                     p.to = Some(b);
                     // What was taken out for later belongs after the part.
+                    t.all -= held.min(t.all);
                     for f in self.stretch.b.drain(self.stretch.c..).rev() {
                         sound.push_front(f[1]);
                         sound.push_front(f[0]);
@@ -760,7 +794,7 @@ impl Play {
         if p.kept.capacity() as u64 >= to - p.from && p.from + p.kept.len() as u64 >= t.at && !t.again {
             return None;
         }
-        Some(((to - t.at) as f64 + self.stretch.behind() as f64) / self.stretch.speed / RATE as f64)
+        Some(((to - t.at) as f64 + self.stretch.behind(0) as f64) / self.stretch.speed / RATE as f64)
     }
 
     /// Bytes that the sound of parts takes.
@@ -990,7 +1024,7 @@ mod tests {
     }
 
     /// Kick, hat, snare, hat over a quiet chord, and where the snares and hats are.
-    fn drums(gap: usize, chord: f32) -> (Vec<Frame>, Vec<usize>, Vec<usize>) {
+    fn drums(gap: usize, chord: f32, kick: f32) -> (Vec<Frame>, Vec<usize>, Vec<usize>) {
         let mut from: Vec<Frame> = (0..12 * SECOND).map(|i| [[110.0, 220.0, 277.2, 330.0].map(|f| (i as f64 * f / RATE as f64 * TAU).sin() as f32).iter().sum::<f32>() * chord / 2.0; 2]).collect();
         let (any, mut snares, mut hats) = (noise(from.len()), Vec::new(), Vec::new());
         for i in 0..(from.len() - SECOND / 2) / gap {
@@ -998,7 +1032,7 @@ mod tests {
             for k in 0..SECOND / 4 {
                 let (s, r) = (k as f32 / RATE as f32, any[at + k][0] * 2.0);
                 let v = match i % 4 {
-                    0 => (TAU as f32 * (50.0 * s + 8.0 * (1.0 - (-s * 30.0).exp()))).sin() * (-s * 12.0).exp() * 0.8,
+                    0 => (TAU as f32 * (50.0 * s + 8.0 * (1.0 - (-s * 30.0).exp()))).sin() * (-s * 12.0).exp() * kick,
                     2 => r * (-s * 25.0).exp() * 0.5,
                     _ => (r - any[at + k + 1][0] * 2.0) * (-s * 120.0).exp() * 0.25,
                 };
@@ -1038,7 +1072,7 @@ mod tests {
     fn every_drum_is_heard_once() {
         let mut bad = Vec::new();
         for (gap, chord) in [(SECOND / 4, 0.0), (SECOND / 4, 0.1), (SECOND / 8, 0.02)] {
-            let (from, snares, hats) = drums(gap, chord);
+            let (from, snares, hats) = drums(gap, chord, 0.8);
             // The last ones are another pitch: -6, -3, 3 and 6 half steps are made by these speeds.
             for (speed, most) in [(0.5, 10), (0.75, 0), (0.9, 0), (1.06, 0), (1.25, 0), (1.5, 10), (1.4142, 10), (1.1892, 0), (0.8409, 0), (0.7071, 10)] {
                 let mut s = Stretch::new();
@@ -1054,10 +1088,48 @@ mod tests {
         assert!(bad.is_empty(), "{bad:?}");
     }
 
+    /// A cut that doesn't fit makes two swings cancel each other.
+    #[test]
+    fn a_held_note_does_not_dip_beside_drums() {
+        let mut bad = Vec::new();
+        for (what, notes, loud) in [("bass", &[55.0][..], 0.3), ("chord", &[220.0, 277.18, 329.63][..], 0.12)] {
+            for gap in [SECOND / 2, SECOND / 4, SECOND / 8] {
+                let (mut from, snares, hats) = drums(gap, 0.0, 0.0);
+                for (i, f) in from.iter_mut().enumerate() {
+                    let v: f64 = notes.iter().map(|hz| (i as f64 * hz / RATE as f64 * TAU).sin() * loud).sum();
+                    *f = f.map(|x| x * 0.5 + v as f32);
+                }
+                for speed in [0.5, 0.75, 0.9, 1.06, 1.25, 1.5] {
+                    let mut s = Stretch::new();
+                    s.begin(speed, 0.0);
+                    let out = through(&mut s, &from, |_, _| {});
+                    // The level of the first note, in pieces of 50 ms that overlap.
+                    const W: usize = SECOND / 20;
+                    let mut levels: Vec<f64> = (SECOND / 2..out.len() - SECOND).step_by(W / 8).map(|a| {
+                        let (mut x, mut y) = (0.0, 0.0);
+                        for (i, f) in out[a..a + W].iter().enumerate() {
+                            let (p, w) = (i as f64 * notes[0] / RATE as f64 * TAU, 0.5 - 0.5 * (i as f64 / W as f64 * TAU).cos());
+                            (x, y) = (x + f[0] as f64 * w * p.sin(), y + f[0] as f64 * w * p.cos());
+                        }
+                        x.hypot(y)
+                    }).collect();
+                    levels.sort_by(f64::total_cmp);
+                    let dip = 20.0 * (levels[0] / levels[levels.len() / 2]).log10();
+                    let ((l, t), (hl, ht)) = (hits(&from, &out, &snares, speed), hits(&from, &out, &hats, speed));
+                    println!("{what}, a hit every {} ms, speed {speed}: deepest dip {dip:.1} dB; hits lost {} twice {}", gap * 1000 / SECOND, l + hl, t + ht);
+                    if dip < -3.0 || l + t + hl + ht > 0 {
+                        bad.push((what, gap, speed));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
     #[test]
     fn it_takes_only_what_its_buffers_hold() {
         // Much more than the program asks for, and drums, which move the cuts furthest.
-        let (from, ..) = drums(SECOND / 8, 0.1);
+        let (from, ..) = drums(SECOND / 8, 0.1, 0.8);
         for (speed, half) in [(0.01, 12.0), (100.0, -40.0), (0.5, 6.0), (1.5, -6.0)] {
             let mut s = Stretch::new();
             s.begin(speed, half);
@@ -1066,7 +1138,7 @@ mod tests {
             through(&mut s, &from, |s, _| most = most.max(s.b.len()));
             println!("{speed}, {half}: at most {most} frames");
             assert_eq!(room, (s.b.capacity(), s.mid.capacity()), "{speed}, {half}: it took memory");
-            assert!((0.5..=1.5).contains(&s.speed()));
+            assert!((0.49..=1.54).contains(&s.speed()));
         }
     }
 
@@ -1123,13 +1195,13 @@ mod tests {
         assert_eq!(s.mark(Mark::End), None);
         assert_eq!(s.play.part(), Some((1000, Some(3000))));
         for round in 0..3 {
-            assert_eq!(s.play.place(), 1000);
+            assert_eq!(s.play.place(0), 1000);
             let out = s.hear(2000);
             assert!(same(&out[JOIN..], &all[1000 + JOIN..3000]), "round {round}");
             assert_ne!(out[..JOIN], all[1000..1000 + JOIN], "the end goes over into the start");
         }
         s.hear(500);
-        assert_eq!((s.play.place(), s.play.left(5)), (1500, None));
+        assert_eq!((s.play.place(0), s.play.left(5)), (1500, None));
         s.mark(Mark::Off);
         let out = s.hear(6000);
         assert!(same(&out, &all[1500..7500]) && out[1500..] == all[3000..7500], "not a frame is missing after it");
@@ -1167,7 +1239,7 @@ mod tests {
                 s.play.stretch.set(speed, 0.0);
                 let out = s.hear(8000);
                 assert!(out.iter().all(|f| f[0].abs() < 1.5));
-                assert!((5000..5000 + n as u64).contains(&s.play.place()), "{n}: {}", s.play.place());
+                assert!((5000..5000 + n as u64).contains(&s.play.place(0)), "{n}: {}", s.play.place(0));
                 if speed == 1.0 {
                     let join = JOIN.min(n / 2);
                     assert!((0..8000).all(|i| i % n < join || same(&out[i..=i], &all[5000 + i % n..][..1])), "{n}");
@@ -1175,7 +1247,7 @@ mod tests {
                 s.mark(Mark::Off);
                 s.play.stretch.set(1.0, 0.0);
                 let out = s.hear(6000);
-                assert_eq!(out[5990..], all[s.play.place() as usize - 10..][..10]);
+                assert_eq!(out[5990..], all[s.play.place(0) as usize - 10..][..10]);
             }
         }
     }
@@ -1274,7 +1346,7 @@ mod tests {
             let (mut heard, mut last) = (0, 0);
             while heard < 120_000 {
                 heard += s.hear(441).len();
-                let at = s.play.place();
+                let at = s.play.place(0);
                 // No cut is further from its ideal place than it may look, and half a piece drifts away from it.
                 let pace = speed / (half / 12.0f64).exp2();
                 let most = SEEK as f64 + (PIECE / 2) as f64 * (pace - 1.0).abs() + 128.0;

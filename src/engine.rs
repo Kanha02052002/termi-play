@@ -226,6 +226,14 @@ impl Engine {
         }
     }
 
+    /// Nothing plays or gets ready any more, and nothing of it is heard later.
+    pub fn stop(&mut self) {
+        self.cancel();
+        self.fade = 0.0;
+        self.quiet();
+        self.turn = self.out.start(0.0);
+    }
+
     fn end(&self, p: Player) {
         match p {
             Player::YouTube(_, stop) => stop.store(true, Relaxed),
@@ -350,8 +358,8 @@ impl Engine {
                 self.news.push(News::Failed(t.clone(), e, gone));
             }
             self.quiet();
-            // A part that is repeated comes from memory and would go on for ever.
-            if matches!(self.out.part(), Some((_, Some(_)))) {
+            // A part that is repeated comes from memory and would go on for ever, and one that was let go up to its end.
+            if self.out.repeats() || matches!(self.out.part(), Some((_, Some(_)))) {
                 self.turn = self.out.start(self.out.position());
             } else {
                 self.out.mark(crate::practice::Mark::Off);
@@ -438,6 +446,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::RATE;
 
     /// Needs the network: cargo test -- --ignored
     #[test]
@@ -470,6 +479,45 @@ mod tests {
             assert!(e.out.part().is_none() && !e.playing());
             assert!((e.out.position() - 10.0).abs() < 0.01, "the place is kept for another try");
         }
+        // One that was let go and would be played up to its end.
+        let (mut d, mut tone, mut out) = (crate::dsp::Dsp::new(RATE), crate::hearing::Tone::new(&e.out.desk()), vec![0.0; 8820]);
+        let (to, _jumps) = channel();
+        e.turn = e.out.start(10.0);
+        e.now = Some((t.clone(), Player::YouTube(to, Arc::default())));
+        assert!(e.out.feed().push(e.turn, &[0.1; 88200]));
+        e.mark(Mark::Start);
+        e.out.pull(&mut d, &mut tone, &mut out);
+        e.mark(Mark::End);
+        e.mark(Mark::Off);
+        assert!(e.out.repeats());
+        e.broke(e.turn, "the connection".into(), false);
+        assert!(!e.out.repeats());
+        e.out.pull(&mut d, &mut tone, &mut out);
+        assert!(out[2000..].iter().all(|x| *x == 0.0), "it is silent");
+    }
+
+    #[test]
+    fn a_stop_leaves_nothing_that_plays_or_gets_ready() {
+        let t = |id: &str| Track { service: Service::YouTube, id: id.into(), title: id.into(), artist: "".into(), secs: 9, cover: None };
+        let (tx, _rx) = channel();
+        let mut e = Engine::new(tx, Equalizer::default(), Surround::default(), 100);
+        let (jumps, ends) = channel();
+        let flags: Vec<Arc<AtomicBool>> = (0..3).map(|_| Arc::default()).collect();
+        e.turn = e.out.start(5.0);
+        let (feed, turn) = (e.out.feed(), e.turn);
+        assert!(feed.push(turn, &[0.5; 2000]));
+        e.now = Some((t("a"), Player::YouTube(jumps, flags[0].clone())));
+        e.last = Some(Player::YouTube(channel().0, flags[1].clone()));
+        e.job = Some(Job { track: t("b"), number: 1, stop: flags[2].clone() });
+        (e.wanted, e.fade) = (Some((t("b"), 0.0)), 2.0);
+        e.stop();
+        assert!(!e.playing() && flags.iter().all(|f| f.load(Relaxed)), "every thread is told");
+        assert!(ends.recv().is_err() && !feed.current(turn) && !feed.push(turn, &[0.5; 2]));
+        assert!(e.out.starved() && e.fade == 0.0);
+        // No end is reported, and an answer that comes later starts nothing.
+        e.watch();
+        e.opened(1, Err(("late".into(), false)));
+        assert!(e.news.is_empty());
     }
 
     #[test]

@@ -139,7 +139,7 @@ fn nothing_breaks_or_moves_over_many_actions() {
 }
 
 fn many_actions(pics: bool, w: usize, h: usize) {
-    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGPB/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}RXXXY";
+    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGPB/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}RNyXXXY";
     let mut a = app();
     let id = a.own.create("Road trip 夜");
     (0..9).for_each(|i| assert!(a.own.add(id, &t(if i % 2 == 0 { Service::Spotify } else { Service::YouTube }, i))));
@@ -151,6 +151,7 @@ fn many_actions(pics: bool, w: usize, h: usize) {
     let home = fixed(&draw(&a, pics));
     assert!(home.len() >= if pics { 6 } else { 4 }, "{w}x{h}: {home:?}");
     let mut n = 99u64 + w as u64;
+    a.clock = 1_800_000_000;
     for step in 0..1200 {
         n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         let r = (n >> 33) as usize;
@@ -181,6 +182,8 @@ fn many_actions(pics: bool, w: usize, h: usize) {
         if step % 3 > 0 {
             answer(&mut a);
         }
+        // Now and then minutes go by, so that rounds of work and breaks end.
+        a.clock += if step % 40 == 0 { 290 } else { 1 };
         pass(&mut a, 30.0);
         let s = draw(&a, pics);
         sound(&s);
@@ -1991,6 +1994,117 @@ fn lyrics_follow_the_song_and_lead_back_to_it() {
     assert!(a.off[2] > 0);
     a.click(Act::Line(10), 0.0);
     assert!(a.cmds.contains(&Cmd::Seek(30.0)));
+}
+
+#[test]
+fn karaoke_opens_the_words_and_says_when_it_cannot_work() {
+    use crate::karaoke::Found;
+    for (w, h) in [(80, 24), (160, 42)] {
+        let mut a = playing();
+        a.resize(w, h);
+        let now = a.now().cloned().unwrap();
+        let l = Lyrics::Timed((0..40).map(|i| Line { at: i as f32 * 3.0, text: format!("line {i}") }).collect());
+        a.hear(Event::Lyrics(now, Ok(l)));
+        let was = a.mode;
+        a.at = 45.5;
+        a.karaoke_found(Found::Mono);
+        assert!(!a.msg.contains("No difference"), "karaoke is off");
+        a.key(Key::Char('y'));
+        assert!(a.set.karaoke.on && a.mode == Mode::Lyrics && a.cmds.contains(&Cmd::Karaoke));
+        assert!(a.msg.contains("middle"), "{}", a.msg);
+        (0..80).for_each(|_| pass(&mut a, 30.0));
+        let s = draw(&a, true);
+        assert!((0..h).any(|y| s.row(y).contains("line 15")) && (0..h).any(|y| s.row(y).contains("Karaoke")) && (0..h).any(|y| s.row(y).contains("karaoke off")));
+        a.karaoke_found(Found::Good);
+        a.karaoke_found(Found::Nothing);
+        assert!(!a.msg.contains("can't work"));
+        a.karaoke_found(Found::Mono);
+        assert!(a.msg.contains("No difference"));
+        a.say("something else");
+        a.karaoke_found(Found::Mono);
+        assert_eq!(a.msg, "something else", "said once");
+        a.key(Key::Char('y'));
+        assert!(!a.set.karaoke.on && a.mode == was);
+        // Words that the user opened stay open, and where there are none nothing opens.
+        a.key(Key::Char('L'));
+        a.key(Key::Char('y'));
+        a.key(Key::Char('y'));
+        assert_eq!(a.mode, Mode::Lyrics);
+        a.key(Key::Char('L'));
+        a.lyrics = Some(Lyrics::None);
+        a.key(Key::Char('y'));
+        assert!(a.set.karaoke.on && a.mode == was && a.msg.contains("without words"));
+    }
+}
+
+#[test]
+fn the_player_shows_that_karaoke_is_on() {
+    for pics in [true, false] {
+        for (w, h) in SIZES.into_iter().chain([(80, 24), (119, 30), (150, 40)]) {
+            for artist in ["Kavinsky", "An artist with a name that goes on and on until the end of the line and then some more"] {
+                let mut a = app();
+                a.resize(w, h);
+                a.key(Key::Enter);
+                answer(&mut a);
+                a.queue.now.as_mut().unwrap().track.artist = artist.into();
+                let line = |a: &App| { let s = draw(a, pics); (a.player_top()..h - 2).map(|y| s.row(y)).find(|r| r.contains("karaoke")) };
+                let was = fixed(&draw(&a, pics));
+                assert!(line(&a).is_none(), "{w}x{h}");
+                a.set.karaoke.on = true;
+                let s = draw(&a, pics);
+                sound(&s);
+                assert!(line(&a).is_some(), "{w}x{h} {pics}");
+                assert!(s.hits.iter().any(|k| k.act == Act::Key(Key::Char('y')) && k.y >= a.player_top()), "{w}x{h}");
+                assert_eq!(fixed(&s), was, "{w}x{h}");
+            }
+        }
+    }
+}
+
+#[test]
+fn karaoke_closes_only_the_words_it_opened() {
+    let mut a = playing();
+    let now = a.now().cloned().unwrap();
+    a.lyrics = None;
+    let was = a.mode;
+    // Closed by the user and opened again: now they are the user's.
+    a.key(Key::Char('y'));
+    a.key(Key::Esc);
+    a.key(Key::Char('L'));
+    a.key(Key::Char('y'));
+    assert_eq!(a.mode, Mode::Lyrics);
+    // It turns out that there are none.
+    a.key(Key::Char('L'));
+    for r in [Ok(Lyrics::None), Ok(Lyrics::Instrumental), Err("No connection.".to_string())] {
+        a.lyrics = None;
+        a.key(Key::Char('y'));
+        assert_eq!(a.mode, Mode::Lyrics);
+        a.hear(Event::Lyrics(now.clone(), r));
+        assert!(a.mode == was && a.set.karaoke.on, "{:?}", a.mode);
+        a.key(Key::Char('y'));
+    }
+    a.lyrics = None;
+    a.key(Key::Char('L'));
+    a.key(Key::Char('y'));
+    a.hear(Event::Lyrics(now, Ok(Lyrics::None)));
+    assert_eq!(a.mode, Mode::Lyrics, "opened by the user");
+}
+
+#[test]
+fn the_strength_of_karaoke_is_a_setting() {
+    let mut a = playing();
+    a.show_page(Page::Settings);
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Set(SetRow::Singer))).unwrap();
+    a.key(Key::Left);
+    assert!(a.set.karaoke.strength == 80 && a.cmds.contains(&Cmd::Karaoke) && a.cmds.contains(&Cmd::Save));
+    (0..20).for_each(|_| a.key(Key::Left));
+    assert_eq!(a.set.karaoke.strength, 0);
+    a.key(Key::Char('y'));
+    assert!(a.msg.contains("0%"), "{}", a.msg);
+    a.show_page(Page::Settings);
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Set(SetRow::Singer))).unwrap();
+    (0..20).for_each(|_| a.key(Key::Right));
+    assert_eq!(a.set.karaoke.strength, 100);
 }
 
 #[test]
