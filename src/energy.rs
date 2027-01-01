@@ -317,6 +317,8 @@ impl Energy {
     }
 
     fn save_to(&self, name: &str) {
+        // A save that is on its way has taken the new songs already: quitting waits for it.
+        let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
         if self.lock().fresh.is_empty() {
             return;
         }
@@ -333,6 +335,8 @@ impl Energy {
         }
     }
 }
+
+static SAVING: Mutex<()> = Mutex::new(());
 
 /// The right to change the file, among all windows, until this is dropped or the window ends. None when it isn't to be had within two seconds.
 fn turn(path: &Path) -> Option<File> {
@@ -409,6 +413,16 @@ mod tests {
 
     fn feed(e: &Energy, turn: u64, sound: &[f32]) {
         sound.chunks(2048).for_each(|c| e.add(turn, c));
+    }
+
+    #[test]
+    fn quitting_waits_for_a_save_that_is_on_its_way() {
+        let busy = SAVING.lock().unwrap();
+        let t = std::thread::spawn(|| Energy::default().save_to("energy-none.json"));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!t.is_finished());
+        drop(busy);
+        t.join().unwrap();
     }
 
     #[test]
