@@ -1817,10 +1817,10 @@ fn music(t: f32, loud: f32, see: impl FnOnce(&vis::Scene)) {
     let wave = std::array::from_fn(|i| (i as f32 * 0.11 + t / 90.0).sin() * 0.8);
     let mut hits = Vec::new();
     for (drum, every, late) in [(0, 500.0, 0.0), (1, 1000.0, 500.0), (2, 250.0, 125.0)] {
-        hits.extend((0..12).map(|i| (drum, (t - late).rem_euclid(every) + i as f32 * every)).filter(|_| loud > 0.0));
+        hits.extend((0..12).map(|i| (drum, (t - late).rem_euclid(every) + i as f32 * every, loud)).filter(|_| loud > 0.0));
     }
     let hit = |every: f32, late: f32| loud * (1.0 - (t - late).rem_euclid(every) / 250.0).max(0.0);
-    let parts = crate::dsp::Parts { kick: hit(500.0, 0.0), snare: hit(1000.0, 500.0), hat: hit(250.0, 125.0), voice: loud * 0.5 };
+    let parts = crate::dsp::Parts { kick: hit(500.0, 0.0), snare: hit(1000.0, 500.0), hat: hit(250.0, 125.0), voice: loud * 0.5, level: loud, light: loud, low: loud * 0.6, mid: loud * 0.5, high: loud * 0.3 };
     let now = band(t);
     see(&vis::Scene { t, band: &now, peak: &now, vu: [loud * (0.5 + 0.3 * (t / 210.0).sin()), loud * 0.6], past: &past, title: "Paper Lanterns", artist: "The Night Ferry", done: 0.4, parts, hits: &hits, wave: &wave, travel: t });
 }

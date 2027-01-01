@@ -6,12 +6,14 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Everything runs at this rate. Windows converts for the device.
 pub const RATE: u32 = 44100;
 /// About 2 seconds of sound.
 const HOLD: usize = RATE as usize * 2 * 2;
+/// Frames the visualizers can look back: 0.7 seconds. Sound is taken by the device before it is heard, with wireless headphones long before.
+const BACK: usize = 32768;
 
 struct Ring {
     sound: VecDeque<f32>,
@@ -62,13 +64,19 @@ struct Shared {
     /// The surround movement's clock, as the bits of an f32.
     clock: AtomicU32,
     heard: Mutex<Heard>,
+    /// Microseconds from now until the sound the device takes now is heard.
+    late: AtomicU32,
     broken: AtomicBool,
     energy: Energy,
 }
 
 struct Heard {
-    last: Box<[f32; FFT]>,
-    at: usize,
+    last: Vec<f32>,
+    /// Frames so far. The newest BACK of them are in `last`.
+    at: u64,
+    /// Frame `from` is heard at the moment `when`.
+    from: u64,
+    when: Instant,
 }
 
 /// The way in for decoded sound. Cheap to clone and send to a decoder thread.
@@ -123,7 +131,8 @@ impl Output {
             eq: Mutex::new(None),
             surround: Mutex::new(None),
             clock: AtomicU32::new(0),
-            heard: Mutex::new(Heard { last: Box::new([0.0; FFT]), at: 0 }),
+            heard: Mutex::new(Heard { last: vec![0.0; BACK], at: BACK as u64, from: BACK as u64, when: Instant::now() }),
+            late: AtomicU32::new(0),
             broken: AtomicBool::new(false),
             energy: Energy::default(),
         });
@@ -169,7 +178,11 @@ impl Output {
         dsp.set_surround(around);
         dsp.start_at(self.shared.volume.load(Relaxed));
         let config = cpal::StreamConfig { channels: 2, sample_rate: RATE, buffer_size: cpal::BufferSize::Default };
-        let stream = d.build_output_stream(config, move |out: &mut [f32], _| fill(&s, &mut dsp, out), move |_| e.broken.store(true, Relaxed), None).map_err(|_| "The sound device couldn't be opened.")?;
+        let stream = d.build_output_stream(config, move |out: &mut [f32], info| {
+            let t = info.timestamp();
+            s.late.store(t.playback.saturating_duration_since(t.callback).as_micros().min(600_000) as u32, Relaxed);
+            fill(&s, &mut dsp, out)
+        }, move |_| e.broken.store(true, Relaxed), None).map_err(|_| "The sound device couldn't be opened.")?;
         stream.play().map_err(|_| "The sound device couldn't be started.")?;
         self.stream = Some(stream);
         self.device = Some(id);
@@ -268,16 +281,24 @@ impl Output {
         self.shared.broken.load(Relaxed)
     }
 
-    /// The newest sound, oldest sample first.
+    /// The sound that is heard now in the middle, oldest sample first.
     pub fn heard(&self, out: &mut [f32; FFT]) {
+        self.heard_at(Instant::now(), out);
+    }
+    fn heard_at(&self, now: Instant, out: &mut [f32; FFT]) {
         let h = self.shared.heard.lock().unwrap();
-        let (new, old) = h.last.split_at(h.at);
-        out[..old.len()].copy_from_slice(old);
-        out[old.len()..].copy_from_slice(new);
+        let secs = now.saturating_duration_since(h.when).as_secs_f64() - h.when.saturating_duration_since(now).as_secs_f64();
+        let middle = h.from as i64 + (secs * RATE as f64) as i64;
+        // The device may not have taken what comes after it yet; then the newest there is.
+        let end = (middle + FFT as i64 / 2).clamp(h.at as i64 - (BACK - FFT) as i64, h.at as i64) as usize;
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = h.last[(end - FFT + i) % BACK];
+        }
     }
 }
 
 fn fill(s: &Shared, dsp: &mut Dsp, out: &mut [f32]) {
+    let now = Instant::now();
     if let Some(eq) = s.eq.try_lock().ok().and_then(|mut e| e.take()) {
         dsp.set_equalizer(&eq);
     }
@@ -311,11 +332,15 @@ fn fill(s: &Shared, dsp: &mut Dsp, out: &mut [f32]) {
         out.fill(0.0);
     }
     match s.heard.try_lock() {
-        Ok(mut h) => dsp.process(out, |x| {
-            let at = h.at;
-            h.last[at] = x;
-            h.at = (at + 1) % FFT;
-        }),
+        Ok(mut h) => {
+            // The limiter holds the sound back a little more.
+            (h.from, h.when) = (h.at, now + Duration::from_micros(s.late.load(Relaxed) as u64) + Duration::from_secs_f64(dsp.delay() as f64 / RATE as f64));
+            dsp.process(out, |x| {
+                let at = h.at as usize % BACK;
+                h.last[at] = x;
+                h.at += 1;
+            })
+        }
         Err(_) => dsp.process(out, |_| {}),
     }
 }
@@ -498,6 +523,41 @@ mod tests {
         f.push(b, &[0.5; 8]);
         fill(&o.shared, &mut d, out);
         assert_eq!(out, [0.0; 12]);
+    }
+
+    /// The visualizers must see what is heard at this moment, not what the device has taken for later.
+    #[test]
+    fn what_is_shown_is_what_is_heard_now() {
+        let o = Output::new();
+        let f = o.feed();
+        let turn = o.start(60.0);
+        // Every frame carries its own number.
+        let all: Vec<f32> = (0..20_000).flat_map(|i| [i as f32 / 20_000.0; 2]).collect();
+        assert!(f.push(turn, &all));
+        let (mut d, mut out, mut seen) = (Dsp::new(RATE), [0.0; 882], [0.0; FFT]);
+        for late in [30u32, 200] {
+            o.shared.late.store(late * 1000, Relaxed);
+            (0..20).for_each(|_| fill(&o.shared, &mut d, &mut out));
+            // The first frame of the last piece is heard `late` after the device took it.
+            let first = o.shared.played.load(Relaxed) as f32 - 441.0;
+            let taken = o.shared.heard.lock().unwrap().when;
+            for ms in [0i64, 8, -25, -100] {
+                if ms < 0 && late == 30 && ms < -40 {
+                    continue;
+                }
+                let now = if ms < 0 { taken - Duration::from_millis(-ms as u64) } else { taken + Duration::from_millis(ms as u64) };
+                o.heard_at(now, &mut seen);
+                let (want, got) = (first + ms as f32 * 44.1, seen[FFT / 2] * 20_000.0);
+                // Without what comes after it, the middle is as near as the device lets it be.
+                let newest = first + 441.0 - FFT as f32 / 2.0;
+                assert!((got - want.min(newest)).abs() < 3.0, "{late} ms late, {ms} ms on: frame {got}, not {want}");
+            }
+        }
+        // A jump: the old place is heard until the device has played what it took.
+        let when = o.shared.heard.lock().unwrap().when;
+        o.start(5.0);
+        o.heard_at(when, &mut seen);
+        assert!(seen[FFT / 2] > 0.0);
     }
 
     #[test]
