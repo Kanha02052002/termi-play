@@ -137,6 +137,11 @@ impl Engine {
         self.out.set_surround(s);
     }
 
+    /// Get the speakers ready for the tones of the hearing test.
+    pub fn test(&mut self) -> Result<(), String> {
+        self.out.open(&self.eq, &self.around)
+    }
+
     /// Play this song as soon as it is ready. The playing song carries on until then.
     pub fn start(&mut self, t: Track, at: f64) {
         self.wanted = Some((t.clone(), at));
@@ -359,7 +364,11 @@ impl Engine {
         }
         // Follow a change of headphones or speakers.
         let wait = if self.out.broken() { 300 } else { 2000 };
-        if self.now.is_some() && self.checked.elapsed() > Duration::from_millis(wait) {
+        let desk = self.out.desk();
+        if self.out.broken() {
+            desk.lose();
+        }
+        if (self.now.is_some() || desk.on()) && self.checked.elapsed() > Duration::from_millis(wait) {
             self.checked = Instant::now();
             if self.asked.is_none() {
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -370,6 +379,9 @@ impl Engine {
         match self.asked.as_ref().map(|a| a.try_recv()) {
             Some(Ok(id)) => {
                 self.asked = None;
+                if self.out.elsewhere(id.as_ref()) {
+                    desk.lose();
+                }
                 if self.now.is_some() && self.out.elsewhere(id.as_ref()) {
                     let _ = self.out.open(&self.eq, &self.around);
                 }

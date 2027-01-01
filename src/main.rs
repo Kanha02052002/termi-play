@@ -5,6 +5,7 @@ mod dsp;
 mod engine;
 mod explore;
 mod history;
+mod hearing;
 mod limiter;
 mod link;
 mod local;
@@ -274,6 +275,8 @@ fn run() -> Result<(), String> {
     }
     std::thread::spawn(browser::sweep);
     main.app.dots = main.pictures.cell.0;
+    main.app.hear.desk = main.engine.out.desk();
+    main.command(Cmd::Hearing);
     let keys = Mutex::new(main.tx.clone());
     main.panel = media::Panel::new(move |p| {
         let _ = keys.lock().unwrap().send(Msg::Press(p));
@@ -700,6 +703,12 @@ impl Main {
                 }
             }),
             Cmd::Surround => self.engine.set_surround(&self.app.set.surround.clone()),
+            Cmd::Hearing => self.engine.out.set_hearing(self.app.set.hearing.curves(audio::RATE)),
+            Cmd::HearingTest => {
+                if let Err(e) = self.engine.test() {
+                    self.app.test_lost(e);
+                }
+            }
             Cmd::SaveLists => self.save_lists(),
             Cmd::Export(p, f) => match export(&p, f) {
                 Ok(to) => self.app.say(format!("Saved as {}", to.display())),

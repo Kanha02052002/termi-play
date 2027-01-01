@@ -4,6 +4,7 @@ use super::paint::{cut, width};
 use super::theme::{self, THEMES};
 use super::vis::{self, BANDS};
 mod pages;
+mod hearing;
 use crate::explore;
 use crate::history::{self, History};
 use crate::link;
@@ -22,6 +23,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 pub use pages::{busy, track_of};
+pub use hearing::{Hear, HearJob};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -146,6 +148,10 @@ pub enum Cmd {
     Dropped(Vec<PathBuf>),
     SaveHistory,
     SaveDownloads,
+    /// The hearing profile changed.
+    Hearing,
+    /// Get the speakers ready for the tones.
+    HearingTest,
 }
 
 #[derive(Clone, Debug)]
@@ -280,6 +286,7 @@ pub enum Mode {
     /// What to do with the open playlist.
     Manage,
     Link(Service),
+    Hearing,
 }
 
 /// What the line at the top asks for when it isn't a search.
@@ -406,6 +413,7 @@ pub enum Job {
     KeepList,
     StopSaving,
     ClearDone,
+    Hearing(HearJob),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -708,6 +716,7 @@ pub struct App {
     pub wave: [f32; crate::dsp::WAVE],
     /// Runs faster the more the music does.
     pub travel: f64,
+    pub hear: Hear,
 }
 
 fn count(n: usize, one: &str) -> String {
@@ -860,6 +869,7 @@ impl App {
             borrowed: false,
             told: false,
             over: false,
+            hear: Hear::default(),
             set,
             library,
         };
@@ -1070,6 +1080,7 @@ impl App {
                 Mode::Reuse => self.reuse_rows(),
                 Mode::Manage => self.manage_rows(),
                 Mode::Link(s) => self.link_rows(s),
+                Mode::Hearing => self.hear_rows(),
             }),
         }
     }
@@ -1308,6 +1319,7 @@ impl App {
         let mut o = vec![Row::Eq(On), Row::Eq(Preset), Row::Blank];
         o.extend((0..10).map(|b| Row::Eq(Band(b))));
         o.push(Row::Blank);
+        o.extend([self.hear_line(), Row::Blank]);
         o.push(Row::Head("ADVANCED".into(), String::new()));
         o.extend([Preamp, Headroom, BandWidth, Width, Balance, Limiter].map(Row::Eq));
         o.push(Row::Blank);
@@ -2650,6 +2662,7 @@ impl App {
                 self.cmds.push(Cmd::Save);
                 (0..3).for_each(|p| self.fix(p));
             }
+            Job::Hearing(j) => self.hear_job(j),
             j => self.page_job(j),
         }
         self.fix(1);
@@ -2712,6 +2725,7 @@ impl App {
 
     /// Text that arrived all at once. It never runs commands: outside the search box it becomes a search.
     pub fn paste(&mut self, s: &str) {
+        self.end_test(true);
         self.hush();
         // A file dropped on the window arrives as its path.
         if let Some(v) = pages::paths(s).filter(|_| !matches!(self.typing, Typing::Line(_)) && !self.small()) {
@@ -2796,6 +2810,7 @@ impl App {
 
     /// A media key works whatever is on screen, even while typing.
     pub fn media_key(&mut self, c: char) {
+        self.end_test(true);
         match c {
             'n' => {
                 self.misses = 0;
@@ -2807,6 +2822,7 @@ impl App {
 
     /// Play or pause for certain, also for a song that is still getting ready.
     pub fn set_playing(&mut self, on: bool) {
+        self.end_test(false);
         if !on {
             // Similar songs that are still looked for don't start the music again.
             self.more = false;
@@ -2829,10 +2845,14 @@ impl App {
     }
 
     pub fn jump(&mut self, at: f64) {
+        self.end_test(true);
         self.seek(at);
     }
 
     pub fn key(&mut self, k: Key) {
+        if self.hear_key(k) {
+            return;
+        }
         if k == Key::Ctrl('c') {
             self.quit = true;
             return;
@@ -3132,6 +3152,9 @@ impl App {
 
     /// A click on something: what, and how far along it from 0 to 1.
     pub fn click(&mut self, act: Act, along: f32) {
+        if self.hear_click(act) {
+            return;
+        }
         let again = self.clicked.1 == Some(act) && self.t - self.clicked.0 < 450.0;
         self.clicked = (self.t, Some(act));
         if !matches!(act, Act::Key(_)) {
@@ -3223,6 +3246,7 @@ impl App {
 
     /// The wheel: volume over the player, otherwise the pane under the pointer.
     pub fn wheel(&mut self, x: usize, y: usize, down: bool) {
+        self.end_test(true);
         if self.small() {
             return;
         }
@@ -3519,6 +3543,9 @@ impl App {
         if self.small() {
             return 0;
         }
+        if self.testing() {
+            return 30;
+        }
         if self.set.effects == "off" {
             return if self.waiting() { 4 } else { 0 };
         }
@@ -3599,6 +3626,7 @@ impl App {
     /// Time passes. `want` is how loud each band is now.
     pub fn advance(&mut self, ms: f64, want: &[f32; BANDS]) {
         self.t += ms;
+        self.hear_tick(ms);
         let (still, seen) = (self.set.effects == "off", self.stage_seen());
         let (part, tempo) = (ms.min(400.0), self.tempo());
         if !still && seen {
@@ -3766,6 +3794,7 @@ const HELP_A: &[(&str, &str)] = &[
     ("E  S", "equalizer, surround sound"),
     ("T", "stop after this song, or a sleep timer"),
     ("s  r", "shuffle, repeat"),
+    ("in E", "hearing profile, for each ear"),
 ];
 const HELP_B: &[(&str, &str)] = &[
     ("QUEUE", ""),
