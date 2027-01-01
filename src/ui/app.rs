@@ -618,6 +618,8 @@ pub struct App {
     pub accounts: [Account; 2],
     /// Width of a cell in dots.
     pub dots: usize,
+    /// How loud the playing song is at each place.
+    pub energy: crate::energy::Steps,
     pub memory: u32,
 
     pub msg: String,
@@ -773,6 +775,7 @@ impl App {
             muted: false,
             accounts: [Account::Out, Account::Out],
             dots: 10,
+            energy: [0; crate::energy::STEPS],
             memory: 0,
             msg: String::new(),
             bad: false,

@@ -9,6 +9,7 @@ use super::pic::{Icon, Pic};
 use super::theme::{Color, HUES, Pen, Role::*, THEMES, Theme};
 use super::vis::{self, Scene};
 use crate::dsp::{BandWidth, MAX_VOLUME};
+use crate::energy;
 use crate::model::{Service, Track, clock};
 use crate::queue::Repeat;
 
@@ -869,17 +870,26 @@ impl Draw<'_> {
         let full = f * w as f32;
         let whole = full as usize;
         self.s.fill(0, y, w, '─', th.pen(Track));
+        let level = |x: usize| if secs > 0 { energy::at(&a.energy, x, w) } else { 0 };
         if let (true, Some(rest)) = (self.s.pics, th.get(Track)) {
             // Drawn in dots, so the line grows evenly instead of cell by cell.
             let played = (full * a.dots as f32).round() as usize;
             for x in 0..w {
                 let n = played.saturating_sub(x * a.dots).min(a.dots);
                 let pen = if n > 0 { th.rainbow(x as f32 / w as f32) } else { th.pen(Track) };
-                self.s.pic(x, y, 1, 1, Pic::Line(n as u8, rest), pen);
+                self.s.pic(x, y, 1, 1, Pic::Line(n as u8, rest, level(x)), pen);
             }
         } else {
+            // Quiet, middle and loud, in light signs for the rest and heavy ones for what was played.
+            let sign = |x: usize, signs: [char; 3]| match level(x) {
+                0 => signs[1],
+                l => signs[(l as usize - 1) * 3 / energy::LEVELS as usize],
+            };
+            for x in whole..w {
+                self.s.fill(x, y, 1, sign(x, ['╌', '─', '═']), th.pen(Track));
+            }
             for x in 0..whole.min(w) {
-                self.s.fill(x, y, 1, '━', th.rainbow(x as f32 / w as f32).bold());
+                self.s.fill(x, y, 1, sign(x, ['╍', '━', '■']), th.rainbow(x as f32 / w as f32).bold());
             }
             if whole < w && full - whole as f32 >= 0.5 {
                 self.s.fill(whole, y, 1, '╸', th.rainbow(f).bold());

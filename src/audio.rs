@@ -1,5 +1,6 @@
 //! The one output device. Both services push sound into a short buffer; the device takes it from there.
 use crate::dsp::{Dsp, Equalizer, FFT};
+use crate::energy::Energy;
 use crate::spatial::Surround;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
@@ -52,6 +53,7 @@ struct Shared {
     clock: AtomicU32,
     heard: Mutex<Heard>,
     broken: AtomicBool,
+    energy: Energy,
 }
 
 struct Heard {
@@ -66,6 +68,7 @@ pub struct Feed(Arc<Shared>);
 impl Feed {
     /// Add left and right samples. Waits while the buffer is full. False when this song is no longer wanted.
     pub fn push(&self, turn: u64, mut sound: &[f32]) -> bool {
+        self.0.energy.add(turn, sound);
         let mut r = self.0.ring.lock().unwrap();
         while !sound.is_empty() {
             let Some(to) = r.of(turn) else { return false };
@@ -81,6 +84,7 @@ impl Feed {
     }
     /// No more sound will come for this song.
     pub fn end(&self, turn: u64) {
+        self.0.energy.end(turn);
         let mut r = self.0.ring.lock().unwrap();
         if r.turn == turn {
             r.ended = true;
@@ -111,12 +115,18 @@ impl Output {
             clock: AtomicU32::new(0),
             heard: Mutex::new(Heard { last: Box::new([0.0; FFT]), at: 0 }),
             broken: AtomicBool::new(false),
+            energy: Energy::default(),
         });
         Output { shared, stream: None, device: None }
     }
 
     pub fn feed(&self) -> Feed {
         Feed(self.shared.clone())
+    }
+
+    /// How loud the songs are at each place.
+    pub fn energy(&self) -> Energy {
+        self.shared.energy.clone()
     }
 
     fn default_device() -> Option<(cpal::Device, String)> {

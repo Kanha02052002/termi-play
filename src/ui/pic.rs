@@ -1,5 +1,6 @@
 //! Icons, service logos and song covers, drawn as small pictures (sixel) in the grid.
 use super::theme::{Pen, Rgb};
+use crate::energy::LEVELS;
 use crate::model::Service;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -35,8 +36,8 @@ pub enum Pic {
     Mark,
     /// Cover number, the cover it replaces (0 for none), and how far the change is, 0 to 24.
     Cover(u32, u32, u8),
-    /// One cell of the song's progress: how many dots are played, and the colour of the rest.
-    Line(u8, Rgb),
+    /// One cell of the song's progress: how many dots are played, the colour of the rest, and how loud the song is there (0 when unknown).
+    Line(u8, Rgb, u8),
     /// One cell of the volume wedge: which cell of how many, how many dots are on, and the colour of the rest.
     Wedge(u8, u8, u8, Rgb),
 }
@@ -97,6 +98,16 @@ pub fn mark(x: f32, y: f32) -> Option<Rgb> {
     }
     let bar = |left: f32, half: f32| x * 16.0 >= left && x * 16.0 < left + 3.0 && (y * 16.0 - 8.0).abs() < half;
     Some(if bar(3.0, 6.0) || bar(7.0, 4.0) || bar(11.0, 2.0) { [16, 19, 28] } else { [255, 193, 69] })
+}
+
+/// Dots of the progress line from top to bottom, for the played part and for the rest, in a row `h` dots high. Level 0 is a place nobody knows yet.
+fn weight(level: u8, h: usize) -> (usize, usize) {
+    let Some(l) = level.checked_sub(1).map(|l| l.min(LEVELS - 1) as usize) else { return ((h / 5).max(3), (h / 14).max(1)) };
+    // As even or odd as the row, so that all parts have the same middle.
+    let dots = |part: usize| { let t = (h * part / 100).max(1); t + (h - t) % 2 };
+    let rest = dots([10, 10, 20, 20, 30, 30, 40, 40][l]);
+    // The played part is always the thicker one: in grey themes the colour alone wouldn't tell them apart.
+    (dots([20, 20, 30, 30, 40, 40, 50, 60][l]).max(rest + 2), rest)
 }
 
 /// A drawn sign as n by n dots of red, green, blue and cover, for pictures outside the terminal.
@@ -221,7 +232,7 @@ impl Pictures {
         let s: Rc<str> = self.draw(p, w * self.cell.0, self.cell.1 * rows, row * self.cell.1, self.cell.1, pen.fg.unwrap_or([255; 3]), bg).into();
         o.push_str(&s);
         // Steps of a change are seen once; keeping them would only use memory.
-        let passing = matches!(p, Pic::Cover(_, _, k) if k < 24) || matches!(p, Pic::Line(n, _) | Pic::Wedge(_, _, n, _) if n > 0 && (n as usize) < self.cell.0);
+        let passing = matches!(p, Pic::Cover(_, _, k) if k < 24) || matches!(p, Pic::Line(n, ..) | Pic::Wedge(_, _, n, _) if n > 0 && (n as usize) < self.cell.0);
         if !passing {
             self.held += s.len();
             if self.held > 400_000 {
@@ -251,13 +262,15 @@ impl Pictures {
             }
             return encode(&dots, w, h, 48);
         }
-        if let Pic::Line(n, rest) = p {
-            let (thick, thin) = ((h / 5).max(3), (h / 14).max(1));
+        if let Pic::Line(n, rest, level) = p {
+            let (thick, thin) = weight(level, h);
+            // Quiet parts are a little darker.
+            let k = if level == 0 { 1.0 } else { 0.7 + 0.3 * level as f32 / LEVELS as f32 };
             for y in 0..h {
                 let near = |t: usize| (h - t) / 2 <= y && y < (h - t) / 2 + t;
                 for x in 0..w {
                     let (on, c) = if x < n as usize { (near(thick), fg) } else { (near(thin), rest) };
-                    dots[y * w + x] = on.then(|| c.map(|v| v as f32));
+                    dots[y * w + x] = on.then(|| [0, 1, 2].map(|m| c[m] as f32 * k + bg[m] as f32 * (1.0 - k)));
                 }
             }
             return encode(&dots, w, h, 4);
@@ -514,6 +527,16 @@ mod cover_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_line_grows_with_loudness_and_shows_what_was_played() {
+        for h in 8..=64 {
+            let all: Vec<_> = (1..=LEVELS).map(|l| weight(l, h)).collect();
+            assert!(all.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 <= w[1].1), "{h}: {all:?}");
+            assert!(all.iter().all(|(a, b)| a > b && *a <= h && (h - a) % 2 == 0 && (h - b) % 2 == 0), "{h}: {all:?}");
+        }
+        assert_eq!((weight(0, 20), weight(1, 20), weight(LEVELS, 20)), ((4, 1), (4, 2), (12, 8)));
+    }
 
     #[test]
     fn a_cover_is_square_on_the_screen() {

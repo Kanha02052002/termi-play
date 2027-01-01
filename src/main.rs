@@ -2,6 +2,7 @@
 mod audio;
 mod browser;
 mod dsp;
+mod energy;
 mod engine;
 mod explore;
 mod history;
@@ -263,6 +264,7 @@ fn run() -> Result<(), String> {
         stopped: Arc::default(),
         scan: Arc::default(),
     };
+    main.engine.out.energy().load();
     if !youtube::has_tool() {
         main.app.warn(youtube::MISSING);
     }
@@ -287,6 +289,7 @@ fn run() -> Result<(), String> {
     main.hello();
     main.forever(rx);
     main.save_session(true);
+    main.engine.out.energy().save();
     Ok(())
 }
 
@@ -561,6 +564,7 @@ impl Main {
                 drawn = now;
                 if w >= 4 && h >= 4 {
                     self.app.resize(w, h);
+                    self.app.energy = self.engine.out.energy().steps(self.app.now());
                     let s = ui::draw::draw(&self.app, self.pics);
                     pace.step("drawing");
                     let mut bytes = painter.paint(&s, &mut self.pictures).to_string();
@@ -654,6 +658,8 @@ impl Main {
                 News::Started(t) => {
                     self.app.hear(Event::Started(t));
                     self.app.borrow(self.engine.borrowed());
+                    let e = self.engine.out.energy();
+                    self.aside(move |_| e.save());
                     continue;
                 }
                 News::Failed(t, e, gone) => Event::Failed(t, e, gone),
