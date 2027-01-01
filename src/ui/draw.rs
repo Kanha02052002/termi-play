@@ -304,7 +304,7 @@ impl Draw<'_> {
     fn scene(&mut self, x: usize, y: usize, w: usize, h: usize, bg: Color) {
         let a = self.a;
         let now = a.now();
-        let hits: Vec<(u8, f32)> = a.hits.iter().map(|h| (h.0, (a.vt - h.1) as f32)).collect();
+        let hits: Vec<(u8, f32, f32)> = a.hits.iter().map(|h| (h.0, (a.vt - h.1) as f32, h.2)).collect();
         let scene = Scene {
             parts: a.parts,
             hits: &hits,

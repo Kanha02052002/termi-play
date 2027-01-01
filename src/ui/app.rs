@@ -658,8 +658,8 @@ pub struct App {
     pub past: VecDeque<[f32; BANDS]>,
     pub past_at: f64,
     pub parts: Parts,
-    /// Drum hits of the last seconds: which drum (0 kick, 1 snare, 2 hi-hat) and when, newest first.
-    pub hits: VecDeque<(u8, f64)>,
+    /// Drum hits of the last seconds: which drum (0 kick, 1 snare, 2 hi-hat), when, and how strong, newest first.
+    pub hits: VecDeque<(u8, f64, f32)>,
     /// The outline of the sound.
     pub wave: [f32; crate::dsp::WAVE],
     /// Runs faster the more the music does.
@@ -3217,6 +3217,10 @@ impl App {
         let sounding = self.sounding();
         if sounding {
             self.hits.retain(|h| self.vt - h.1 < 6000.0);
+        } else {
+            // What was hit before the pause still runs out, and the picture of the last seconds fades.
+            self.hits.iter_mut().for_each(|h| h.1 -= ms as f64);
+            self.past.iter_mut().flatten().for_each(|v| *v *= 1.0 - k * 4.0);
         }
         for i in 0..BANDS {
             let (b, want) = (self.band[i], if sounding { want[i] } else { 0.0 });
@@ -3232,12 +3236,16 @@ impl App {
         }
         for c in 0..2 {
             let f = c as f32;
-            let goal = vis::sample(&self.band, 0.05 + f * 0.04) * 0.5 + vis::sample(&self.band, 0.4 - f * 0.12) * 0.6;
+            // Bass moves the left needle more, treble the right one.
+            let goal = self.parts.mid * 0.6 + self.parts.low * (0.55 - f * 0.4) + self.parts.high * (0.15 + f * 0.6);
             self.swing[c] += ((goal - self.vu[c]) * 190.0 - self.swing[c] * 21.0) * k;
             self.vu[c] = (self.vu[c] + self.swing[c] * k).max(0.0);
         }
         if !self.sounding() && self.loud() < 0.015 {
             (self.band, self.peak, self.vu, self.swing) = ([0.0; BANDS], [0.0; BANDS], [0.0; 2], [0.0; 2]);
+            self.parts = Parts::default();
+            self.hits.clear();
+            self.past.clear();
         }
     }
 
@@ -3245,11 +3253,11 @@ impl App {
     pub fn beat(&mut self, parts: Parts, hit: [bool; 3], ms: f64) {
         self.parts = parts;
         for (i, _) in hit.iter().enumerate().filter(|h| *h.1) {
-            self.hits.push_front((i as u8, self.vt));
+            self.hits.push_front((i as u8, self.vt, [parts.kick, parts.snare, parts.hat][i]));
         }
         self.hits.truncate(48);
         if self.sounding() {
-            self.travel += ms.min(200.0) * self.tempo() * (0.35 + 0.5 * parts.voice as f64 + 1.9 * (parts.kick as f64).powi(2));
+            self.travel += ms.min(200.0) * self.tempo() * parts.speed() as f64;
         }
     }
 

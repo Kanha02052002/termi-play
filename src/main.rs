@@ -452,6 +452,9 @@ impl Main {
             } else {
                 want = [0.0; ui::vis::BANDS];
             }
+            if let Some(t) = self.app.now() {
+                beats.song(&t.id);
+            }
             let (parts, hit) = beats.step(&want, ms as f32);
             beats.stretch(&mut want);
             self.app.beat(parts, hit, ms);
