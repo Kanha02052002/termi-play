@@ -85,8 +85,8 @@ pub struct Session {
     pub repeat: Repeat,
     /// False in a session from before lists started again by themselves.
     pub looped: bool,
-    /// The round of work or the break that was under way.
-    pub focus: Option<crate::focus::Run>,
+    /// The queue of the work, when something chosen in a break plays on.
+    pub work: Option<Box<Session>>,
 }
 
 /// A file was damaged and has been put aside.

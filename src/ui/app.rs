@@ -707,6 +707,8 @@ pub struct App {
     pub carry: Option<Carry>,
     /// Seconds since 1970, told by the main loop.
     pub clock: u64,
+    /// Milliseconds since that second began.
+    pub second: f64,
     pub cmds: Vec<Cmd>,
 
     // ---- motion ----
@@ -853,6 +855,7 @@ impl App {
             scanning: None,
             carry: None,
             clock: 0,
+            second: 0.0,
             cmds: Vec::new(),
             t: 0.0,
             vt: 0.0,
@@ -923,7 +926,7 @@ impl App {
             Arc::make_mut(&mut c.list).from = crate::queue::SIMILAR.into();
         }
         self.queue.restore(s.added, context, s.now);
-        self.rounds.run = s.focus.filter(|r| r.holds(self.clock));
+        self.focus_restore(s.work);
         if let Some(t) = self.now().cloned() {
             // A song that was all but over starts again.
             self.at = if t.secs > 0 && s.at > t.secs as f64 - 5.0 { 0.0 } else { s.at.max(0.0) };
@@ -937,7 +940,7 @@ impl App {
     }
 
     pub fn session(&self) -> Session {
-        self.own_session()
+        self.focus_session()
     }
 
     pub fn now(&self) -> Option<&Track> {
@@ -1749,7 +1752,7 @@ impl App {
             self.start_all = None;
         }
         self.whole = None;
-        self.pending = Some(Pending { track: track.clone(), pick, at, hold: false, since: self.t, auto });
+        self.pending = Some(Pending { track: track.clone(), pick, at, hold: auto && self.focus_holds(), since: self.t, auto });
         self.cmds.push(Cmd::Start(track, at));
     }
 
@@ -1889,7 +1892,7 @@ impl App {
         }
         self.muted = false;
         self.set.volume = v;
-        self.cmds.push(Cmd::Volume(v));
+        self.send_volume();
         if was <= 100 && v > 100 {
             self.say("Louder than 100%. Loud songs may distort.");
         }
@@ -2865,6 +2868,7 @@ impl App {
         if !on {
             // Similar songs that are still looked for don't start the music again.
             self.more = false;
+            self.focus_stopped();
         }
         if let Some(p) = &mut self.pending {
             p.hold = !on;
@@ -2904,7 +2908,7 @@ impl App {
             return;
         }
         // The second enter of two, on a row that wasn't there for the first. What the first one did stays told.
-        if k == Key::Enter && self.focus == 1 && self.settling() {
+        if k == Key::Enter && (self.focus == 1 && self.settling() || self.focus_twice()) {
             return;
         }
         let asked = self.ask == Some(k);
@@ -3087,7 +3091,7 @@ impl App {
             Key::Char('=') => self.volume(self.set.volume as i32 + 5),
             Key::Char('m') => {
                 self.muted = !self.muted;
-                self.cmds.push(Cmd::Volume(if self.muted { 0 } else { self.set.volume }));
+                self.send_volume();
                 let m = if self.muted { "Muted. Press m for sound.".into() } else { format!("Volume {}%.", self.set.volume) };
                 self.say(m);
             }
@@ -3613,7 +3617,6 @@ impl App {
         let secs = self.now().map_or(0, |t| t.secs).max(1);
         let line = if self.sounding() { ((self.w * self.dots) as u32).div_ceil(secs).clamp(1, 30) } else { 0 };
         let line = if self.breathing() { line.max(15) } else { line };
-        let line = if line > 0 && self.rounds.run.is_some() { line.max(4) } else { line };
         if self.pending.is_some() || self.waiting() { line.max(12) } else { line }
     }
 

@@ -17,7 +17,8 @@ impl Draw<'_> {
         let open = Act::Key(Key::Char('N'));
         let time = format!("{time:>6}");
         if self.a.trio() {
-            let x = self.zones().1 + MID - 4;
+            // Two cells or more before the volume. Words as buttons are wider, and only rounds of 100 minutes need the sixth cell.
+            let x = self.zones().1 + if self.s.pics { MID - 6 } else if self.a.focus_long() { MID - 4 } else { MID - 5 };
             self.s.text(x, top, 6, &format!("{word:>6}"), dim);
             self.s.text(x, top + 1, 6, &time, lit);
             (0..2).for_each(|i| self.s.hit(x, top + i, 6, open));

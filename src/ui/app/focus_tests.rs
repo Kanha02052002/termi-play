@@ -25,6 +25,9 @@ struct Fake {
     broken: Vec<&'static str>,
     /// Nothing gets ready.
     slow: bool,
+    /// Nothing is there to hear, and whether the volume was up all the same.
+    silent: bool,
+    echo: bool,
 }
 
 struct Desk {
@@ -65,16 +68,20 @@ impl Desk {
                         if self.p.broken.contains(&&*t.id) {
                             self.a.hear(Event::Failed(t, "It is gone.".into(), true));
                         } else if !self.p.slow {
-                            self.p.paused = false;
+                            (self.p.paused, self.p.silent) = (false, false);
                             self.a.hear(Event::Started(t));
                         }
                     }
-                    Cmd::Pause(p) => self.p.paused = p,
+                    Cmd::Pause(p) => (self.p.paused, self.p.silent) = (p, p),
                     Cmd::Volume(v) => {
+                        self.p.echo |= self.p.silent && v > 0;
                         self.p.volume = Some(v);
                         self.p.heard.push(v);
                     }
-                    Cmd::Stop => self.p.stops += 1,
+                    Cmd::Stop => {
+                        self.p.stops += 1;
+                        self.p.silent = true;
+                    }
                     _ => {}
                 }
             }
@@ -97,6 +104,7 @@ impl Desk {
     }
 
     fn press(&mut self, text: &str) {
+        self.pass(0.6);
         self.a.key(Key::Char('N'));
         let at = self.a.rows(1).iter().position(|r| matches!(r, Row::Do(_, t, _) if t.starts_with(text))).unwrap_or_else(|| panic!("no row {text}"));
         self.a.sel[1] = at;
@@ -104,6 +112,27 @@ impl Desk {
         if self.a.mode == Mode::Focus {
             self.a.key(Key::Esc);
         }
+        self.answer();
+    }
+
+    /// In a break that has begun.
+    fn resting(list: bool) -> Desk {
+        let mut d = Desk::new();
+        if list {
+            d.calm(3);
+        }
+        d.press("Start");
+        d.clock(25 * MIN);
+        d.pass(5.0);
+        assert_eq!((d.phase(), d.a.sounding()), (Some(Phase::Rest), list));
+        d
+    }
+
+    /// A list of the user's choice plays.
+    fn choose(&mut self, of: &str) {
+        let l = Arc::new(List { from: of.into(), name: format!("Mine {of}"), tracks: songs(of, 5) });
+        let pick = self.a.queue.pick_in_list(&l, 1).unwrap();
+        self.a.play(pick);
         self.answer();
     }
 
@@ -136,11 +165,10 @@ fn a_silent_break_fades_down_and_the_same_song_goes_on() {
     d.pass(3.0);
     assert!(d.p.paused && !d.a.sounding());
     assert!(d.p.heard.windows(2).rev().skip(1).all(|w| w[1] <= w[0]), "{:?}", d.p.heard);
-    // The user's volume is there for whoever presses play.
-    assert_eq!((d.p.volume, d.a.set.volume), (Some(100), 100));
-    d.clock(5 * MIN);
+    // Silent until something plays, whatever the echo does.
+    assert_eq!((d.p.volume, d.a.set.volume), (Some(0), 100));
     d.p.heard.clear();
-    assert!(!d.a.sounding());
+    d.clock(5 * MIN);
     d.pass(0.2);
     assert!(d.a.sounding() && !d.p.paused);
     d.pass(3.0);
@@ -157,7 +185,9 @@ fn a_break_playlist_leaves_the_queue_alone() {
     d.press("Start");
     d.clock(25 * MIN);
     d.pass(5.0);
-    assert_eq!((d.now().as_str(), d.p.stops, d.p.volume), ("calm0", 1, Some(100)));
+    assert_eq!((d.now().as_str(), d.p.stops), ("calm0", 1));
+    d.pass(2.0);
+    assert_eq!(d.p.volume, Some(100));
     assert!(d.a.sounding());
     // Closing the program now keeps the queue of the work.
     let s = d.a.session();
@@ -253,7 +283,11 @@ fn pausing_in_the_break_is_heeded_too() {
     d.pass(1.0);
     d.a.key(Key::Char(' '));
     d.pass(1.0);
-    assert_eq!((d.a.sounding(), d.p.volume), (false, Some(100)));
+    assert!(!d.a.sounding());
+    d.a.key(Key::Char(' '));
+    d.pass(3.0);
+    assert_eq!((d.a.sounding(), d.p.volume), (true, Some(100)));
+    d.a.key(Key::Char(' '));
     d.clock(5 * MIN);
     d.pass(5.0);
     assert!(!d.a.sounding());
@@ -351,11 +385,14 @@ fn a_restart_goes_on_with_the_time_but_plays_nothing() {
     d.press("Start");
     d.clock(25 * MIN);
     d.pass(5.0);
-    let kept = serde_json::to_string(&d.a.session()).unwrap();
+    let (kept, run) = (serde_json::to_string(&d.a.session()).unwrap(), d.a.focus_now().unwrap());
     let again = |later: u64| {
         let mut a = App::new(Settings::default(), Library::default(), 7);
         a.clock = T + later;
         a.restore(serde_json::from_str(&kept).unwrap());
+        if run.holds(a.clock) {
+            a.focus_go_on(run);
+        }
         Desk { a, p: Fake::default() }
     };
     let mut n = again(27 * MIN);
@@ -365,7 +402,7 @@ fn a_restart_goes_on_with_the_time_but_plays_nothing() {
     assert!(n.phase() == Some(Phase::Work) && n.p.starts.is_empty());
     assert!(again(40 * MIN).phase().is_none());
     // A session from before there was a focus timer.
-    assert!(serde_json::from_str::<Session>("{}").unwrap().focus.is_none());
+    assert!(serde_json::from_str::<Session>("{}").unwrap().work.is_none());
 }
 
 #[test]
@@ -453,8 +490,10 @@ fn a_changed_volume_holds_through_a_fade() {
     d.pass(2.0);
     d.a.key(Key::Char('-'));
     d.pass(3.0);
-    assert_eq!((d.p.volume, d.a.set.volume), (Some(95), 95));
-    assert!(d.p.paused && d.p.heard.iter().any(|v| *v < 30));
+    assert!(d.p.paused && d.a.set.volume == 95 && d.p.volume == Some(0));
+    d.a.key(Key::Char(' '));
+    d.pass(3.0);
+    assert_eq!(d.p.volume, Some(95));
 }
 
 #[test]
@@ -527,4 +566,273 @@ fn show_the_timer() {
     let from = std::time::Instant::now();
     (0..100_000).for_each(|_| d.a.focus_tick());
     println!("a look at the timer: {:?}; it holds {} bytes", from.elapsed() / 100_000, std::mem::size_of::<Rounds>() + std::mem::size_of::<Aside>());
+}
+
+// ---- after the review ----
+
+#[test]
+fn waking_the_pc_after_a_break_starts_no_music() {
+    for list in [false, true] {
+        for late in [6, 15, 29] {
+            let mut d = Desk::resting(list);
+            d.clock(late * MIN);
+            d.pass(20.0);
+            assert_eq!(d.phase(), Some(Phase::Work));
+            assert!(!d.a.sounding() && d.now() == "own2" && d.a.at == 77.0, "{list} {late}");
+            assert!(d.a.msg.contains("space"), "{}", d.a.msg);
+            d.a.key(Key::Char(' '));
+            d.pass(3.0);
+            assert!(d.a.sounding() && d.p.volume == Some(100) && d.now() == "own2");
+        }
+    }
+}
+
+#[test]
+fn a_pause_from_outside_in_a_silent_break_is_heeded() {
+    let mut d = Desk::resting(false);
+    d.a.set_playing(false);
+    d.clock(5 * MIN);
+    d.pass(5.0);
+    assert!(!d.a.sounding() && d.phase() == Some(Phase::Work));
+    // And while a song gets ready.
+    let mut d = Desk::new();
+    d.press("Start");
+    d.p.slow = true;
+    d.a.key(Key::Char('n'));
+    d.clock(25 * MIN);
+    d.pass(5.0);
+    d.a.set_playing(false);
+    d.clock(5 * MIN);
+    d.pass(5.0);
+    assert!(d.a.pending.as_ref().is_some_and(|p| p.hold));
+}
+
+#[test]
+fn turning_the_timer_off_in_a_silent_break_starts_nothing() {
+    let mut d = Desk::resting(false);
+    d.press("Turn the timer off");
+    d.pass(5.0);
+    assert!(!d.a.sounding() && d.phase().is_none());
+    assert!(d.a.msg.contains("space"), "{}", d.a.msg);
+}
+
+#[test]
+fn the_volume_never_jumps_in_a_fade() {
+    let mut d = Desk::new();
+    d.press("Start");
+    d.press("Take the break");
+    d.pass(3.0);
+    assert!(d.a.sounding() && d.p.volume.unwrap() < 40);
+    let even = |d: &mut Desk, what: &str, f: &dyn Fn(&mut App)| {
+        let was = d.p.volume.unwrap() as i32;
+        d.p.heard.clear();
+        f(&mut d.a);
+        d.pass(0.1);
+        assert!(d.p.heard.iter().all(|v| (*v as i32 - was).abs() <= 12), "{what}: from {was} to {:?}", d.p.heard);
+    };
+    even(&mut d, "quieter", &|a| a.key(Key::Char('-')));
+    even(&mut d, "wheel", &|a| a.wheel(5, a.player_top() + 1, false));
+    let level = d.p.volume.unwrap();
+    d.a.key(Key::Char('m'));
+    d.answer();
+    assert_eq!(d.p.volume, Some(0));
+    d.p.heard.clear();
+    d.a.key(Key::Char('m'));
+    d.answer();
+    assert_eq!(d.p.heard, [level], "sound again, as far down as it was");
+    even(&mut d, "back to work", &|a| a.focus_job(FocusJob::Skip));
+    even(&mut d, "a break again", &|a| a.focus_job(FocusJob::Skip));
+    even(&mut d, "back again", &|a| a.focus_job(FocusJob::Skip));
+    d.pass(5.0);
+    assert!(d.a.sounding() && d.p.volume == Some(d.a.set.volume));
+}
+
+#[test]
+fn no_echo_comes_back_after_the_fade() {
+    let d = Desk::resting(false);
+    assert!(!d.p.echo && d.p.volume == Some(0));
+    let mut d = Desk::new();
+    d.calm(2);
+    d.press("Start");
+    d.p.slow = true;
+    d.clock(25 * MIN);
+    d.pass(6.0);
+    assert!(d.p.stops == 1 && !d.p.echo && d.p.volume == Some(0));
+    // It comes up with the next sound.
+    d.p.slow = false;
+    d.a.cmds.push(Cmd::Start(d.a.pending.as_ref().unwrap().track.clone(), 0.0));
+    d.pass(3.0);
+    assert!(d.a.sounding() && d.p.volume == Some(100) && !d.p.echo);
+    d.clock(5 * MIN);
+    d.pass(8.0);
+    assert!(d.now() == "own2" && d.p.volume == Some(100) && !d.p.echo);
+}
+
+#[test]
+fn what_is_chosen_in_a_break_plays_on() {
+    let mut d = Desk::resting(true);
+    d.choose("mine");
+    d.a.key(Key::Char('s'));
+    let rest = d.queue();
+    d.clock(5 * MIN);
+    assert!(d.a.msg.contains("Back to your work queue"), "{}", d.a.msg);
+    d.pass(6.0);
+    assert_eq!((d.phase(), d.now().as_str(), d.a.sounding()), (Some(Phase::Work), "mine1", true));
+    assert!(d.a.queue.shuffle && d.queue() == rest && d.p.volume == Some(100));
+    // The next break has its playlist as ever, and brings this list back.
+    d.clock(25 * MIN);
+    d.pass(6.0);
+    assert!(d.now().starts_with("calm"), "{}", d.now());
+    d.clock(5 * MIN);
+    d.pass(6.0);
+    assert_eq!((d.now().as_str(), d.a.queue.shuffle), ("mine1", true));
+    d.press("Back to your work queue");
+    d.pass(6.0);
+    assert_eq!((d.now().as_str(), d.a.at, d.a.sounding(), d.a.queue.shuffle), ("own2", 77.0, true, false));
+    assert_eq!(d.queue()[0], "added");
+}
+
+#[test]
+fn a_song_chosen_in_a_break_is_not_lost() {
+    // One song plays when the break ends: it comes next.
+    let mut d = Desk::resting(true);
+    let pick = d.a.queue.pick_single(&song("one"));
+    d.a.play(pick);
+    d.answer();
+    d.clock(5 * MIN);
+    d.pass(6.0);
+    assert!(d.now() == "own2" && d.queue()[..2] == ["one", "added"], "{} {:?}", d.now(), d.queue());
+    // A list that was only just chosen and is still getting ready.
+    let mut d = Desk::resting(true);
+    d.p.slow = true;
+    d.choose("mine");
+    d.clock(5 * MIN);
+    d.pass(6.0);
+    assert!(d.a.pending.as_ref().is_some_and(|p| &*p.track.id == "mine1" && !p.hold));
+}
+
+#[test]
+fn shuffle_chosen_in_a_break_stays_with_its_playlist() {
+    let mut d = Desk::resting(true);
+    d.a.key(Key::Char('s'));
+    d.clock(5 * MIN);
+    d.pass(6.0);
+    assert!(d.now() == "own2" && !d.a.queue.shuffle);
+    d.clock(25 * MIN);
+    d.pass(6.0);
+    assert!(d.now().starts_with("calm") && d.a.queue.shuffle);
+}
+
+#[test]
+fn a_double_press_counts_once() {
+    let mut d = Desk::new();
+    d.press("Start");
+    d.pass(1.0);
+    d.a.key(Key::Char('N'));
+    d.a.sel[1] = d.a.rows(1).iter().position(|r| matches!(r, Row::Do(Job::Focus(FocusJob::Skip), ..))).unwrap();
+    d.a.key(Key::Enter);
+    d.pass(0.2);
+    d.a.key(Key::Enter);
+    assert_eq!(d.phase(), Some(Phase::Rest));
+    // The page closes, and the enter doesn't reach the row below it, in any pane.
+    for pane in ['1', '2'] {
+        let mut d = Desk::new();
+        d.a.key(Key::Char(pane));
+        d.a.sel[0] = d.a.rows(0).iter().position(|r| matches!(r, Row::Song(..))).unwrap();
+        d.a.key(Key::Char('N'));
+        d.a.sel[1] = 0;
+        d.a.key(Key::Enter);
+        d.pass(0.2);
+        d.a.key(Key::Enter);
+        d.pass(0.2);
+        assert!(d.phase() == Some(Phase::Work) && d.p.starts.len() == 1 && d.now() == "own2", "{pane}");
+    }
+}
+
+#[test]
+fn no_song_starts_by_itself_in_a_silent_break() {
+    // The song that waits turns out to be gone.
+    let mut d = Desk::new();
+    d.press("Start");
+    d.p.slow = true;
+    d.a.key(Key::Char('n'));
+    d.clock(25 * MIN);
+    d.pass(5.0);
+    d.p.slow = false;
+    d.a.pending.as_mut().unwrap().auto = true;
+    d.a.hear(Event::Failed(song("added"), "It is gone.".into(), true));
+    d.answer();
+    assert!(!d.a.sounding(), "{} plays", d.now());
+    d.clock(5 * MIN);
+    d.pass(5.0);
+    assert!(d.a.sounding());
+    // It ended as it was paused.
+    let mut d = Desk::resting(false);
+    d.a.hear(Event::Ended);
+    d.answer();
+    assert!(!d.a.sounding());
+    d.clock(5 * MIN);
+    d.pass(5.0);
+    assert_eq!((d.now().as_str(), d.a.sounding()), ("added", true));
+}
+
+#[test]
+fn what_happened_in_the_night_stays_told() {
+    let mut d = Desk::new();
+    d.press("Start");
+    d.clock(70 * MIN);
+    d.pass(30.0);
+    assert!(d.a.msg.contains("asleep"), "{}", d.a.msg);
+    d.a.key(Key::Down);
+    assert!(d.a.msg.is_empty());
+}
+
+#[test]
+fn a_list_chosen_in_a_break_and_the_work_queue_survive_a_restart() {
+    let mut d = Desk::resting(true);
+    d.choose("mine");
+    d.pass(3.0);
+    let again = |d: &Desk| {
+        let mut a = App::new(Settings::default(), Library::default(), 7);
+        a.clock = T;
+        a.restore(serde_json::from_str(&serde_json::to_string(&d.a.session()).unwrap()).unwrap());
+        a.resize(120, 30);
+        Desk { a, p: Fake::default() }
+    };
+    let n = again(&d);
+    assert_eq!((n.now().as_str(), n.a.rounds.aside.len()), ("mine1", 1));
+    d.clock(5 * MIN);
+    d.clock(25 * MIN);
+    d.pass(6.0);
+    let mut n = again(&again(&d));
+    assert_eq!((n.now().as_str(), n.a.rounds.aside.len()), ("mine1", 1), "not the break's list");
+    n.a.focus_job(FocusJob::Back);
+    n.pass(1.0);
+    assert!(n.now() == "own2" && n.a.at == 77.0 && !n.a.sounding() && n.a.rounds.aside.is_empty());
+    assert!(n.a.msg.contains("space"));
+}
+
+#[test]
+fn the_program_wakes_when_the_second_changes() {
+    let mut d = Desk::new();
+    d.a.key(Key::Char(' '));
+    d.pass(8.0);
+    d.a.second = 300.0;
+    assert_eq!(d.a.focus_due(), 1000.0);
+    d.a.rounds.run = Some(Run::start(&d.a.set.focus, Phase::Work, T));
+    assert_eq!((d.a.focus_due(), d.a.due()), (705.0, 705.0));
+    d.a.resize(40, 10);
+    assert_eq!(d.a.focus_due(), 1000.0);
+}
+
+#[test]
+fn a_gap_is_left_before_the_volume() {
+    for (pics, gap) in [(true, 3), (false, 2)] {
+        let mut d = Desk::new();
+        d.a.rounds.run = Some(Run::start(&d.a.set.focus, Phase::Work, T));
+        let s = draw(&d.a, pics);
+        let time = s.hits.iter().find(|h| h.act == Act::Key(Key::Char('N'))).unwrap();
+        let sound = s.hits.iter().find(|h| h.act == Act::Key(Key::Char('m'))).unwrap();
+        assert_eq!(sound.x - time.x - time.w, gap);
+    }
 }

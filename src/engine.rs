@@ -431,6 +431,30 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_leaves_nothing_that_plays_or_gets_ready() {
+        let t = |id: &str| Track { service: Service::YouTube, id: id.into(), title: id.into(), artist: "".into(), secs: 9, cover: None };
+        let (tx, _rx) = channel();
+        let mut e = Engine::new(tx, Equalizer::default(), Surround::default(), 100);
+        let (jumps, ends) = channel();
+        let flags: Vec<Arc<AtomicBool>> = (0..3).map(|_| Arc::default()).collect();
+        e.turn = e.out.start(5.0);
+        let (feed, turn) = (e.out.feed(), e.turn);
+        assert!(feed.push(turn, &[0.5; 2000]));
+        e.now = Some((t("a"), Player::YouTube(jumps, flags[0].clone())));
+        e.last = Some(Player::YouTube(channel().0, flags[1].clone()));
+        e.job = Some(Job { track: t("b"), number: 1, stop: flags[2].clone() });
+        (e.wanted, e.fade) = (Some((t("b"), 0.0)), 2.0);
+        e.stop();
+        assert!(!e.playing() && flags.iter().all(|f| f.load(Relaxed)), "every thread is told");
+        assert!(ends.recv().is_err() && !feed.current(turn) && !feed.push(turn, &[0.5; 2]));
+        assert!(e.out.starved() && e.fade == 0.0);
+        // No end is reported, and an answer that comes later starts nothing.
+        e.watch();
+        e.opened(1, Err(("late".into(), false)));
+        assert!(e.news.is_empty());
+    }
+
+    #[test]
     fn the_queue_passes_songs_that_cannot_play_but_waits_for_the_connection() {
         for e in ["Private video", "Video unavailable", "Please sign in. This helps protect our community.", "Sign in to confirm your age", "not available in your country"] {
             assert!(hopeless(&youtube::explain(e)), "{e}");

@@ -54,6 +54,13 @@ pub struct Pick {
     how: How,
 }
 
+impl Pick {
+    /// The list that was chosen with this song.
+    pub fn list(&self) -> Option<&Arc<List>> {
+        if let How::List(l, _) = &self.how { Some(l) } else { None }
+    }
+}
+
 #[derive(Clone)]
 struct Before {
     added: Vec<Entry>,

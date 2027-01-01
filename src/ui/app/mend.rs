@@ -32,7 +32,7 @@ const SETTLE: f64 = 500.0;
 
 impl App {
     /// Rows came or went: for a moment, enter and clicks do nothing, so that the second of two doesn't hit another row.
-    fn rows_moved(&mut self) {
+    pub(super) fn rows_moved(&mut self) {
         self.mend.moved = Some(self.t);
     }
 
