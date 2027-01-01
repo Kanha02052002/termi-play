@@ -215,6 +215,7 @@ fn run() -> Result<(), String> {
     app.restore(store::load::<Session>("session.json"));
     if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
         app.theme = ui::theme::find("Terminal");
+        app.ambient.never = true;
     }
 
     // Windows Terminal always understands these codes; the older console window has to be told.
@@ -488,7 +489,7 @@ impl Main {
             if self.engine.playing() && self.app.pending.is_none() {
                 self.app.at = self.engine.out.position();
             }
-            if self.app.stage_seen() && self.app.sounding() && self.app.set.effects != "off" {
+            if (self.app.stage_seen() || self.app.glowing()) && self.app.sounding() && self.app.set.effects != "off" {
                 self.engine.heard(&mut sound);
                 levels.bands(&sound[..], &mut want);
                 dsp::wave(&sound, &mut self.app.wave);
@@ -536,6 +537,7 @@ impl Main {
                     }
                     Msg::YouTube(l) => self.app.set.youtube = Some(l),
                     Msg::Cover(t, b) => {
+                        self.app.hear(ui::ambient::news(&t, &b));
                         let id = self.pictures.add(b);
                         self.app.hear(Event::Cover(t, id));
                     }
@@ -788,7 +790,7 @@ impl Main {
             Cmd::Search(seq, text) => self.search(seq, text),
             Cmd::Load(id) => self.load(id),
             Cmd::Cover(t) => {
-                if t.service == Service::Local && self.pics {
+                if t.service == Service::Local && (self.pics || self.app.wants_tones()) {
                     self.aside(move |tx| {
                         // A picture in the file that can't be shown may have a better one beside it.
                         let p = std::path::Path::new(&*t.id);
@@ -796,7 +798,7 @@ impl Main {
                             let _ = tx.send(Msg::Cover(t, b));
                         }
                     });
-                } else if let Some(url) = t.cover.clone().filter(|_| self.pics) {
+                } else if let Some(url) = t.cover.clone().filter(|_| self.pics || self.app.wants_tones()) {
                     self.aside(move |tx| {
                         if let Some(b) = net::bytes(&url, 600_000).ok().and_then(|b| ui::pic::read(&b)) {
                             let _ = tx.send(Msg::Cover(t, b));
@@ -890,10 +892,9 @@ impl Main {
                         (Service::Spotify, None) => Ok(Vec::new()),
                         _ => youtube::search(words),
                     };
-                    let found = repair::repair(&p, &here, before, &repair::Web { check: &repair::check, search: &search, stop: &w.stop, tell: &|s| w.tell(s), rest: repair::REST })?;
-                    if !w.stop.load(Relaxed) {
-                        let _ = w.tx.send(Msg::Work(w.number, Event::Repaired(n, found)));
-                    }
+                    let found = repair::repair(&p, &here, before, &repair::Web { check: &repair::check, search: &search, stop: &w.stop, tell: &|s| w.tell(s), rest: repair::REST });
+                    // Also after a stop: what was found is kept. The number tells whether it still counts.
+                    let _ = w.tx.send(Msg::App(Event::Repaired(n, found)));
                     Ok(None)
                 })
             }

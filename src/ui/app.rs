@@ -206,6 +206,8 @@ pub enum Event {
     Music(Vec<local::Song>),
     /// Songs from outside, with a name for them, and whether they should play at once.
     Bring(String, Vec<Track>, bool),
+    /// The colours of a song's cover.
+    Tones(Track, super::ambient::Tones),
 }
 
 /// The pages of the middle pane.
@@ -254,6 +256,7 @@ pub enum SetRow {
     Density,
     Effects,
     Turns,
+    Ambient,
 }
 
 /// A song held by the mouse.
@@ -741,6 +744,8 @@ pub struct App {
     pub wave: [f32; crate::dsp::WAVE],
     /// Runs faster the more the music does.
     pub travel: f64,
+    /// The colours of the cover, and the light around the edges.
+    pub ambient: super::ambient::Ambient,
     pub hear: Hear,
 }
 
@@ -878,6 +883,7 @@ impl App {
             hits: VecDeque::new(),
             wave: [0.0; crate::dsp::WAVE],
             travel: 0.0,
+            ambient: Default::default(),
             own: Playlists::default(),
             adding: Vec::new(),
             start_all: None,
@@ -2053,6 +2059,7 @@ impl App {
         if i != self.theme {
             self.fade = (self.set.effects != "off").then_some((self.theme, self.t));
             self.theme = i;
+            self.tint_wanted();
         }
     }
     fn show_vis(&mut self, i: usize) {
@@ -2635,7 +2642,7 @@ impl App {
             }
             Job::Repair | Job::ShowBroken | Job::GoOn | Job::SwapAll | Job::SwapOne(_) | Job::KeepAll | Job::UseCopy(_) => self.mend_job(j),
             Job::StopWork => {
-                self.forget_check();
+                self.stop_check();
                 self.work = None;
                 self.cmds.push(Cmd::StopWork);
                 self.fix(1);
@@ -2903,6 +2910,10 @@ impl App {
         if self.wide && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Enter | Key::Tab | Key::BackTab | Key::PageUp | Key::PageDown | Key::Home | Key::End | Key::Delete | Key::Char('j' | 'k' | 'h' | 'l' | 'a' | 'A' | 'x' | 'J' | 'K' | 'g' | 'G' | 'c' | 'f')) {
             return;
         }
+        // The second enter of two, on a row that wasn't there for the first. What the first one did stays told.
+        if k == Key::Enter && self.focus == 1 && self.settling() {
+            return;
+        }
         let asked = self.ask == Some(k);
         self.hush();
         let p = self.focus;
@@ -2972,7 +2983,6 @@ impl App {
             Key::Char('R') => self.renew(),
             Key::Char('{') => self.fold(0),
             Key::Char('}') => self.fold(2),
-            Key::Enter if p == 1 && self.settling() => {}
             Key::Enter => self.activate(p),
             Key::Esc => self.back(),
             Key::Char(c @ '1'..='3') => {
@@ -3193,6 +3203,9 @@ impl App {
         if self.hear_click(act) {
             return;
         }
+        if matches!(act, Act::Pick(1, _) | Act::Start(1, _) | Act::Button(1, _)) && self.settling() {
+            return;
+        }
         let again = self.clicked.1 == Some(act) && self.t - self.clicked.0 < 450.0;
         self.clicked = (self.t, Some(act));
         if !matches!(act, Act::Key(_)) {
@@ -3219,8 +3232,6 @@ impl App {
             }
             Act::Volume => self.volume((along * MAX_VOLUME as f32 / 5.0).round() as i32 * 5),
             Act::Move(d) => self.swap(d),
-            // The second click of two, on a row that wasn't there for the first.
-            Act::Pick(1, _) | Act::Start(1, _) | Act::Button(1, _) if self.settling() => {}
             Act::Pick(p, i) | Act::Start(p, i) | Act::Button(p, i) => {
                 self.go(p);
                 if self.sel[p] != i {
@@ -3343,6 +3354,7 @@ impl App {
                 if p.at == 0.0 || self.lyrics.is_none() {
                     self.fresh_song(&t);
                 }
+                self.tint_song(&t);
                 self.cmds.push(Cmd::Cover(t));
             }
             Event::Failed(t, why, gone) => {
@@ -3547,6 +3559,7 @@ impl App {
             Event::Say(m, bad) => {
                 if bad { self.warn(m) } else { self.say(m) }
             }
+            Event::Tones(t, c) => self.tint_news(&t, c),
             e => self.page_news(e),
         }
     }
@@ -3570,6 +3583,7 @@ impl App {
     fn moving(&self) -> bool {
         let soon = |from: f64, ms: f64| self.t - from < ms;
         self.fade.is_some_and(|f| soon(f.1, 400.0))
+            || self.tinting()
             || soon(self.changed, 700.0)
             || self.flash.is_some_and(|f| soon(f.1, 900.0))
             || soon(self.view, 120.0)
@@ -3607,6 +3621,7 @@ impl App {
         // The progress line moves one dot at a time.
         let secs = self.now().map_or(0, |t| t.secs).max(1);
         let line = if self.sounding() { ((self.w * self.dots) as u32).div_ceil(secs).clamp(1, 30) } else { 0 };
+        let line = if self.breathing() { line.max(15) } else { line };
         if self.pending.is_some() || self.waiting() { line.max(12) } else { line }
     }
 
@@ -3654,6 +3669,7 @@ impl App {
     pub fn beat(&mut self, parts: Parts, hit: [bool; 3], ms: f64) {
         self.parts = parts;
         self.parts.light = self.glow.step(parts.level, (ms.min(200.0) * self.tempo()) as f32, !self.sounding());
+        self.tint_time(parts, ms);
         for (i, _) in hit.iter().enumerate().filter(|h| *h.1) {
             // Drawings take a random place from this moment, in steps of 40 ms. Between two steps they would jump.
             self.hits.push_front((i as u8, (self.vt / 40.0).floor() * 40.0, [parts.kick, parts.snare, parts.hat][i]));
@@ -3802,8 +3818,8 @@ impl App {
 
     pub fn colours(&self) -> super::theme::Theme {
         match self.fade {
-            Some((from, t)) => THEMES[from].between(&THEMES[self.theme], self.ease(t, 400.0)),
-            None => THEMES[self.theme].clone(),
+            Some((from, t)) => self.look(from).between(&self.look(self.theme), self.ease(t, 400.0)),
+            None => self.look(self.theme),
         }
     }
 

@@ -2,7 +2,7 @@
 //! Written for this program because song covers and icons are pictures inside the grid.
 use super::app::Act;
 use super::pic::{Pic, Pictures};
-use super::theme::{Pen, blend};
+use super::theme::{Pen, Rgb, blend};
 use std::fmt::Write;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
@@ -72,18 +72,29 @@ pub struct Hit {
     pub act: Act,
 }
 
+/// A row the selection has just left: its colour now, what it goes over to, and how much of the bar is still there.
+pub struct Left {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub bg: Rgb,
+    pub ground: Rgb,
+    pub k: f32,
+}
+
 pub struct Screen {
     pub w: usize,
     pub h: usize,
     pub cells: Vec<Cell>,
     pub hits: Vec<Hit>,
+    pub left: Vec<Left>,
     /// Pictures can be shown.
     pub pics: bool,
 }
 
 impl Screen {
     pub fn new(w: usize, h: usize, pen: Pen, pics: bool) -> Screen {
-        Screen { w, h, cells: vec![Cell { glyph: Glyph::Ch(' '), pen }; w * h], hits: Vec::new(), pics }
+        Screen { w, h, cells: vec![Cell { glyph: Glyph::Ch(' '), pen }; w * h], hits: Vec::new(), left: Vec::new(), pics }
     }
 
     /// Write at most `max` cells. Returns how many were used.

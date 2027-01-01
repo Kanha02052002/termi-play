@@ -61,15 +61,31 @@ pub struct Web<'a> {
     pub search: &'a (dyn Fn(&str, Service) -> Result<Vec<Track>, String> + Sync),
     pub stop: &'a AtomicBool,
     pub tell: &'a (dyn Fn(String) + Sync),
-    /// The time between two questions: for the first FEW of a check, and after them.
-    pub rest: [Duration; 2],
+    /// The time between two questions: for the first FEW of a check, up to MANY, and after them.
+    pub rest: [Duration; 3],
 }
 
 /// Songs that are asked about at the same time.
 const LINES: usize = 3;
 /// A short list is done quickly. A long one goes slowly, or YouTube might refuse this whole network, playing included.
-pub const REST: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(1000)];
+pub const REST: [Duration; 3] = [Duration::from_millis(250), Duration::from_millis(1000), Duration::from_millis(4000)];
 const FEW: usize = 50;
+const MANY: usize = 300;
+
+/// The pause after this many questions.
+fn pause(rest: &[Duration; 3], asked: usize) -> Duration {
+    rest[(asked >= FEW) as usize + (asked >= MANY) as usize]
+}
+
+/// About how long so many questions take, in words.
+fn how_long(rest: &[Duration; 3], asked: usize, more: usize) -> String {
+    let secs = (asked..asked + more).map(|n| pause(rest, n)).sum::<Duration>().as_secs();
+    match secs.div_ceil(60) {
+        0 | 1 => "about a minute".into(),
+        m @ 2..=90 => format!("about {m} minutes"),
+        m => format!("about {} hours", (m + 30) / 60),
+    }
+}
 /// So many questions in a row without an answer mean the connection is gone.
 const LOST: usize = 4;
 /// Copies that are tried before a song counts as not found.
@@ -102,6 +118,8 @@ pub struct Copy {
 const REFUSED: &str = "YouTube doesn't want to answer this network right now, so the check stopped. Nothing was changed. Go on with it later.";
 const AWAY: &str = "YouTube couldn't be reached, so the check stopped. Nothing was changed. Go on with it later.";
 
+const STOPPED: &str = "You stopped the check. What was found is kept, and you can go on with it.";
+const PARTLY: &str = "Some searches got no answer. Go on with them later.";
 const NOT_NOW: &str = "YouTube doesn't want to answer this network right now. Try again later.";
 
 /// An error instead of an answer. Only YouTube itself can refuse; the rest is the connection, or YouTube being busy.
@@ -184,7 +202,7 @@ pub fn check(id: &str) -> Check {
 struct Gate {
     /// When the next question may go, and how many went.
     next: Mutex<(Instant, usize)>,
-    rest: [Duration; 2],
+    rest: [Duration; 3],
 }
 
 impl Gate {
@@ -193,7 +211,7 @@ impl Gate {
         let at = {
             let mut next = self.next.lock().unwrap();
             let at = next.0.max(Instant::now());
-            *next = (at + self.rest[(next.1 >= FEW) as usize], next.1 + 1);
+            *next = (at + pause(&self.rest, next.1), next.1 + 1);
             at
         };
         loop {
@@ -210,16 +228,14 @@ impl Gate {
 }
 
 /// Why a look ends early.
-enum End {
-    Stopped,
-    Early(&'static str),
-}
+type End = &'static str;
 
 /// Find the songs of this playlist that no longer play, and a copy for each. `here` are songs saved on this PC, which play whatever YouTube does.
-/// With `before`, a look that ended early goes on. The only error is that it was stopped.
-pub fn repair(p: &Playlist, here: &HashSet<String>, before: Option<Found>, web: &Web) -> Result<Found, String> {
-    // Going on after a refusal is slow from the start.
-    let gate = Gate { next: Mutex::new((Instant::now(), if before.is_some() { FEW } else { 0 })), rest: web.rest };
+/// With `before`, a look that ended early goes on.
+pub fn repair(p: &Playlist, here: &HashSet<String>, before: Option<Found>, web: &Web) -> Found {
+    // Going on is slow from the start, and as slow as it was.
+    let asked = before.as_ref().map_or(0, |b| b.checked.max(FEW));
+    let gate = Gate { next: Mutex::new((Instant::now(), asked)), rest: web.rest };
     let mut seen = HashSet::new();
     let all: Vec<&Track> = p.tracks.iter().filter(|t| t.service == Service::YouTube && !here.contains(&*t.id) && seen.insert(t.id.clone())).collect();
     let mut f = before.unwrap_or_else(|| Found { id: p.id, swaps: Vec::new(), checked: 0, unsure: 0, left: all.iter().map(|t| (*t).clone()).collect(), end: None });
@@ -228,7 +244,7 @@ pub fn repair(p: &Playlist, here: &HashSet<String>, before: Option<Found>, web: 
     f.left.retain(|t| all.contains(&t));
     f.swaps.retain(|s| all.contains(&&s.was));
     let songs = std::mem::take(&mut f.left);
-    let (checks, end) = check_all(&songs, &gate, web);
+    let (checks, end) = check_all(&songs, asked, &gate, web);
     for (t, c) in songs.into_iter().zip(checks) {
         match c {
             None => f.left.push(t),
@@ -244,20 +260,15 @@ pub fn repair(p: &Playlist, here: &HashSet<String>, before: Option<Found>, web: 
             }
         }
     }
-    let r = match end {
-        Some(e) => Err(e),
-        None => find_copies(p, &mut f.swaps, &gate, web),
-    };
-    match r {
-        Err(End::Stopped) => return Err("Stopped.".into()),
-        Err(End::Early(why)) => f.end = Some(why),
-        Ok(()) => {}
+    f.end = end.or_else(|| find_copies(p, &mut f.swaps, &gate, web).err());
+    if f.end.is_none() && f.open() > 0 {
+        f.end = Some(PARTLY);
     }
-    Ok(f)
+    f
 }
 
 /// Ask about every song. Songs without an answer stay None when it ends early.
-fn check_all(songs: &[Track], gate: &Gate, web: &Web) -> (Vec<Option<Check>>, Option<End>) {
+fn check_all(songs: &[Track], asked: usize, gate: &Gate, web: &Web) -> (Vec<Option<Check>>, Option<End>) {
     let (next, lost) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let (all, end) = (Mutex::new((vec![None; songs.len()], 0)), Mutex::new(None));
     let over = || web.stop.load(Relaxed) || end.lock().unwrap().is_some();
@@ -277,7 +288,8 @@ fn check_all(songs: &[Track], gate: &Gate, web: &Web) -> (Vec<Option<Check>>, Op
                 let mut all = all.lock().unwrap();
                 all.0[i] = Some(c);
                 all.1 += 1;
-                (web.tell)(format!("Checking songs: {} of {}, {} left", all.1, songs.len(), songs.len() - all.1));
+                let left = songs.len() - all.1;
+                (web.tell)(format!("Checking songs: {} of {}, {left} left, {}", all.1, songs.len(), how_long(&web.rest, asked + all.1, left)));
             }
             if c != Check::Lost {
                 lost.store(0, Relaxed);
@@ -287,7 +299,7 @@ fn check_all(songs: &[Track], gate: &Gate, web: &Web) -> (Vec<Option<Check>>, Op
         }
     };
     std::thread::scope(|s| (0..LINES.min(songs.len())).for_each(|_| _ = s.spawn(&line)));
-    let end = if web.stop.load(Relaxed) { Some(End::Stopped) } else { end.into_inner().unwrap().map(End::Early) };
+    let end = if web.stop.load(Relaxed) { Some(STOPPED) } else { end.into_inner().unwrap() };
     (all.into_inner().unwrap().0, end)
 }
 
@@ -297,8 +309,10 @@ fn find_copies(p: &Playlist, swaps: &mut [Swap], gate: &Gate, web: &Web) -> Resu
     let (n, mut lost) = (swaps.iter().filter(|s| !s.searched).count(), 0);
     for (i, s) in swaps.iter_mut().filter(|s| !s.searched).enumerate() {
         (web.tell)(format!("Looking for other copies: {} of {n}, {} left", i + 1, n - i - 1));
-        s.now = replace(&s.was, &taken, gate, web, &mut lost)?;
-        s.searched = true;
+        let (now, failed) = replace(&s.was, &taken, gate, web, &mut lost)?;
+        // Without every answer, "no copy" isn't known.
+        s.searched = now.is_some() || !failed;
+        s.now = now;
         s.sure = s.now.as_ref().is_some_and(|t| t.secs > 0 && s.was.secs > 0);
         taken.extend(s.now.iter().map(|n| n.id.to_string()));
     }
@@ -315,20 +329,22 @@ fn queries(w: &Wanted) -> Vec<String> {
     all
 }
 
-/// A copy of this song that plays, from YouTube if there is one.
-fn replace(t: &Track, taken: &HashSet<String>, gate: &Gate, web: &Web, lost: &mut usize) -> Result<Option<Track>, End> {
+/// A copy of this song that plays, from YouTube if there is one, and whether some question about it got no answer.
+fn replace(t: &Track, taken: &HashSet<String>, gate: &Gate, web: &Web, lost: &mut usize) -> Result<(Option<Track>, bool), End> {
+    let mut failed = false;
     let w = Wanted { title: t.title.to_string(), artist: t.artist.to_string(), secs: t.secs, track: Some(t.clone()) };
     let words = queries(&w);
-    let turn = || if gate.pass(&|| web.stop.load(Relaxed)) { Ok(()) } else { Err(End::Stopped) };
+    let turn = || if gate.pass(&|| web.stop.load(Relaxed)) { Ok(()) } else { Err(STOPPED) };
     for (s, words) in [Service::YouTube, Service::Spotify].into_iter().flat_map(|s| words.iter().map(move |q| (s, q))) {
         turn()?;
         let mut found = match (web.search)(words, s) {
             Ok(v) => v,
-            Err(e) if failure(&e) == Check::Refused => return Err(End::Early(REFUSED)),
+            Err(e) if failure(&e) == Check::Refused => return Err(REFUSED),
             Err(_) => {
+                failed = true;
                 *lost += 1;
                 if *lost >= LOST {
-                    return Err(End::Early(AWAY));
+                    return Err(AWAY);
                 }
                 continue;
             }
@@ -339,17 +355,18 @@ fn replace(t: &Track, taken: &HashSet<String>, gate: &Gate, web: &Web, lost: &mu
             let Some(i) = playlist::best(&w, &found) else { break };
             let one = found.swap_remove(i);
             if s == Service::Spotify {
-                return Ok(Some(one));
+                return Ok((Some(one), false));
             }
             turn()?;
             match (web.check)(&one.id) {
-                Check::Plays => return Ok(Some(one)),
-                Check::Refused => return Err(End::Early(REFUSED)),
+                Check::Plays => return Ok((Some(one), false)),
+                Check::Lost => failed = true,
+                Check::Refused => return Err(REFUSED),
                 _ => {}
             }
         }
     }
-    Ok(None)
+    Ok((None, failed))
 }
 
 /// A song that gave way to another copy, and where that was.
@@ -527,7 +544,7 @@ mod tests {
     }
 
     /// Look through `p` with made-up services. Gives back the result, how many were asked at once at most, and how many in all.
-    fn look(p: &Playlist, check: impl Fn(&str) -> Check + Sync, search: impl Fn(&str, Service) -> Result<Vec<Track>, String> + Sync) -> (Result<Found, String>, usize, usize) {
+    fn look(p: &Playlist, check: impl Fn(&str) -> Check + Sync, search: impl Fn(&str, Service) -> Result<Vec<Track>, String> + Sync) -> (Found, usize, usize) {
         let (now, most, all) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
         let check = |id: &str| {
             most.fetch_max(now.fetch_add(1, Relaxed) + 1, Relaxed);
@@ -536,7 +553,7 @@ mod tests {
             now.fetch_sub(1, Relaxed);
             check(id)
         };
-        let r = repair(p, &HashSet::from(["saved".to_string()]), None, &Web { check: &check, search: &search, stop: &AtomicBool::new(false), tell: &|_| (), rest: [Duration::ZERO; 2] });
+        let r = repair(p, &HashSet::from(["saved".to_string()]), None, &Web { check: &check, search: &search, stop: &AtomicBool::new(false), tell: &|_| (), rest: [Duration::ZERO; 3] });
         (r, most.load(Relaxed), all.load(Relaxed))
     }
 
@@ -589,7 +606,6 @@ mod tests {
                 _ => Vec::new(),
             })
         });
-        let r = r.unwrap();
         assert_eq!((r.id, r.checked, r.unsure, r.swaps.len()), (7, 6, 0, 2));
         assert_eq!(r.swaps[0], Swap { was: p.tracks[1].clone(), why: "it is private", now: Some(yt("copy", "", 0)), sure: true, searched: true });
         assert_eq!(r.swaps[1].now, None);
@@ -607,13 +623,13 @@ mod tests {
         p.tracks[0].title = "Nirvana - Lithium".into();
         p.tracks[0].artist = "Wind Music".into();
         let (r, ..) = look(&p, |id| if id == "song0" { Check::Gone("x") } else { Check::Plays }, |w, _| Ok(if w.contains("Wind") { Vec::new() } else { vec![yt("record", "Lithium", 200)] }));
-        assert_eq!(r.unwrap().swaps[0].now, Some(yt("record", "", 0)));
+        assert_eq!(r.swaps[0].now, Some(yt("record", "", 0)));
     }
 
     #[test]
     fn a_song_youtube_has_lost_can_come_from_spotify() {
         let (r, ..) = look(&list(1), |_| Check::Gone("x"), |_, s| Ok(if s == Service::Spotify { vec![t(s, "spotify:track:1", "Title 0", 200)] } else { Vec::new() }));
-        assert_eq!(r.unwrap().swaps[0].now.as_ref().unwrap().service, Service::Spotify);
+        assert_eq!(r.swaps[0].now.as_ref().unwrap().service, Service::Spotify);
     }
 
     #[test]
@@ -622,31 +638,27 @@ mod tests {
         p.tracks[1].title = "Title 0".into();
         p.tracks[2].title = "Title 0".into();
         let (r, ..) = look(&p, |id| if id == "song0" || id == "song1" { Check::Gone("x") } else { Check::Plays }, |_, s| Ok(if s == Service::YouTube { vec![yt("song2", "Title 0", 200), yt("copy", "Title 0", 200)] } else { Vec::new() }));
-        let now: Vec<_> = r.unwrap().swaps.into_iter().map(|s| s.now).collect();
+        let now: Vec<_> = r.swaps.into_iter().map(|s| s.now).collect();
         assert_eq!(now, [Some(yt("copy", "", 0)), None]);
     }
 
     #[test]
     fn a_refusal_stops_everything_at_once() {
         let (r, _, all) = look(&list(200), |id| if id == "song5" { Check::Refused } else { Check::Plays }, |_, _| panic!("no search after a refusal"));
-        let r = r.unwrap();
         assert!(r.end == Some(REFUSED) && r.checked + r.left.len() == 200 && r.left.contains(&yt("song5", "", 0)));
         assert!(all < 15, "{all} were asked");
         let (r, ..) = look(&list(3), |_| Check::Gone("x"), |_, _| Err("YouTube answered 429.".into()));
-        let r = r.unwrap();
         assert!(r.end == Some(REFUSED) && r.swaps.len() == 3 && r.open() == 3);
         // Also when it begins while the copies are tried.
         let (r, ..) = look(&list(1), |id| if id == "song0" { Check::Gone("x") } else { Check::Refused }, |_, _| Ok(vec![yt("copy", "Title 0", 200)]));
-        assert!(r.unwrap().end == Some(REFUSED));
+        assert!(r.end == Some(REFUSED));
     }
 
     #[test]
     fn a_lost_connection_stops_and_single_misses_are_told() {
         let (r, _, all) = look(&list(200), |_| Check::Lost, |_, _| Ok(Vec::new()));
-        let r = r.unwrap();
         assert!(r.end == Some(AWAY) && r.left.len() == 200 && r.unsure == 0 && all < 10, "{all}");
         let (r, ..) = look(&list(20), |id| if id == "song9" { Check::Lost } else if id == "song3" { Check::Unsure } else { Check::Plays }, |_, _| Ok(Vec::new()));
-        let r = r.unwrap();
         assert_eq!((r.checked, r.unsure, r.swaps.len()), (20, 2, 0));
     }
 
@@ -659,8 +671,8 @@ mod tests {
             }
             Check::Gone("x")
         };
-        let r = repair(&list(100), &HashSet::new(), None, &Web { check: &check, search: &|_, _| panic!("no search after a stop"), stop: &stop, tell: &|_| (), rest: [Duration::ZERO; 2] });
-        assert_eq!(r.unwrap_err(), "Stopped.");
+        let r = repair(&list(100), &HashSet::new(), None, &Web { check: &check, search: &|_, _| panic!("no search after a stop"), stop: &stop, tell: &|_| (), rest: [Duration::ZERO; 3] });
+        assert!(r.end == Some(STOPPED) && r.checked > 0 && r.swaps.len() == r.checked && r.checked + r.left.len() == 100, "what was found stays");
         assert!(n.load(Relaxed) < 10);
     }
 
@@ -680,7 +692,6 @@ mod tests {
         let mut p = list(4);
         p.tracks.insert(3, p.tracks[1].clone());
         let (r, _, all) = look(&p, |id| if id == "song1" { Check::Gone("x") } else { Check::Plays }, |w, s| Ok(if w.starts_with("Title 1") && s == Service::YouTube { vec![yt("a", "Title 1", 200), yt("b", "Title 1", 200)] } else { Vec::new() }));
-        let r = r.unwrap();
         assert_eq!((r.swaps.len(), all), (1, 5), "one song, one question");
         let mut now = p.tracks.clone();
         let done = swap(&mut now, &[(r.swaps[0].was.clone(), r.swaps[0].now.clone().unwrap())]);
@@ -732,7 +743,7 @@ mod tests {
         let mut p = list(2);
         p.tracks[0].secs = 0;
         let (r, ..) = look(&p, |id| if id.starts_with("song") { Check::Gone("x") } else { Check::Plays }, |w, _| Ok(if w.starts_with("Title 0") { vec![yt("long", "Title 0", 3000)] } else { vec![yt("good", "Title 1", 200)] }));
-        assert_eq!(r.unwrap().swaps.iter().map(|s| (s.now.is_some(), s.sure)).collect::<Vec<_>>(), [(true, false), (true, true)]);
+        assert_eq!(r.swaps.iter().map(|s| (s.now.is_some(), s.sure)).collect::<Vec<_>>(), [(true, false), (true, true)]);
     }
 
     #[test]
@@ -740,16 +751,21 @@ mod tests {
         let took = |n: usize, before: Option<Found>| {
             let from = Instant::now();
             let told = Mutex::new(Vec::new());
-            repair(&list(n), &HashSet::new(), before, &Web { check: &|_| Check::Plays, search: &|_, _| panic!(), stop: &AtomicBool::new(false), tell: &|s| told.lock().unwrap().push(s), rest: [Duration::ZERO, Duration::from_millis(30)] }).unwrap();
+            repair(&list(n), &HashSet::new(), before, &Web { check: &|_| Check::Plays, search: &|_, _| panic!(), stop: &AtomicBool::new(false), tell: &|s| told.lock().unwrap().push(s), rest: [Duration::ZERO, Duration::from_millis(30), Duration::from_millis(120)] });
             (from.elapsed(), told.into_inner().unwrap())
         };
         let (long, told) = took(FEW + 10, None);
         assert!(long >= Duration::from_millis(260), "{long:?}");
-        assert!(told[0].ends_with("1 of 60, 59 left"), "{}", told[0]);
+        assert!(told[0].contains("1 of 60, 59 left"), "{}", told[0]);
         // Going on after a refusal has no quick start.
         let before = Found { id: 7, swaps: Vec::new(), checked: 3, unsure: 0, left: list(10).tracks, end: Some(REFUSED) };
         assert!(took(10, Some(before)).0 >= Duration::from_millis(260));
         assert!(REST[1] >= Duration::from_secs(1));
+        // After hundreds of questions it is slower still, also when it goes on.
+        let before = Found { id: 7, swaps: Vec::new(), checked: MANY, unsure: 0, left: list(4).tracks, end: Some(STOPPED) };
+        assert!(took(4, Some(before)).0 >= Duration::from_millis(350));
+        assert_eq!([MANY - 1, MANY].map(|n| pause(&REST, n).as_secs()), [1, 4]);
+        assert_eq!([(0, 20), (0, 110), (0, 400), (300, 2000)].map(|(n, more)| how_long(&REST, n, more)), ["about a minute", "about 2 minutes", "about 12 minutes", "about 2 hours"]);
     }
 
     #[test]
@@ -758,7 +774,6 @@ mod tests {
         let dead = |id: &str| id == "song1" || id == "song20";
         let find = |w: &str, s: Service| Ok(if s == Service::YouTube { let n = w.split(' ').nth(1).unwrap(); vec![yt(&format!("copy{n}"), &format!("Title {n}"), 200)] } else { Vec::new() });
         let (r, ..) = look(&p, |id| if id == "song10" { Check::Refused } else if dead(id) { Check::Gone("x") } else { Check::Plays }, |_, _| panic!("no search after a refusal"));
-        let r = r.unwrap();
         assert!(r.swaps.len() == 1 && !r.swaps[0].searched && r.open() == r.left.len() + 1);
         // One of the songs left was taken out meanwhile.
         p.tracks.pop();
@@ -768,9 +783,25 @@ mod tests {
             if dead(id) { Check::Gone("x") } else { Check::Plays }
         };
         let (first, left) = (r.checked, r.left.len());
-        let r = repair(&p, &HashSet::new(), Some(r), &Web { check: &check, search: &find, stop: &AtomicBool::new(false), tell: &|_| (), rest: [Duration::ZERO; 2] }).unwrap();
+        let r = repair(&p, &HashSet::new(), Some(r), &Web { check: &check, search: &find, stop: &AtomicBool::new(false), tell: &|_| (), rest: [Duration::ZERO; 3] });
         assert!(r.end.is_none() && r.open() == 0 && r.swaps.iter().all(|s| s.now.is_some()) && r.swaps.len() == 2);
         assert_eq!((r.checked, asked.into_inner().unwrap().len()), (first + left - 1, left - 1 + 2), "nothing is asked twice");
+    }
+
+    #[test]
+    fn a_song_whose_search_failed_is_tried_again_later() {
+        let p = list(2);
+        let dead = |id: &str| if id.starts_with("song") { Check::Gone("x") } else { Check::Plays };
+        let find = |w: &str, s: Service| match s {
+            Service::YouTube if w.starts_with("Title 1") => Ok(vec![yt("copy", "Title 1", 200)]),
+            Service::YouTube => Err("No connection.".into()),
+            _ => Ok(Vec::new()),
+        };
+        let (r, ..) = look(&p, dead, find);
+        assert!(!r.swaps[0].searched && r.swaps[1].now.is_some() && r.open() == 1 && r.end == Some(PARTLY));
+        // The same when only the question whether the copy plays got none.
+        let (r, ..) = look(&list(1), |id| if id == "song0" { Check::Gone("x") } else { Check::Lost }, |_, s| Ok(if s == Service::YouTube { vec![yt("copy", "Title 0", 200)] } else { Vec::new() }));
+        assert!(r.open() == 1 && r.end == Some(PARTLY));
     }
 
     #[test]

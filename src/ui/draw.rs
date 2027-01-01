@@ -4,9 +4,9 @@ use super::app::{Ask, MAP, PAGES, SurRow, Act, App, EqRow, From, Key, Mode, Page
 use crate::explore::Item;
 use crate::lyrics::Lyrics;
 use crate::save::State;
-use super::paint::{Screen, cut, width};
+use super::paint::{Left, Screen, cut, width};
 use super::pic::{Icon, Pic};
-use super::theme::{Color, HUES, Pen, Role::*, THEMES, Theme};
+use super::theme::{Color, HUES, Pen, Role::*, Theme};
 use super::vis::{self, Scene};
 use crate::dsp::{BandWidth, MAX_VOLUME};
 use crate::energy;
@@ -30,6 +30,7 @@ pub fn draw(a: &App, pics: bool) -> Screen {
     let s = Screen::new(a.w, a.h, th.pen(Fg), pics && !th.own);
     let mut d = Draw { a, s, th };
     if a.small() { d.tiny() } else { d.all() }
+    super::ambient::shine(a, &mut d.s, &d.th);
     d.s
 }
 
@@ -446,12 +447,16 @@ impl Draw<'_> {
         let tint = matches!(r, Row::Song(..)) && !a.set.roomy && i % 2 == 1;
         let ground = bg;
         let bg = if tint { super::theme::blend(bg, th.get(Fg), 0.05) } else { bg };
+        let under = bg;
         let bg = if sel { th.get(Sel) } else if trail > 0.0 { super::theme::blend(bg, th.get(Sel), trail) } else { bg };
         let ink = |role| if sel { th.pen(SelFg).on(bg).bold() } else { th.pen(role).on(bg) };
         // The map is tall, so a bar over its first line would look broken. Its rings show the choice.
         let map = matches!(r, Row::Sur(SurRow::Map));
         let bg = if map { ground } else { bg };
         let ink = |role| if sel && !map { ink(role) } else { th.pen(role).on(bg) };
+        if let (true, Some(bg), Some(ground)) = (!map && trail > 0.0, bg, under) {
+            self.s.left.push(Left { x, y, w, bg, ground, k: trail });
+        }
         if !map && (sel || tint || trail > 0.0) {
             self.s.fill(x, y, w, ' ', ink(Fg));
         }
@@ -562,7 +567,7 @@ impl Draw<'_> {
                 self.s.text(at, y, end.saturating_sub(at), t, ink(Accent));
             }
             Row::Theme(n) => {
-                let t = &THEMES[*n];
+                let t = &a.look(*n);
                 self.s.text(from, y, 18, t.name, ink(Fg));
                 let dots = if w >= 60 { 14 } else { 0 };
                 self.s.text(from + 19, y, room.saturating_sub(20 + dots), t.note, ink(Dim));

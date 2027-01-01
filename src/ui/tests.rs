@@ -409,6 +409,80 @@ fn a_refused_check_goes_on_later() {
 }
 
 #[test]
+fn the_yes_counts_only_what_it_replaces() {
+    let (mut a, id) = mended();
+    let n = check(&mut a);
+    a.hear(Event::Repaired(n, two_gone(&a, id, [true; 2])));
+    let yes = |a: &App| a.rows(1).iter().find_map(|r| if let Row::Do(Job::SwapAll, t, _) = r { Some(t.clone()) } else { None });
+    assert_eq!(yes(&a).as_deref(), Some("Yes, replace these 2 songs"));
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Song(..))).unwrap();
+    a.key(Key::Char('x'));
+    assert_eq!(yes(&a).as_deref(), Some("Yes, replace this song"));
+    a.key(Key::Char('x'));
+    assert_eq!(yes(&a), None);
+}
+
+#[test]
+fn choices_made_while_the_check_goes_on_stay() {
+    let (mut a, id) = mended();
+    (6..8).for_each(|i| assert!(a.own.add(id, &t(Service::YouTube, i))));
+    a.show_own();
+    let n = check(&mut a);
+    let mut f = two_gone(&a, id, [true, false]);
+    (f.end, f.left) = (Some("Refused."), vec![t(Service::YouTube, 6)]);
+    a.hear(Event::Repaired(n, f.clone()));
+    a.key(Key::Esc);
+    press(&mut a, Job::GoOn);
+    let Some(Cmd::Repair(n, _, Some(mut f))) = a.cmds.pop() else { panic!("no check") };
+    // Meanwhile one is replaced by itself and the other is left out.
+    press(&mut a, Job::ShowBroken);
+    press(&mut a, Job::SwapOne(1));
+    let now = a.own.get(id).unwrap().tracks.clone();
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Song(..))).unwrap();
+    a.key(Key::Char('x'));
+    // The answer knows nothing of that.
+    (f.end, f.left) = (None, Vec::new());
+    f.swaps.push(Swap { was: t(Service::YouTube, 6), why: "it is private now", now: Some(t(Service::YouTube, 86)), sure: true, searched: true });
+    a.hear(Event::Repaired(n, f));
+    let songs: Vec<Track> = a.rows(1).iter().filter_map(|r| if let Row::Song(t, _) = r { Some((*t).clone()) } else { None }).collect();
+    assert_eq!(songs, [t(Service::YouTube, 86)]);
+    press(&mut a, Job::SwapAll);
+    let then = a.own.get(id).unwrap().tracks.clone();
+    assert!(then[..6] == now[..6] && then[6] == t(Service::YouTube, 86));
+}
+
+#[test]
+fn songs_added_since_are_not_promised_to_play() {
+    let (mut a, id) = mended();
+    let n = check(&mut a);
+    a.own.add(id, &t(Service::YouTube, 30));
+    a.hear(Event::Repaired(n, Found { swaps: Vec::new(), ..two_gone(&a, id, [true; 2]) }));
+    assert!(a.msg.contains("song that was checked"), "{}", a.msg);
+}
+
+#[test]
+fn the_pause_is_only_where_rows_moved_and_keeps_the_message() {
+    let (mut a, id) = mended();
+    let n = check(&mut a);
+    a.open_list(0);
+    a.sel[1] = 1;
+    pass(&mut a, 600.0);
+    a.cmds.clear();
+    a.hear(Event::Repaired(n, two_gone(&a, id, [true; 2])));
+    a.key(Key::Enter);
+    assert!(matches!(&a.cmds[..], [Cmd::Start(..)]), "on another page enter works at once: {:?}", a.cmds);
+    // Two enters for a yes: the second leaves the message alone.
+    open(&mut a, 1);
+    a.key(Key::Char('O'));
+    press(&mut a, Job::ShowBroken);
+    press(&mut a, Job::SwapAll);
+    a.key(Key::Enter);
+    assert!(a.msg.contains("Press u to undo"), "{}", a.msg);
+    a.click(Act::Pick(1, a.sel[1]), 0.0);
+    assert!(a.msg.contains("Press u to undo"), "{}", a.msg);
+}
+
+#[test]
 fn an_answer_after_a_stop_changes_nothing() {
     let (mut a, id) = mended();
     let old = check(&mut a);
@@ -416,8 +490,11 @@ fn an_answer_after_a_stop_changes_nothing() {
     a.hear(Event::Work(Some("Checking songs: 3 of 4, 1 left".into())));
     assert!(a.work.is_none(), "late progress");
     let found = two_gone(&a, id, [true; 2]);
-    a.hear(Event::Repaired(old, found.clone()));
-    assert!(a.mode == Mode::Manage && !a.rows(1).iter().any(|r| matches!(r, Row::Do(Job::ShowBroken, ..))));
+    let stopped = Found { left: vec![t(Service::YouTube, 5)], end: Some("You stopped it."), ..found.clone() };
+    a.hear(Event::Repaired(old, stopped));
+    // No view opens, but what was found is there to go on with.
+    let has = |a: &App, j: Job| a.rows(1).iter().any(|r| matches!(r, Row::Do(k, ..) if *k == j));
+    assert!(a.mode == Mode::Manage && has(&a, Job::ShowBroken) && has(&a, Job::GoOn) && a.msg == "You stopped it.", "{}", a.msg);
     let new = check(&mut a);
     a.hear(Event::Repaired(old, found.clone()));
     assert!(a.work.is_some() && a.mode == Mode::Manage, "a newer check runs");
@@ -2060,7 +2137,7 @@ fn export_screens() {
         a.hear(Event::Say(String::new(), false));
         a
     };
-    let themes: Vec<usize> = (0..THEMES.len()).filter(|i| !THEMES[*i].own).collect();
+    let themes: Vec<usize> = (0..THEMES.len()).filter(|i| !THEMES[*i].own && THEMES[*i].name != "Cover").collect();
     let (mut groups, mut signs) = (Vec::new(), BTreeMap::new());
     for quiet in [false, true] {
         let of: Vec<usize> = themes.iter().copied().filter(|i| THEMES[*i].quiet == quiet).collect();
