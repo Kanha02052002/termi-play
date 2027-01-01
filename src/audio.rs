@@ -1,6 +1,7 @@
 //! The one output device. Both services push sound into a short buffer; the device takes it from there.
 use crate::dsp::{Dsp, Equalizer, FFT};
 use crate::energy::Energy;
+use crate::karaoke;
 use crate::spatial::Surround;
 use crate::hearing::{Curves, Desk, Tone};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -20,6 +21,8 @@ struct Ring {
     sound: VecDeque<f32>,
     /// Which song the sound belongs to. Sound from an older song is refused.
     turn: u64,
+    /// Counts the songs. A jump stays in the same one.
+    song: u64,
     ended: bool,
     /// The song before, while it fades out.
     old: Option<Old>,
@@ -57,11 +60,17 @@ struct Shared {
     paused: AtomicBool,
     /// Frames of the current song that reached the device.
     played: AtomicU64,
-    /// Where the current song started, in frames.
+    /// Where the current song started, in seconds, as the bits of an f64. Exactly the place that was asked for: a frame less and a clicked line of the lyrics isn't reached.
     from: AtomicU64,
     volume: AtomicU16,
     eq: Mutex<Option<Equalizer>>,
     surround: Mutex<Option<Surround>>,
+    /// How much of the singer is taken away, in percent and one more; 0 is off.
+    karaoke: AtomicU16,
+    /// What karaoke measured: the song's number, and three bits for the answer.
+    found: AtomicU64,
+    /// Frames that are on their way through `Dsp`: played, but not heard yet.
+    inside: AtomicU32,
     /// The surround movement's clock, as the bits of an f32.
     clock: AtomicU32,
     heard: Mutex<Heard>,
@@ -127,7 +136,7 @@ pub struct Output {
 impl Output {
     pub fn new() -> Output {
         let shared = Arc::new(Shared {
-            ring: Mutex::new(Ring { sound: VecDeque::new(), turn: 0, ended: false, old: None }),
+            ring: Mutex::new(Ring { sound: VecDeque::new(), turn: 0, song: 0, ended: false, old: None }),
             room: Condvar::new(),
             paused: AtomicBool::new(false),
             played: AtomicU64::new(0),
@@ -135,6 +144,9 @@ impl Output {
             volume: AtomicU16::new(70),
             eq: Mutex::new(None),
             surround: Mutex::new(None),
+            karaoke: AtomicU16::new(0),
+            found: AtomicU64::new(0),
+            inside: AtomicU32::new(0),
             clock: AtomicU32::new(0),
             heard: Mutex::new(Heard { last: vec![0.0; BACK], at: BACK as u64, from: BACK as u64, when: Instant::now() }),
             late: AtomicU32::new(0),
@@ -205,9 +217,19 @@ impl Output {
         self.start_over(at_secs, 0.0)
     }
 
+    /// Another place in the same song.
+    pub fn jump(&self, at_secs: f64) -> u64 {
+        self.begin(at_secs, 0.0, false)
+    }
+
     /// The same, while the song before fades out for so many seconds.
     pub fn start_over(&self, at_secs: f64, fade: f32) -> u64 {
+        self.begin(at_secs, fade, true)
+    }
+
+    fn begin(&self, at_secs: f64, fade: f32, other: bool) -> u64 {
         let mut r = self.shared.ring.lock().unwrap();
+        r.song += other as u64;
         r.old = (fade > 0.0).then(|| {
             let (mut sound, mut gain) = (std::mem::take(&mut r.sound), 1.0);
             // Chosen again while two songs are heard: the newer goes on from its level, the older leaves within 20 ms.
@@ -228,7 +250,7 @@ impl Output {
         r.ended = false;
         r.turn += 1;
         self.shared.played.store(0, Relaxed);
-        self.shared.from.store((at_secs.max(0.0) * RATE as f64) as u64, Relaxed);
+        self.shared.from.store(at_secs.max(0.0).to_bits(), Relaxed);
         self.shared.room.notify_all();
         r.turn
     }
@@ -261,6 +283,16 @@ impl Output {
         *self.shared.surround.lock().unwrap() = Some(v.clone());
     }
 
+    pub fn set_karaoke(&self, k: karaoke::Settings) {
+        self.shared.karaoke.store(if k.on { k.strength.min(100) + 1 } else { 0 }, Relaxed);
+    }
+
+    /// What karaoke measured about the song that plays now.
+    pub fn karaoke_found(&self) -> karaoke::Found {
+        let f = self.shared.found.load(Relaxed);
+        if f >> 3 == self.shared.ring.lock().unwrap().song { karaoke::Found::of(f) } else { karaoke::Found::Nothing }
+    }
+
     pub fn set_hearing(&mut self, c: Option<Curves>) {
         self.ears = c;
         *self.shared.ears.lock().unwrap() = Some(c);
@@ -281,9 +313,13 @@ impl Output {
         f32::from_bits(self.shared.clock.load(Relaxed))
     }
 
-    /// Seconds into the song.
+    /// Seconds into the song, as far as it has left `Dsp`.
     pub fn position(&self) -> f64 {
-        (self.shared.from.load(Relaxed) + self.shared.played.load(Relaxed)) as f64 / RATE as f64
+        // After its end, the last moment counts as heard: the whole length is shown.
+        let inside = if self.finished() { 0 } else { self.shared.inside.load(Relaxed) };
+        // Right after a jump the sound inside is from before it.
+        let out = (self.shared.played.load(Relaxed) as f64 - inside as f64).max(0.0);
+        f64::from_bits(self.shared.from.load(Relaxed)) + out / RATE as f64
     }
     /// The song before is still heard.
     pub fn fading(&self) -> bool {
@@ -341,6 +377,8 @@ fn fill(s: &Shared, dsp: &mut Dsp, out: &mut [f32]) {
         dsp.ears.set(c);
     }
     s.clock.store(dsp.clock().to_bits(), Relaxed);
+    let k = s.karaoke.load(Relaxed);
+    dsp.set_karaoke(karaoke::Settings { on: k > 0, strength: k.saturating_sub(1) });
     dsp.set_volume(s.volume.load(Relaxed));
     if !s.paused.load(Relaxed) && !s.desk.on() {
         let mut r = s.ring.lock().unwrap();
@@ -361,6 +399,7 @@ fn fill(s: &Shared, dsp: &mut Dsp, out: &mut [f32]) {
                 r.old = None;
             }
         }
+        dsp.karaoke.song(r.song, r.old.is_some());
         drop(r);
         s.room.notify_all();
     } else {
@@ -369,7 +408,7 @@ fn fill(s: &Shared, dsp: &mut Dsp, out: &mut [f32]) {
     match s.heard.try_lock() {
         Ok(mut h) => {
             // The limiter holds the sound back a little more.
-            (h.from, h.when) = (h.at, now + Duration::from_micros(s.late.load(Relaxed) as u64) + Duration::from_secs_f64(dsp.delay() as f64 / RATE as f64));
+            (h.from, h.when) = (h.at, now + Duration::from_micros(s.late.load(Relaxed) as u64) + Duration::from_secs_f64(dsp.rest() as f64 / RATE as f64));
             dsp.process(out, |x| {
                 let at = h.at as usize % BACK;
                 h.last[at] = x;
@@ -378,6 +417,8 @@ fn fill(s: &Shared, dsp: &mut Dsp, out: &mut [f32]) {
         }
         Err(_) => dsp.process(out, |_| {}),
     }
+    s.inside.store(dsp.delay() as u32, Relaxed);
+    s.found.store(dsp.karaoke.number() << 3 | dsp.karaoke.found() as u64, Relaxed);
 }
 
 /// Turn decoded sound of any rate or channel count into stereo at RATE. Keeps its place between calls.
@@ -610,6 +651,92 @@ mod tests {
         o.start(5.0);
         o.heard_at(when, &mut seen);
         assert!(seen[FFT / 2] > 0.0);
+    }
+
+    /// Karaoke holds the sound back. The time for the lyrics and the pictures must know.
+    #[test]
+    fn karaoke_stays_in_time_through_pauses_jumps_and_fades() {
+        let o = Output::new();
+        let f = o.feed();
+        o.set_volume(100);
+        let turn = o.start(60.0);
+        // Every frame carries its own number, a little different on the two sides.
+        let all: Vec<f32> = (0..40_000).flat_map(|i| [i as f32 / 50_000.0, i as f32 / 52_000.0]).collect();
+        assert!(f.push(turn, &all));
+        o.set_karaoke(karaoke::Settings { on: true, strength: 0 });
+        let (mut d, mut out, mut seen) = (Dsp::new(RATE), [0.0; 882], [0.0; FFT]);
+        (0..40).for_each(|_| fill(&o.shared, &mut d, &mut out));
+        assert!(d.delay() > 2000 && d.delay() as f32 / (RATE as f32) < 0.055);
+        let here = ((o.position() - 60.0) * RATE as f64) as f32;
+        let last = out[880] * 50_000.0;
+        assert!((here - last).abs() < 3.0, "the time says frame {here}, and {last} came out");
+        // The picture of the moment that the last piece is heard.
+        let when = o.shared.heard.lock().unwrap().when;
+        o.heard_at(when - Duration::from_millis(30), &mut seen);
+        let mean = (1.0 / 50_000.0 + 1.0 / 52_000.0) / 2.0;
+        let (want, got) = (out[0] * 50_000.0 + (d.rest() as f32) - 0.03 * RATE as f32, seen[FFT / 2] / mean);
+        assert!((got - want).abs() < 3.0, "frame {got}, not {want}");
+
+        // Now with everything that can happen to it.
+        o.set_karaoke(karaoke::Settings { on: true, strength: 100 });
+        let sound = |hz: f32| -> Vec<f32> { (0..RATE as usize).flat_map(|i| { let w = |h: f32| (std::f32::consts::TAU * (h * i as f32 / RATE as f32).fract()).sin() * 0.2; [w(hz) + w(200.0), w(hz)] }).collect() };
+        let a = o.start(0.0);
+        assert!(f.push(a, &sound(300.0)));
+        let mut run = |n: usize| (0..n).flat_map(|_| { fill(&o.shared, &mut d, &mut out); out }).collect::<Vec<f32>>();
+        run(20);
+        let b = o.start_over(0.0, 0.3);
+        assert!(f.push(b, &sound(350.0)));
+        let fade = run(50);
+        assert!(!o.fading());
+        // 200 Hz with 0.4 rises by 0.0114 from one frame to the next, both notes together by less than 0.03.
+        let most = fade.windows(3).map(|w| (w[2] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(most < 0.03, "a jump of {most}");
+        o.set_paused(true);
+        let rest = run(10);
+        assert!(rest[..2000].iter().any(|x| x.abs() > 0.05) && rest[8400..].iter().all(|x| x.abs() < 1e-3));
+        let at = o.position();
+        run(5);
+        assert_eq!(o.position(), at);
+        // Right after a jump the time never lies before the place that was chosen.
+        o.start(30.0);
+        assert_eq!(o.position(), 30.0);
+    }
+
+    #[test]
+    fn the_time_is_never_before_the_chosen_place_and_reaches_the_end() {
+        let o = Output::new();
+        let f = o.feed();
+        o.set_karaoke(karaoke::Settings { on: true, strength: 90 });
+        let (mut d, mut out) = (Dsp::new(RATE), [0.0; 882]);
+        // A line of the lyrics is lit as soon as it was clicked, also between two frames.
+        for at in [12.345678f32 as f64, 0.1f32 as f64, 199.99999] {
+            let turn = o.jump(at);
+            assert!(f.push(turn, &vec![0.1; 8820]));
+            for _ in 0..8 {
+                assert!(o.position() >= at, "{} before {at}", o.position());
+                fill(&o.shared, &mut d, &mut out);
+            }
+        }
+        let turn = o.start(0.0);
+        assert!(f.push(turn, &vec![0.1; 8820]));
+        f.end(turn);
+        (0..10).for_each(|_| fill(&o.shared, &mut d, &mut out));
+        assert!(o.finished() && o.position() == 0.1, "{}", o.position());
+    }
+
+    #[test]
+    fn a_jump_stays_in_the_same_song() {
+        let o = Output::new();
+        let (mut d, mut out) = (Dsp::new(RATE), [0.0; 882]);
+        o.start(0.0);
+        fill(&o.shared, &mut d, &mut out);
+        let one = d.karaoke.number();
+        o.jump(50.0);
+        fill(&o.shared, &mut d, &mut out);
+        assert_eq!(d.karaoke.number(), one);
+        o.start_over(0.0, 1.0);
+        fill(&o.shared, &mut d, &mut out);
+        assert_ne!(d.karaoke.number(), one);
     }
 
     #[test]

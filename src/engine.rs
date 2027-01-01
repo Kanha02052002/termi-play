@@ -328,7 +328,7 @@ impl Engine {
             self.end(p);
         }
         let Some((t, p)) = &self.now else { return };
-        self.turn = self.out.start(at);
+        self.turn = self.out.jump(at);
         self.out.energy().jump(self.turn, at);
         self.told = false;
         match p {

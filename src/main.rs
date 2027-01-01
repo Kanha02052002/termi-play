@@ -9,6 +9,7 @@ mod explore;
 mod focus;
 mod history;
 mod hearing;
+mod karaoke;
 mod limiter;
 mod link;
 mod local;
@@ -571,6 +572,7 @@ impl Main {
             beats.stretch(&mut want);
             self.app.beat(parts, hit, ms);
             self.app.room_clock = self.engine.out.surround_clock();
+            self.app.karaoke_found(self.engine.out.karaoke_found());
             self.app.clock = seconds();
             self.app.second = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.subsec_millis() as f64);
             self.app.advance(ms, &want);
@@ -813,6 +815,7 @@ impl Main {
                 }
             }),
             Cmd::Surround => self.engine.set_surround(&self.app.set.surround.clone()),
+            Cmd::Karaoke => self.engine.out.set_karaoke(self.app.set.karaoke),
             Cmd::Hearing => self.engine.out.set_hearing(self.app.set.hearing.curves(audio::RATE)),
             Cmd::HearingTest => {
                 if let Err(e) = self.engine.test() {
