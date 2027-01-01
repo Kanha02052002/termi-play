@@ -55,6 +55,10 @@ pub struct Settings {
     pub lyrics: bool,
     /// Folders with the user's own music.
     pub folders: Vec<PathBuf>,
+    /// What others see when listening together; empty until the user chooses one.
+    pub room_name: String,
+    /// Milliseconds by which the speakers are later than Windows knows, as some wireless ones are. Counts when listening together.
+    pub room_late: i16,
     /// Ambient light: off, soft or full. Empty until it is chosen: then it comes with the theme "Cover".
     pub ambient: String,
     /// What each ear gets a little more of.
@@ -78,7 +82,7 @@ pub struct Tube {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), karaoke: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), focus: Default::default(), ambient: String::new(), hearing: Default::default(), tube: Tube::default() }
+        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), karaoke: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), focus: Default::default(), ambient: String::new(), hearing: Default::default(), tube: Tube::default(), room_name: String::new(), room_late: 0 }
     }
 }
 
@@ -122,6 +126,8 @@ pub struct Session {
     pub looped: bool,
     /// The queue of the work, when something chosen in a break plays on.
     pub work: Option<Box<Session>>,
+    /// Added songs that a room interrupted, by their number, and where they go on.
+    pub left: Vec<(u64, Track, f64)>,
 }
 
 /// A file was damaged and has been put aside.

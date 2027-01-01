@@ -326,6 +326,8 @@ pub struct Song {
     renew: f64,
     /// For a file its size and when it was changed, as one number, so that another file at the same place is noticed. Otherwise 0.
     pub stamp: u64,
+    /// The YouTube song that plays in place of another service's.
+    pub copy: Option<String>,
 }
 
 impl Song {
@@ -362,7 +364,7 @@ impl Song {
     fn from_reader(reader: Reader) -> Result<Song, String> {
         let params = reader.0.default_track(TrackType::Audio).and_then(|t| t.codec_params.as_ref()?.audio()).ok_or("This song has no audio.")?;
         let decoder = symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default()).map_err(|_| "This song's audio can't be read.")?;
-        Ok(Song { reader, decoder, fit: None, raw: Vec::new(), out: Vec::new(), secs: 0, stamp: 0, web: None, top: Arc::default(), begins: 0.0, heard: 0.0, ended: false, renew: RENEW })
+        Ok(Song { reader, decoder, fit: None, raw: Vec::new(), out: Vec::new(), secs: 0, stamp: 0, copy: None, web: None, top: Arc::default(), begins: 0.0, heard: 0.0, ended: false, renew: RENEW })
     }
 
     /// The next bit of sound in `out`. False at the end of the song.

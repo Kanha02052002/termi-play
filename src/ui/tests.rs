@@ -55,6 +55,7 @@ fn answer(a: &mut App) {
                 a.hear(Event::Explore(None, Ok(fresh())));
                 a.hear(Event::Moods((0..30).map(|i| crate::explore::Mood { name: format!("Mood {i}"), key: format!("k{i}") }).collect()));
             }
+            Cmd::Together(n, o) => together::made_up(a, n, o),
             Cmd::Front(s, _) => a.hear(Event::Front(s, Ok(fresh()))),
             Cmd::Tube(n, what, more) => a.hear(Event::Tube(n, super::app::tube::made_up(&what, more.as_deref()))),
             Cmd::Explore(Some(k)) => a.hear(Event::Explore(Some(k), Ok(fresh()))),
@@ -140,7 +141,7 @@ fn nothing_breaks_or_moves_over_many_actions() {
 }
 
 fn many_actions(pics: bool, w: usize, h: usize) {
-    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGPB/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}RNy";
+    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGPB/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}RNyC";
     let mut a = app();
     // Half of the runs show all of YouTube on its page.
     a.set.tube.all = pics;
@@ -188,6 +189,7 @@ fn many_actions(pics: bool, w: usize, h: usize) {
         // Now and then minutes go by, so that rounds of work and breaks end.
         a.clock += if step % 40 == 0 { 290 } else { 1 };
         pass(&mut a, 30.0);
+        a.together_step(std::time::Instant::now(), None);
         let s = draw(&a, pics);
         sound(&s);
         // The Terminal theme has words in place of pictures.

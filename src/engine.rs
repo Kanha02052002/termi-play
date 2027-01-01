@@ -58,6 +58,8 @@ pub struct Engine {
     pub fade: f32,
     /// The song that is fading out.
     last: Option<Player>,
+    /// The YouTube song that plays in place of a Spotify song, and its length.
+    pub copy: Option<(String, u32)>,
 }
 
 /// One lookup at a time, so yt-dlp's memory is only ever used once.
@@ -90,7 +92,10 @@ fn open(t: &Track, file: Option<PathBuf>, stop: &Arc<AtomicBool>) -> Opened {
         let gone = hopeless(&e);
         (e, gone)
     })?;
-    Song::open(id, link, stop.clone()).map(Box::new).map_err(|e| (e, false))
+    Song::open(id, link, stop.clone()).map(|mut s| {
+        s.copy = other.clone();
+        Box::new(s)
+    }).map_err(|e| (e, false))
 }
 
 fn decode(mut song: Box<Song>, feed: Feed, mut turn: u64, mut at: f64, rx: Receiver<(u64, f64)>, tx: Sender<Msg>) {
@@ -124,7 +129,7 @@ impl Engine {
     pub fn new(tx: Sender<Msg>, eq: Equalizer, around: Surround, volume: u16) -> Engine {
         let out = Output::new();
         out.set_volume(volume);
-        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), asked: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None }
+        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), asked: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, copy: None }
     }
 
     pub fn set_equalizer(&mut self, eq: &Equalizer) {
@@ -273,6 +278,7 @@ impl Engine {
             return;
         }
         self.wanted = None;
+        self.copy = song.copy.clone().map(|c| (c, song.secs));
         self.turn = self.change(at);
         // The same song can come from another file than before, and a Spotify song from YouTube isn't the same recording.
         let other = match t.service {
@@ -304,6 +310,7 @@ impl Engine {
             return;
         }
         self.wanted = None;
+        self.copy = None;
         // Moving from one Spotify song to the next keeps its player running.
         // It has only one player, so its own songs fade only as far as their sound is here: about two seconds.
         self.turn = if matches!(self.now, Some((_, Player::Spotify))) || matches!(self.last, Some(Player::Spotify)) {

@@ -14,6 +14,7 @@ const LATE: u64 = 10;
 const MOST: usize = 4;
 /// Milliseconds in which a second enter was still meant for the page that closed.
 const TWICE: f64 = 500.0;
+const ROOM: &str = " The music is the room's.";
 const GO_ON: &str = " Press space to go on with your music.";
 
 /// The music of the work, while something else plays.
@@ -166,6 +167,7 @@ impl App {
             }
             (FocusJob::Skip, Some(r)) => self.focus_part(r.next(&self.set.focus, self.clock), 0),
             (FocusJob::Skip, None) => {}
+            (FocusJob::Back, _) if self.in_room() => self.say("The music is the room's. Your work queue waits."),
             (FocusJob::Back, _) => {
                 if self.rounds.aside.last().is_some_and(|a| a.stays) {
                     self.rounds.leave = true;
@@ -252,6 +254,9 @@ impl App {
             let m = if late > LATE { format!("The break is over, and {left} of work are left.{about}") } else { format!("Work for {left}.{about}") };
             return self.tell(m, lasts);
         }
+        if self.in_room() {
+            return self.say(format!("Break for {}.{ROOM}", minutes(r.left(self.clock).div_ceil(60))));
+        }
         (self.rounds.falling, self.rounds.leave) = (false, false);
         if self.lent() && self.picked() {
             self.stay();
@@ -274,6 +279,9 @@ impl App {
     /// The music of the work goes on if the break stopped it, or only gets ready for that. Returns what there is to
     /// say about it, and whether that has to wait for somebody.
     fn to_work(&mut self, play: bool) -> (String, bool) {
+        if self.in_room() {
+            return (ROOM.into(), false);
+        }
         (self.rounds.falling, self.rounds.leave) = (false, false);
         if self.lent() {
             if self.picked() {
@@ -318,7 +326,11 @@ impl App {
     fn focus_end(&mut self) {
         (self.rounds.falling, self.rounds.leave, self.rounds.waits) = (false, false, false);
         self.set_run(None);
-        if self.lent() {
+        if self.in_room() {
+            if let Some(a) = self.rounds.aside.last_mut() {
+                a.sleep = None;
+            }
+        } else if self.lent() {
             if self.picked() {
                 self.stay();
             } else {
@@ -327,6 +339,52 @@ impl App {
                 }
                 self.bring_back(false);
             }
+        }
+    }
+
+    // ---- a room in which others listen along ----
+
+    pub(super) fn resting(&self) -> bool {
+        self.rounds.run.is_some_and(|r| r.phase == Phase::Rest)
+    }
+
+    /// A room decides from now on, so the music of the work is there again to be put aside by it. Returns whether it
+    /// would play, and how much of its song was heard.
+    pub(super) fn focus_yields(&mut self) -> (bool, (f64, bool)) {
+        let waited = std::mem::take(&mut self.rounds.waits) && !self.ended;
+        let mut plays = waited || self.means_to_play();
+        self.rounds.falling = false;
+        let leave = std::mem::take(&mut self.rounds.leave);
+        if self.lent() && !self.picked() {
+            plays = !self.by_hand();
+            self.bring_back(false);
+        } else if leave {
+            self.bring_back(false);
+        } else if self.lent() {
+            self.stay();
+        }
+        (plays, self.rounds.heard.take().map_or((self.listened, self.counted), |h| (h.1, h.2)))
+    }
+
+    /// The own song goes on after a room. What was heard of it before counts.
+    pub(super) fn focus_heard(&mut self, id: Arc<str>, heard: (f64, bool)) {
+        self.rounds.heard = Some((id, heard.0, heard.1));
+    }
+
+    /// The guest left a room in a break, and the own music would play if it were none.
+    pub(super) fn focus_rests(&mut self) {
+        match self.break_list().filter(|_| self.rounds.aside.len() < MOST) {
+            Some((l, at)) => self.held(0, |a| a.focus_aside(l, at)),
+            None => self.rounds.waits = true,
+        }
+    }
+
+    /// The room that played the own queue is closed. What a round would have changed meanwhile happens now.
+    pub(super) fn focus_after_room(&mut self) {
+        if self.resting() {
+            self.rounds.falling = !self.lent() && self.means_to_play();
+        } else {
+            self.to_work(true);
         }
     }
 
@@ -349,6 +407,9 @@ impl App {
 
     fn focus_fade(&mut self) {
         let ms = self.t - std::mem::replace(&mut self.rounds.looked, self.t);
+        if self.in_room() {
+            (self.rounds.falling, self.rounds.leave) = (false, false);
+        }
         if self.rounds.falling {
             // Paused by hand: there is nothing to fade.
             if self.means_to_play() {
@@ -471,11 +532,15 @@ impl App {
         self.held(0, |a| a.bring_back_now(play))
     }
 
+    /// Paused by hand in the break: it stays quiet. A song that didn't start is no reason for that.
+    fn by_hand(&self) -> bool {
+        self.rounds.aside.last().is_some_and(|a| a.stopped) || self.pending.as_ref().map_or(self.loaded && self.paused && !self.ended, |p| p.hold)
+    }
+
     fn bring_back_now(&mut self, play: bool) -> bool {
         let (one, added) = if self.lent() && !self.picked() { (self.extra(), self.added_here()) } else { (None, self.queue.added.iter().map(|e| e.track.clone()).collect()) };
+        let by_hand = self.by_hand();
         let Some(own) = self.rounds.aside.pop() else { return false };
-        // Paused by hand in the break: it stays quiet. A song that didn't start is no reason for that.
-        let by_hand = own.stopped || self.pending.as_ref().map_or(self.loaded && self.paused && !self.ended, |p| p.hold);
         let play = play && !by_hand;
         self.pending = None;
         if !own.stays {
@@ -510,7 +575,7 @@ impl App {
     }
 
     /// Nothing is heard or held by the player, as after a start of the program.
-    fn silence(&mut self) {
+    pub(super) fn silence(&mut self) {
         self.fade_to(1.0);
         self.cmds.push(Cmd::Stop);
         (self.loaded, self.paused, self.ended, self.over, self.more) = (false, true, false, false, false);
@@ -524,7 +589,7 @@ impl App {
 
     /// What the program goes on with next time: never the break's list, but what the user chose, and the queues that wait.
     pub(super) fn focus_session(&self) -> Session {
-        let part = |q: &Queue, at: f64| Session { added: q.added.clone(), context: q.context.clone(), now: q.playing().cloned(), at, shuffle: q.shuffle, repeat: q.repeat, looped: true, work: None };
+        let part = |q: &Queue, at: f64| Session { added: q.added.clone(), context: q.context.clone(), now: q.playing().cloned(), at, shuffle: q.shuffle, repeat: q.repeat, looped: true, work: None, left: self.room_left(q) };
         let (mut s, rest) = match self.rounds.aside.split_last() {
             Some((own, rest)) if self.lent() && !self.picked() => {
                 let mut s = part(&own.queue, own.at);
@@ -536,7 +601,11 @@ impl App {
                 s.added.extend(here);
                 (s, rest)
             }
-            _ => (part(&self.queue, self.at), &self.rounds.aside[..]),
+            _ => {
+                // In a room it is what the guest put aside, never the room's.
+                let (q, at) = self.room_kept().unwrap_or((&self.queue, self.at));
+                (part(q, at), &self.rounds.aside[..])
+            }
         };
         for a in rest {
             s.work = Some(Box::new(Session { work: s.work.take(), ..part(&a.queue, a.at) }));
@@ -560,6 +629,7 @@ impl App {
             let mut queue = Queue::new(self.queue.added.len() as u64 + 11);
             (queue.shuffle, queue.repeat) = (s.shuffle, s.repeat);
             queue.restore(s.added, s.context, s.now);
+            self.room_restore(s.left);
             self.rounds.aside.insert(0, Aside { queue, at: s.at.max(0.0), next: None, sleep: None, undo: Vec::new(), heard: (0.0, false), key: String::new(), stays: true, stopped: false });
             work = s.work;
         }

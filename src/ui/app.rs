@@ -6,6 +6,7 @@ use super::vis::{self, BANDS};
 mod hearing;
 mod mend;
 mod pages;
+pub mod together;
 mod focus;
 use crate::bring;
 pub mod tube;
@@ -160,6 +161,8 @@ pub enum Cmd {
     Dropped(Vec<PathBuf>),
     SaveHistory,
     SaveDownloads,
+    /// Something about the room with this number.
+    Together(u32, crate::together::Order),
     /// The hearing profile changed.
     Hearing,
     /// Get the speakers ready for the tones.
@@ -218,6 +221,7 @@ pub enum Event {
     Music(Vec<local::Song>),
     /// Songs from outside, with a name for them, and whether they should play at once.
     Bring(String, Vec<Track>, bool),
+    Together(u32, crate::together::News),
     /// The colours of a song's cover.
     Tones(Track, super::ambient::Tones),
     Tube(u64, Result<crate::tube::Answer, String>),
@@ -313,6 +317,7 @@ pub enum Mode {
     /// What to do with the open playlist.
     Manage,
     Link(Service),
+    Together,
     /// Songs of a playlist that no longer play, with what can take their place.
     Broken,
     /// The copies of a song, best first.
@@ -335,6 +340,9 @@ pub enum Ask {
     ClientId(Service),
     ClientSecret,
     Tube,
+    RoomCode,
+    RoomAddress,
+    RoomName,
 }
 
 impl Ask {
@@ -351,6 +359,9 @@ impl Ask {
             Ask::ClientId(_) => "Paste the Client ID, then enter",
             Ask::ClientSecret => "Paste the client secret, then enter",
             Ask::Tube => "Search all of YouTube, then enter",
+            Ask::RoomCode => "The code of the room, then enter",
+            Ask::RoomAddress => "The address the room shows, then enter",
+            Ask::RoomName => "The name the others see, then enter",
         }
     }
 }
@@ -455,6 +466,7 @@ pub enum Job {
     KeepList,
     StopSaving,
     ClearDone,
+    Together(together::Near),
     Hearing(HearJob),
     Focus(focus::FocusJob),
     Tube(tube::TubeJob),
@@ -736,6 +748,7 @@ pub struct App {
     scanning: Option<usize>,
     pub carry: Option<Carry>,
     pub tube: tube::Tube,
+    together: together::Together,
     /// Seconds since 1970, told by the main loop.
     pub clock: u64,
     /// Milliseconds since that second began.
@@ -887,6 +900,7 @@ impl App {
             scanning: None,
             carry: None,
             tube: Default::default(),
+            together: Default::default(),
             clock: 0,
             second: 0.0,
             cmds: Vec::new(),
@@ -962,6 +976,7 @@ impl App {
             Arc::make_mut(&mut c.list).from = crate::queue::SIMILAR.into();
         }
         self.queue.restore(s.added, context, s.now);
+        self.room_restore(s.left);
         self.focus_restore(s.work);
         if let Some(t) = self.now().cloned() {
             // A song that was all but over starts again.
@@ -1154,6 +1169,7 @@ impl App {
                 Mode::Reuse => self.reuse_rows(),
                 Mode::Manage => self.manage_rows(),
                 Mode::Link(s) => self.link_rows(s),
+                Mode::Together => self.together_rows(),
                 Mode::Broken => self.broken_rows(),
                 Mode::Best => self.best_rows(),
                 Mode::Hearing => self.hear_rows(),
@@ -1363,6 +1379,9 @@ impl App {
 
     fn next_rows(&self) -> Vec<Row<'_>> {
         const FEW: usize = 5;
+        if self.follows() {
+            return self.room_rows();
+        }
         let mut o = Vec::new();
         let back: Vec<_> = self.queue.returning().take(3).collect();
         if !back.is_empty() {
@@ -1822,16 +1841,23 @@ impl App {
     }
 
     pub fn next_up(&self) -> Option<Pick> {
+        if self.follows() {
+            return self.room_next();
+        }
         self.queue.next(&|t| self.is_failed(t))
     }
 
     fn launch(&mut self, pick: Option<Pick>, track: Track, at: f64, auto: bool) {
+        if self.room_decides() {
+            return;
+        }
         // Somebody chose another song while one is heard: that one fades out.
         if !auto {
             self.fade_over();
             self.start_all = None;
         }
         self.whole = None;
+        let at = self.room_left_at(pick.as_ref(), at);
         self.pending = Some(Pending { track: track.clone(), pick, at, hold: auto && self.focus_holds(), since: self.t, auto });
         self.cmds.push(Cmd::Start(track, at));
     }
@@ -1858,6 +1884,10 @@ impl App {
     }
 
     fn advance_song(&mut self, auto: bool) {
+        // The room says when its next song comes.
+        if self.follows() && (auto || self.room_decides()) {
+            return;
+        }
         match self.next_up() {
             Some(p) => self.launch(Some(p.clone()), p.track, 0.0, auto),
             None => {
@@ -1877,6 +1907,9 @@ impl App {
     }
 
     fn previous(&mut self) {
+        if self.room_decides() {
+            return;
+        }
         if self.pending.is_some() {
             return self.cancel();
         }
@@ -1927,6 +1960,9 @@ impl App {
     }
 
     fn toggle(&mut self) {
+        if self.room_pause(None) {
+            return;
+        }
         self.more = false;
         if let Some(p) = &mut self.pending {
             p.hold = !p.hold;
@@ -1950,6 +1986,9 @@ impl App {
     }
 
     fn seek(&mut self, to: f64) {
+        if self.room_decides() {
+            return;
+        }
         let Some(t) = self.now() else { return };
         let end = t.secs as f64;
         let to = if end > 0.0 { to.clamp(0.0, (end - 1.0).max(0.0)) } else { to.max(0.0) };
@@ -2647,6 +2686,7 @@ impl App {
             }
             Ask::Folder | Ask::SaveDir | Ask::SaveName => self.page_answer(a, text),
             Ask::Tube => self.tube_search(text),
+            Ask::RoomCode | Ask::RoomAddress | Ask::RoomName => self.together_answer(a, text),
             Ask::ClientId(s) => match link::check(s, &text) {
                 Err(e) => self.warn(e),
                 Ok(()) if s == Service::YouTube => {
@@ -2810,6 +2850,7 @@ impl App {
                 self.cmds.push(Cmd::Save);
                 (0..3).for_each(|p| self.fix(p));
             }
+            Job::Together(n) => self.together_job(n),
             Job::Hearing(j) => self.hear_job(j),
             j => self.page_job(j),
         }
@@ -2988,6 +3029,9 @@ impl App {
     /// Play or pause for certain, also for a song that is still getting ready.
     pub fn set_playing(&mut self, on: bool) {
         self.end_test();
+        if self.room_pause(Some(!on)) {
+            return;
+        }
         if !on {
             // Similar songs that are still looked for don't start the music again.
             self.more = false;
@@ -3040,6 +3084,9 @@ impl App {
         }
         let asked = self.ask == Some(k);
         self.hush();
+        if self.room_key(k) {
+            return;
+        }
         let p = self.focus;
         let in_eq = p == 1 && self.mode == Mode::Equalizer;
         if p == 1 && self.mode == Mode::Surround {
@@ -3161,6 +3208,7 @@ impl App {
             Key::Char('S') => self.overlay(Mode::Surround),
             Key::Char('y') => self.karaoke(),
             Key::Char('O') => self.overlay(Mode::Manage),
+            Key::Char('C') => self.show_together(),
             Key::Char('B') => self.find_best(),
             Key::Char('N') => self.overlay(Mode::Focus),
             Key::Char('o') => match self.song() {
@@ -3479,6 +3527,7 @@ impl App {
         match e {
             Event::Started(t) => {
                 let Some(p) = self.pending.take_if(|p| p.track == t) else { return };
+                self.room_song_is_back(p.pick.as_ref());
                 let skipped = self.held(0, |a| p.pick.map_or(0, |k| a.queue.commit(k)));
                 // Songs from the quick answers learn their length when they start.
                 if let Some(n) = self.queue.now.as_mut().filter(|n| n.track.secs == 0) {
@@ -3721,6 +3770,7 @@ impl App {
             Event::Say(m, bad) => {
                 if bad { self.warn(m) } else { self.say(m) }
             }
+            Event::Together(n, e) => self.held(1, |a| a.together_news(n, e)),
             Event::Tones(t, c) => self.tint_news(&t, c),
             e => self.page_news(e),
         }
@@ -3978,7 +4028,7 @@ impl App {
             Some(Lyrics::Timed(v)) if self.sounding() => v.iter().find(|l| l.at as f64 > self.at).map_or(1000.0, |l| (l.at as f64 - self.at) * 1000.0 + 5.0),
             _ => 1000.0,
         };
-        note.min(self.focus_due()).min(ask).min(line).min(if rest > 0.0 { rest } else { 1000.0 }).clamp(10.0, 1000.0)
+        note.min(self.room_due()).min(self.focus_due()).min(ask).min(line).min(if rest > 0.0 { rest } else { 1000.0 }).clamp(10.0, 1000.0)
     }
 
     pub fn colours(&self) -> super::theme::Theme {
@@ -4053,6 +4103,7 @@ const HELP_B: &[(&str, &str)] = &[
     ("", ""),
     ("OTHER", ""),
     ("i", "accounts and memory"),
+    ("C", "listen together with others"),
     ("esc", "close, or cancel a starting song"),
     ("q", "quit"),
     ("mouse", "click, double-click, wheel, drag"),

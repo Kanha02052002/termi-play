@@ -146,7 +146,13 @@ impl Draw<'_> {
         self.s.fill(x, 0, box_w, ' ', pen);
         self.s.hit(x, 0, box_w, Act::Search);
         let from = x + 1 + self.icon(x + 1, 0, Icon::Search, "find", if typing { pen } else { th.pen(H2).on(ground) }) + 1;
-        let room = (x + box_w).saturating_sub(from + 1);
+        let mut room = (x + box_w).saturating_sub(from + 1);
+        // Stays as long as others can come in, whatever else is on the screen.
+        if let Some(sign) = a.room_sign() {
+            let at = self.s.right(x + box_w - 1, 0, sign, pen.bold());
+            self.s.hit(at, 0, sign.len(), Act::Key(Key::Char('C')));
+            room = at.saturating_sub(from + 1);
+        }
         // A secret is only shown as dots.
         let hidden = "•".repeat(if a.typing == Typing::Line(Ask::ClientSecret) { a.path.chars().count() } else { 0 });
         let text = match a.typing {
@@ -229,6 +235,7 @@ impl Draw<'_> {
             Mode::Reuse => "Copy a playlist",
             Mode::Manage => "This playlist",
             Mode::Link(_) => "Link an account",
+            Mode::Together => "Listen together",
             Mode::Broken => "Songs that no longer play",
             Mode::Best => "Best version",
             Mode::Visualizers => "Visualizers",
@@ -1245,7 +1252,7 @@ impl Draw<'_> {
                 (_, Mode::Equalizer) => vec![("left/right", "change", None, true), ("enter", "back to normal", Some(Enter), true), ("up/down", "next line", None, true), esc],
                 (_, Mode::Surround) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("drag", "place a sound", None, true), esc],
                 (_, Mode::Broken | Mode::Best) => vec![("enter", if song { "play" } else { "choose" }, Some(Enter), true), ("a", "add", Some(Char('a')), song), ("x", "leave out", Some(Char('x')), song && a.mode == Mode::Broken), esc],
-                (_, Mode::AddTo | Mode::Reuse | Mode::Manage | Mode::Link(_)) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
+                (_, Mode::AddTo | Mode::Reuse | Mode::Manage | Mode::Link(_) | Mode::Together) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
                 (_, Mode::Hearing) if a.testing() => vec![("space", "I hear it", Some(Char(' ')), true), ("any other key", "stop", Some(Esc), true)],
                 (_, Mode::Hearing) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
                 (_, Mode::Focus) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("up/down", "move", None, true), esc],
