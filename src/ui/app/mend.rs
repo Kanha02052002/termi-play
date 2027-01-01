@@ -19,8 +19,10 @@ struct Best {
 pub struct Mend {
     broken: Option<Broken>,
     best: Option<Best>,
-    /// Number of the newest check. An answer with another one comes too late.
+    /// Number of the newest check, the one that runs, and one that was stopped and has yet to tell what it found.
     number: u64,
+    runs: Option<u64>,
+    stopped: Option<u64>,
     /// When rows last came or went by themselves.
     moved: Option<f64>,
 }
@@ -61,7 +63,7 @@ impl App {
             o.push(Row::Note(format!("{} couldn't be checked and {} as {}.", count(b.unsure, "song"), if b.unsure == 1 { "stays" } else { "stay" }, if b.unsure == 1 { "it is" } else { "they are" })));
         }
         let of = |s: &crate::repair::Swap| format!("{} by {}: {}.", cut(&s.was.title, 50), cut(&s.was.artist, 30), s.why);
-        let sure = b.swaps.iter().filter(|s| s.sure).count();
+        let sure = b.swaps.iter().filter(|s| s.sure && s.now.is_some()).count();
         for (yes, head) in [(true, "THESE CAN BE REPLACED"), (false, "LENGTH NOT KNOWN, LISTEN FIRST")] {
             let some = b.swaps.iter().enumerate().filter_map(|(i, s)| Some((i, s, s.now.as_ref().filter(|_| s.sure == yes)?)));
             for (n, (i, s, now)) in some.enumerate() {
@@ -235,9 +237,13 @@ impl App {
         true
     }
 
-    /// The check that runs is no longer wanted.
-    pub(super) fn forget_check(&mut self) {
-        self.mend.number += 1;
+    /// The check that runs shall stop. It still tells what it found.
+    pub(super) fn stop_check(&mut self) {
+        let Some(n) = self.mend.runs.take() else { return };
+        self.mend.stopped = Some(n);
+        if self.mode == Mode::Manage {
+            self.rows_moved();
+        }
     }
 
     /// Start a check, or go on with one that ended early.
@@ -251,6 +257,7 @@ impl App {
         }
         let before = self.mend.broken.clone().filter(|b| go_on && b.id == p.id);
         self.mend.number += 1;
+        (self.mend.runs, self.mend.stopped) = (Some(self.mend.number), None);
         self.cmds.push(Cmd::Repair(self.mend.number, p, before));
         self.held(1, |a| {
             // What was found stays until there is more, in case the next answers don't come.
@@ -312,10 +319,34 @@ impl App {
         }
     }
 
-    pub(super) fn broken_news(&mut self, number: u64, b: Broken) {
-        // Stopped, or a newer check runs.
-        if number != self.mend.number || self.work.is_none() {
+    /// What was chosen while the check ran stays chosen: songs that were left out, and songs that are no longer in the list.
+    fn keep_choices(&self, b: &mut Broken) {
+        let Some(p) = self.own.get(b.id) else { return };
+        b.left.retain(|t| p.tracks.contains(t));
+        b.swaps.retain(|s| p.tracks.contains(&s.was));
+        let out = self.mend.broken.iter().filter(|o| o.id == b.id).flat_map(|o| &o.swaps).filter(|s| s.now.is_none() && s.searched);
+        for o in out {
+            b.swaps.iter_mut().filter(|s| s.was == o.was).for_each(|s| *s = o.clone());
+        }
+    }
+
+    pub(super) fn broken_news(&mut self, number: u64, mut b: Broken) {
+        self.keep_choices(&mut b);
+        let here = matches!(self.mode, Mode::Manage | Mode::Broken);
+        if self.mend.stopped.take_if(|n| *n == number).is_some() {
+            // Only kept, so that it can go on. Something else may be going on by now.
+            let some = self.own.get(b.id).is_some() && (!b.swaps.is_empty() || b.open() > 0);
+            if let (true, "Stopped.", Some(e)) = (some, self.msg.as_str(), b.end) {
+                self.say(e);
+            }
+            self.held(1, |a| a.mend.broken = some.then_some(b));
+            if here {
+                self.rows_moved();
+            }
             return;
+        }
+        if self.mend.runs.take_if(|n| *n == number).is_none() {
+            return; // a newer check runs
         }
         let (id, end) = (b.id, b.end);
         let name = self.own.get(id).map(|p| cut(&p.name, 30));
@@ -325,7 +356,10 @@ impl App {
             a.work = None;
             a.mend.broken = (name.is_some() && (gone > 0 || b.open() > 0)).then_some(b);
         });
-        self.rows_moved();
+        // On another page nothing moved.
+        if here {
+            self.rows_moved();
+        }
         let Some(name) = name else { return };
         let n = format!("{} in {name} no longer {}.", count(gone, "song"), if gone == 1 { "plays" } else { "play" });
         // It opens by itself only for somebody who waits for it.
@@ -337,7 +371,7 @@ impl App {
             return self.warn(if gone > 0 { format!("{n} {e}") } else { e.into() });
         }
         self.say(match (gone, unsure.is_empty()) {
-            (0, true) => format!("Every YouTube song in {name} still plays."),
+            (0, true) => format!("Every YouTube song that was checked in {name} still plays."),
             (0, false) => format!("No song in {name} is known to be gone.{unsure}"),
             _ if waits => format!("{n}{unsure}"),
             _ => format!("{n} Open it and press O to see more."),

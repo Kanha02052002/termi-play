@@ -2670,7 +2670,7 @@ impl App {
             }
             Job::Repair | Job::ShowBroken | Job::GoOn | Job::SwapAll | Job::SwapOne(_) | Job::KeepAll | Job::UseCopy(_) => self.mend_job(j),
             Job::StopWork => {
-                self.forget_check();
+                self.stop_check();
                 self.work = None;
                 self.cmds.push(Cmd::StopWork);
                 self.fix(1);
@@ -2942,6 +2942,10 @@ impl App {
         if self.wide && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Enter | Key::Tab | Key::BackTab | Key::PageUp | Key::PageDown | Key::Home | Key::End | Key::Delete | Key::Char('j' | 'k' | 'h' | 'l' | 'a' | 'A' | 'x' | 'J' | 'K' | 'g' | 'G' | 'c' | 'f')) {
             return;
         }
+        // The second enter of two, on a row that wasn't there for the first. What the first one did stays told.
+        if k == Key::Enter && self.focus == 1 && self.settling() {
+            return;
+        }
         let asked = self.ask == Some(k);
         self.hush();
         let p = self.focus;
@@ -3011,7 +3015,6 @@ impl App {
             Key::Char('R') => self.renew(),
             Key::Char('{') => self.fold(0),
             Key::Char('}') => self.fold(2),
-            Key::Enter if p == 1 && self.settling() => {}
             Key::Enter => self.activate(p),
             Key::Esc => self.back(),
             Key::Char(c @ '1'..='3') => {
@@ -3229,6 +3232,9 @@ impl App {
 
     /// A click on something: what, and how far along it from 0 to 1.
     pub fn click(&mut self, act: Act, along: f32) {
+        if matches!(act, Act::Pick(1, _) | Act::Start(1, _) | Act::Button(1, _)) && self.settling() {
+            return;
+        }
         let again = self.clicked.1 == Some(act) && self.t - self.clicked.0 < 450.0;
         self.clicked = (self.t, Some(act));
         if !matches!(act, Act::Key(_)) {
@@ -3255,8 +3261,6 @@ impl App {
             }
             Act::Volume => self.volume((along * MAX_VOLUME as f32 / 5.0).round() as i32 * 5),
             Act::Move(d) => self.swap(d),
-            // The second click of two, on a row that wasn't there for the first.
-            Act::Pick(1, _) | Act::Start(1, _) | Act::Button(1, _) if self.settling() => {}
             Act::Pick(p, i) | Act::Start(p, i) | Act::Button(p, i) => {
                 self.go(p);
                 if self.sel[p] != i {
