@@ -262,6 +262,44 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// Notes in the log which step of the loop held up the screen. No names or titles, only the step and how long.
+struct Pace {
+    from: Instant,
+    limit: Duration,
+    left: u32,
+}
+
+impl Pace {
+    fn new() -> Pace {
+        let limit = std::env::var("TERMI_PLAY_PACE").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
+        Pace { from: Instant::now(), limit: Duration::from_millis(limit), left: 400 }
+    }
+    fn step(&mut self, name: &str) {
+        let took = self.from.elapsed();
+        if took >= self.limit && self.left > 0 {
+            self.left -= 1;
+            store::log(&format!("slow: {name} {} ms", took.as_millis()));
+        }
+        self.from = Instant::now();
+    }
+}
+
+/// When to draw again, after a frame was drawn now.
+///
+/// A key or the mouse draws before the next frame is due. That mustn't move the next frame: each movement would push it further away, and the animation would stand still until then.
+fn next_frame(due: Instant, now: Instant, step: Duration) -> Instant {
+    if due > now {
+        due.min(now + step)
+    } else if due + step > now {
+        due + step
+    } else {
+        now + step
+    }
+}
+
+/// A mouse can report a thousand movements a second; the terminal needn't show more than this many pictures of them.
+const CLOSEST: Duration = Duration::from_millis(12);
+
 struct Main {
     app: App,
     engine: Engine,
@@ -364,6 +402,8 @@ impl Main {
         let (mut w, mut h) = crossterm::terminal::size().map_or((120, 30), |s| (s.0 as usize, s.1 as usize));
         let mut memory = Instant::now() - Duration::from_secs(60);
         let mut tidy: (Option<Arc<str>>, Option<Instant>) = (None, None);
+        let mut pace = Pace::new();
+        let mut drawn = Instant::now() - CLOSEST;
         loop {
             // Sleep until something happens or the next frame is due.
             let mut batch = Vec::new();
@@ -372,6 +412,7 @@ impl Main {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
+            pace.from = due.max(pace.from).min(Instant::now());
             batch.extend(rx.try_iter());
             // Pasted text arrives as very fast typing; gather all of it, or its first letters would act as keys.
             // Hundreds of dropped files are one text too; cut in two, its rest would look like a search.
@@ -393,7 +434,9 @@ impl Main {
             let now = Instant::now();
             let ms = (now - last).as_secs_f64() * 1000.0;
             last = now;
+            pace.step("late");
             self.engine.watch();
+            pace.step("sound device");
             if self.engine.spotify.as_ref().is_some_and(|s| s.dead()) {
                 self.engine.spotify_gone();
                 self.app.hear(Event::Account(Service::Spotify, Account::Busy));
@@ -420,6 +463,7 @@ impl Main {
                 self.app.memory = win::memory_mb();
             }
 
+            pace.step("music");
             let mut typed = Vec::new();
             for m in batch {
                 match m {
@@ -449,15 +493,18 @@ impl Main {
                 }
             }
             self.keys(typed);
+            pace.step("answers");
             self.news();
             self.commands();
             self.news();
+            pace.step("commands");
             if self.app.quit {
                 return;
             }
             if self.saved.elapsed() > Duration::from_secs(15) {
                 self.save_session(false);
             }
+            pace.step("saving");
 
             // Starting a song and its cover loads much that isn't needed afterwards, so it goes back to Windows once.
             if let Some(t) = self.app.now().filter(|t| tidy.0.as_ref() != Some(&t.id) && self.engine.playing()) {
@@ -467,30 +514,39 @@ impl Main {
                 tidy.1 = None;
                 win::trim();
             }
+            pace.step("memory");
 
             if let Some(p) = &self.panel {
                 let a = &self.app;
                 p.show(a.now().filter(|_| self.engine.playing()).map(|t| media::Now { title: &t.title, artist: &t.artist, cover: t.cover.as_deref(), secs: t.secs as f64, at: a.at, playing: a.means_to_play() }).as_ref());
             }
             let fps = self.app.rate();
+            pace.step("media keys");
             let now = Instant::now();
-            if urgent || now >= due {
+            if now < due && now < drawn + CLOSEST {
+                if urgent {
+                    due = due.min(drawn + CLOSEST);
+                }
+            } else if urgent || now >= due {
+                drawn = now;
                 if w >= 4 && h >= 4 {
                     self.app.resize(w, h);
                     let s = ui::draw::draw(&self.app, self.pics);
+                    pace.step("drawing");
                     let mut bytes = painter.paint(&s, &mut self.pictures).to_string();
+                    pace.step("painting");
                     bytes += &tab.update(self.app.now().filter(|_| !self.app.ended), !self.app.sounding(), self.app.colours().get(ui::theme::Role::Bg));
                     if !bytes.is_empty() {
                         let mut o = std::io::stdout().lock();
                         // Show the whole change at once.
                         let _ = write!(o, "\x1b[?2026h{bytes}\x1b[?2026l").and_then(|_| o.flush());
                     }
+                    pace.step("terminal");
                     self.hits = Some(s);
                 }
                 win::fine(fps >= 15);
                 due = if fps > 0 {
-                    let step = Duration::from_micros(1_000_000 / fps as u64);
-                    if due + step > now { due + step } else { now + step }
+                    next_frame(due, now, Duration::from_micros(1_000_000 / fps as u64))
                 } else {
                     // Wake when the clock on screen changes.
                     let tick = if self.app.sounding() { 1000.0 - (self.app.at.fract() * 1000.0) } else { 1000.0 };
@@ -1240,5 +1296,35 @@ impl Work {
             std::thread::sleep(Duration::from_millis(120));
         }
         if o.is_empty() { Err("None of these songs could be found.".into()) } else { Ok((o, missing)) }
+    }
+}
+
+#[cfg(test)]
+mod frames {
+    use super::*;
+
+    #[test]
+    fn moving_the_mouse_never_holds_up_the_animation() {
+        let step = Duration::from_micros(33_333);
+        let start = Instant::now();
+        // Three seconds of a mouse that reports 125 times a second, and every report draws at once.
+        let mut due = start;
+        for i in 0..375 {
+            due = next_frame(due, start + Duration::from_millis(i * 8), step);
+        }
+        let end = start + Duration::from_millis(374 * 8);
+        assert!(due <= end + step, "the next frame comes {} ms after the mouse stopped", (due - end).as_millis());
+    }
+
+    #[test]
+    fn frames_keep_an_even_beat() {
+        let step = Duration::from_micros(33_333);
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        // A little late: the next one is still on the beat. Very late: no rush to catch up.
+        assert_eq!(next_frame(start, start + ms(4), step), start + step);
+        assert_eq!(next_frame(start, start + ms(500), step), start + ms(500) + step);
+        // After a quiet second the animation starts right away.
+        assert_eq!(next_frame(start + ms(900), start, step), start + step);
     }
 }

@@ -48,6 +48,8 @@ pub struct Engine {
     wanted: Option<(Track, f64)>,
     told: bool,
     checked: Instant,
+    /// The answer to which speakers are in use, while Windows is asked.
+    asked: Option<Receiver<Option<String>>>,
     pub spotify: Option<crate::spotify::Spotify>,
     pub news: Vec<News>,
     /// Saved copies of YouTube songs, by the song's id.
@@ -122,7 +124,7 @@ impl Engine {
     pub fn new(tx: Sender<Msg>, eq: Equalizer, around: Surround, volume: u16) -> Engine {
         let out = Output::new();
         out.set_volume(volume);
-        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None }
+        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), asked: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None }
     }
 
     pub fn set_equalizer(&mut self, eq: &Equalizer) {
@@ -355,7 +357,21 @@ impl Engine {
         let wait = if self.out.broken() { 300 } else { 2000 };
         if self.now.is_some() && self.checked.elapsed() > Duration::from_millis(wait) {
             self.checked = Instant::now();
-            let _ = self.out.open(&self.eq, &self.around);
+            if self.asked.is_none() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.asked = Some(rx);
+                let _ = std::thread::Builder::new().name("speakers".into()).stack_size(256 << 10).spawn(move || tx.send(Output::default_id()));
+            }
+        }
+        match self.asked.as_ref().map(|a| a.try_recv()) {
+            Some(Ok(id)) => {
+                self.asked = None;
+                if self.now.is_some() && self.out.elsewhere(id.as_ref()) {
+                    let _ = self.out.open(&self.eq, &self.around);
+                }
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => self.asked = None,
+            _ => {}
         }
     }
 

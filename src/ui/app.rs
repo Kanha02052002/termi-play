@@ -3198,7 +3198,7 @@ impl App {
             return 30;
         }
         if self.stage_seen() && (self.sounding() || self.loud() > 0.0) {
-            return if self.set.effects == "full" { 30 } else { 15 };
+            return 30;
         }
         // The progress line moves one dot at a time.
         let secs = self.now().map_or(0, |t| t.secs).max(1);
@@ -3249,24 +3249,29 @@ impl App {
         }
         self.hits.truncate(48);
         if self.sounding() {
-            self.travel += ms.min(200.0) * (0.35 + 0.5 * parts.voice as f64 + 1.9 * (parts.kick as f64).powi(2));
+            self.travel += ms.min(200.0) * self.tempo() * (0.35 + 0.5 * parts.voice as f64 + 1.9 * (parts.kick as f64).powi(2));
         }
+    }
+
+    /// Calm effects move slower, but just as smoothly.
+    fn tempo(&self) -> f64 {
+        if self.set.effects == "calm" { 0.5 } else { 1.0 }
     }
 
     /// Time passes. `want` is how loud each band is now.
     pub fn advance(&mut self, ms: f64, want: &[f32; BANDS]) {
         self.t += ms;
         let (still, seen) = (self.set.effects == "off", self.stage_seen());
-        let part = ms.min(400.0);
+        let (part, tempo) = (ms.min(400.0), self.tempo());
         if !still && seen {
             let mut left = part;
             while left > 0.0 {
                 let d = left.min(8.0);
                 left -= 8.0;
                 if self.sounding() {
-                    self.vt += d;
+                    self.vt += d * tempo;
                 }
-                self.physics(d as f32, want);
+                self.physics((d * tempo) as f32, want);
                 if self.vt - self.past_at >= 60.0 {
                     self.past_at = self.vt;
                     self.past.push_front(self.band);
@@ -3274,7 +3279,7 @@ impl App {
                 }
             }
         } else if self.sounding() {
-            self.vt += part;
+            self.vt += part * tempo;
         }
         if seen && self.set.visualizer_turns == "time" && self.sounding() && self.t - self.vis_at >= 30_000.0 {
             self.turn_vis();

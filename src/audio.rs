@@ -125,6 +125,16 @@ impl Output {
         Some((d, id))
     }
 
+    /// Which device Windows plays to now. Asking can take a while, so not on the thread that draws.
+    pub fn default_id() -> Option<String> {
+        Output::default_device().map(|d| d.1)
+    }
+
+    /// Whether `open` would have something to do, when this is the default device.
+    pub fn elsewhere(&self, id: Option<&String>) -> bool {
+        self.stream.is_none() || self.broken() || (id.is_some() && self.device.as_ref() != id)
+    }
+
     /// Open the default device, or move to it when it has changed. True when sound can play.
     pub fn open(&mut self, eq: &Equalizer, around: &Surround) -> Result<(), String> {
         let (d, id) = Output::default_device().ok_or("No speakers or headphones were found.")?;
