@@ -41,6 +41,15 @@ pub struct Mark {
     pub open: Vec<String>,
 }
 
+impl Mark {
+    fn took_out(&mut self, id: &std::sync::Arc<str>) {
+        self.gone.retain(|g| g != id);
+        self.gone.push(id.clone());
+        let over = self.gone.len().saturating_sub(MAX_GONE);
+        self.gone.drain(..over);
+    }
+}
+
 /// More songs than this that were taken out aren't remembered; the oldest are forgotten first.
 const MAX_GONE: usize = 1000;
 
@@ -135,12 +144,18 @@ impl Playlists {
         let p = self.get_mut(id)?;
         let t = (at < p.tracks.len()).then(|| p.tracks.remove(at))?;
         if let Some(m) = &mut p.from {
-            m.gone.retain(|g| *g != t.id);
-            m.gone.push(t.id.clone());
-            let over = m.gone.len().saturating_sub(MAX_GONE);
-            m.gone.drain(..over);
+            m.took_out(&t.id);
         }
         Some(t)
+    }
+
+    /// These songs gave way to other copies, or are back again. An import mustn't bring back those that aren't there.
+    pub fn replaced(&mut self, id: u64, songs: &[Track]) {
+        let Some(p) = self.get_mut(id) else { return };
+        let Some(m) = &mut p.from else { return };
+        for t in songs {
+            if p.tracks.contains(t) { m.gone.retain(|g| *g != t.id) } else { m.took_out(&t.id) }
+        }
     }
 
     /// Undo `drop_song`. False when the playlist is gone.
