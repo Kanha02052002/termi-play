@@ -78,7 +78,9 @@ pub struct Karaoke {
     away: Vec<f32>,
     at: usize,
     window: Vec<f32>,
-    turns: Vec<(f32, f32)>,
+    /// Cosines and sines for every round of the transform, one round after the other, so that several are worked on at once.
+    cos: Vec<f32>,
+    sin: Vec<f32>,
     swap: Vec<u16>,
     re: Vec<f32>,
     im: Vec<f32>,
@@ -124,6 +126,7 @@ impl Karaoke {
         let first = (1..n / 2).find(|k| hz(*k) > VOICE[0]).unwrap_or(1);
         let share: Vec<f32> = (first..n / 2).map(hz).take_while(|f| *f < VOICE[3]).map(|f| ramp(f, VOICE[0], VOICE[1]) * (1.0 - ramp(f, VOICE[2], VOICE[3]))).collect();
         let notes = share.len();
+        let turns: Vec<f32> = (0..bits).flat_map(|b| (0..1 << b).map(move |k| -PI * k as f32 / (1 << b) as f32)).collect();
         Karaoke {
             n,
             hop: (n / OVER) as f32 / rate,
@@ -131,7 +134,8 @@ impl Karaoke {
             away: vec![0.0; n],
             at: 0,
             window: (0..n).map(|i| (PI * i as f32 / n as f32).sin()).collect(),
-            turns: (0..n / 2).map(|i| (-2.0 * PI * i as f32 / n as f32).sin_cos()).map(|(s, c)| (c, s)).collect(),
+cos: turns.iter().map(|t| t.cos()).collect(),
+            sin: turns.iter().map(|t| t.sin()).collect(),
             swap: (0..n).map(|i| ((i as u32).reverse_bits() >> (32 - bits)) as u16).collect(),
             re: vec![0.0; n],
             im: vec![0.0; n],
@@ -194,13 +198,13 @@ impl Karaoke {
 
     pub fn run(&mut self, l: f32, r: f32) -> (f32, f32) {
         let i = self.at;
-        self.at = (i + 1) % self.n;
+        self.at = (i + 1) & (self.n - 1);
         let [a, b] = std::mem::replace(&mut self.last[i], [l, r]);
         if !self.works() {
             return (l, r);
         }
         let away = std::mem::take(&mut self.away[i]);
-        if self.at % (self.n / OVER) == 0 {
+        if self.at & (self.n / OVER - 1) == 0 {
             self.piece();
         }
         self.mix = if self.on { (self.mix + self.glide).min(1.0) } else { self.mix - self.glide };
@@ -230,7 +234,7 @@ impl Karaoke {
         }
         // Both sides in one go: left as the real part, right as the imaginary one.
         for i in 0..n {
-            let (f, w, j) = (self.last[(at + i) % n], self.window[i], self.swap[i] as usize);
+            let (f, w, j) = (self.last[(at + i) & (n - 1)], self.window[i], self.swap[i] as usize);
             (self.re[j], self.im[j]) = (f[0] * w, f[1] * w);
         }
         self.turn_around();
@@ -296,7 +300,7 @@ impl Karaoke {
         }
         self.turn_around();
         for i in 0..n {
-            self.away[(at + i) % n] += self.re[i] * self.window[i];
+            self.away[(at + i) & (n - 1)] += self.re[i] * self.window[i];
         }
     }
 
@@ -308,17 +312,17 @@ impl Karaoke {
 
     /// From sound to notes (a Fourier transform). `re` and `im` are in swapped order before.
     fn turn_around(&mut self) {
-        let n = self.n;
-        let mut half = 1;
+        let (n, mut half) = (self.n, 1);
         while half < n {
-            let step = n / half / 2;
+            // The rounds before this one took 1, 2, 4... of them.
+            let (cos, sin) = (&self.cos[half - 1..half * 2 - 1], &self.sin[half - 1..half * 2 - 1]);
             for (re, im) in self.re.chunks_exact_mut(half * 2).zip(self.im.chunks_exact_mut(half * 2)) {
                 let ((ra, rb), (ia, ib)) = (re.split_at_mut(half), im.split_at_mut(half));
-                for (k, (((ra, rb), ia), ib)) in ra.iter_mut().zip(rb).zip(ia).zip(ib).enumerate() {
-                    let (c, s) = self.turns[k * step];
-                    let (x, y) = (*rb * c - *ib * s, *rb * s + *ib * c);
-                    (*rb, *ib) = (*ra - x, *ia - y);
-                    (*ra, *ia) = (*ra + x, *ia + y);
+                let (rb, ia, ib) = (&mut rb[..half], &mut ia[..half], &mut ib[..half]);
+                for k in 0..half {
+                    let (x, y) = (rb[k] * cos[k] - ib[k] * sin[k], rb[k] * sin[k] + ib[k] * cos[k]);
+                    (rb[k], ib[k]) = (ra[k] - x, ia[k] - y);
+                    (ra[k], ia[k]) = (ra[k] + x, ia[k] + y);
                 }
             }
             half *= 2;
@@ -644,7 +648,9 @@ mod tests {
             }
             (t.elapsed().as_secs_f64() * 1000.0 / 20.0, longest)
         };
-        let (off, with) = (time(Settings::default()), time(on(90)));
+        // The best of a few rounds: other programs take their share too.
+        let best = |s: Settings| (0..8).map(|_| time(s)).fold((f64::MAX, f64::MAX), |m, t| (m.0.min(t.0), m.1.min(t.1)));
+        let (off, with) = (best(Settings::default()), best(on(90)));
         println!("{:.2} ms for a second of sound, {:.2} without; slowest 10 ms: {:.2} ms", with.0, off.0, with.1);
         // Far more than it takes, for a busy PC and a build that isn't optimised.
         assert!(with.0 - off.0 < 100.0);

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ORIGIN: &str = "https://music.youtube.com";
 const SONGS_ONLY: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA==";
+const VIDEOS_ONLY: &str = "EgWKAQIQAWoKEAkQChAFEAMQBA==";
 /// Longest list that is loaded.
 const MAX_LIST: usize = 5000;
 /// Physical memory yt-dlp may use.
@@ -153,6 +154,39 @@ pub fn warm() {
 
 pub fn search(words: &str) -> Result<Vec<Track>, String> {
     Ok(songs(&ask("search", json!({"query": words, "params": SONGS_ONLY}), None)?))
+}
+
+/// What YouTube says about this song: whether it plays, and what kind of video it is. No sound is asked for.
+pub(crate) fn about(id: &str) -> Result<Value, String> {
+    ask("player", json!({"videoId": id}), None)
+}
+
+/// Whether YouTube's page for showing a video elsewhere doesn't know this one. False also when that isn't certain.
+pub(crate) fn missing(id: &str) -> Result<bool, String> {
+    if !valid_id(id) {
+        return Ok(false);
+    }
+    let r = net::agent().get(format!("https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v={id}")).call().map_err(|e| net::plain(&e))?;
+    no_page(r.status().as_u16())
+}
+
+/// Whether this answer means that there is no such video.
+fn no_page(status: u16) -> Result<bool, String> {
+    match status {
+        404 => Ok(true),
+        // 401 and 403 are also for songs that play, when their owner forbids showing them elsewhere.
+        200 | 400 | 401 | 403 => Ok(false),
+        n => Err(format!("YouTube answered {n}.")),
+    }
+}
+
+/// Songs, or videos, that match, each with YouTube's word for what it is.
+pub(crate) fn copies(words: &str, videos: bool) -> Result<Vec<(Track, String)>, String> {
+    Ok(kinds(&ask("search", json!({"query": words, "params": if videos { VIDEOS_ONLY } else { SONGS_ONLY }}), None)?))
+}
+
+fn kinds(v: &Value) -> Vec<(Track, String)> {
+    all(v, "musicResponsiveListItemRenderer").into_iter().filter_map(|r| Some((song(r)?, all(r, "musicVideoType").first().and_then(|k| k.as_str()).unwrap_or("").to_string()))).collect()
 }
 
 /// Host and the rest of a YouTube address. Addresses copied without https:// count too.
@@ -715,6 +749,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_page_that_is_missing_means_a_missing_song() {
+        assert_eq!(no_page(404), Ok(true));
+        for status in [200, 400, 401, 403] {
+            assert_eq!(no_page(status), Ok(false), "{status}");
+        }
+        assert!(no_page(429).is_err() && no_page(503).is_err());
+    }
+
+    #[test]
     fn a_song_and_its_video_are_one_song() {
         let e = |id: &str| json!({"playlistPanelVideoRenderer": {"videoId": id, "title": {"runs": [{"text": "T"}]}}});
         let v = json!({"contents": [e("aaaaaaaaaaa"), {"wrapper": {"primaryRenderer": e("bbbbbbbbbbb"), "counterpart": [{"counterpartRenderer": e("ccccccccccc")}]}}]});
@@ -738,6 +781,7 @@ mod tests {
         assert_eq!(s.len(), 4);
         assert_eq!((&*s[0].title, &*s[0].artist, s[0].secs, &*s[0].id), ("Kesariya (From \"Brahmastra\")", "Arijit Singh", 269, "NJAv_7lHUIU"));
         assert!(s[0].cover.as_ref().unwrap().contains("w120"));
+        assert!(kinds(&v).iter().all(|k| k.1.starts_with("MUSIC_VIDEO_TYPE_")), "{:?}", kinds(&v)[0].1);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use super::vis::{self, BANDS};
 use crate::explore;
 use crate::lyrics::{Line, Lyrics};
 use crate::queue::Repeat;
+use crate::repair::{Copies, Copy, Found, Swap};
 use crate::save::State;
 use crate::skip::Part;
 use crate::model::{List, Service, Track};
@@ -75,11 +76,22 @@ fn answer(a: &mut App) {
                 }
             }
             Cmd::Versions(v, list) => a.hear(Event::Versions((0..v.len()).map(|i| t(Service::YouTube, 70 + i)).collect(), list, 1)),
+            Cmd::Repair(n, p, _) => a.hear(Event::Repaired(n, broken(&p))),
+            Cmd::Best(s) => {
+                let found = (40..44).map(|i| Copy { track: t(Service::YouTube, i), yours: false, why: "official audio, same length, AAC 128 kbps".into() }).chain([Copy { track: s.clone(), yours: true, why: "someone's upload, AAC 128 kbps".into() }]).collect();
+                a.hear(Event::Best(s, Ok(Copies { all: found, note: None })));
+            }
             Cmd::Scan => a.hear(Event::Music(vec![])),
             Cmd::Load(id) => a.hear(Event::Loaded(id, Ok(List { from: String::new(), name: "Mix".into(), tracks: (60..80).map(|i| t(Service::YouTube, i)).collect() }))),
             _ => {}
         }
     }
+}
+
+/// Every YouTube song of a playlist is gone; each second one has a copy.
+fn broken(p: &crate::playlist::Playlist) -> Found {
+    let swaps: Vec<Swap> = p.tracks.iter().filter(|t| t.service == Service::YouTube).enumerate().map(|(i, s)| Swap { was: s.clone(), why: "it is private now", now: (i % 2 == 0).then(|| t(Service::YouTube, 80 + i)), sure: i % 4 == 0 || i % 2 == 0 && p.name == "Road trip", searched: true }).collect();
+    Found { id: p.id, checked: swaps.len() + 2, unsure: 1, left: Vec::new(), end: None, swaps }
 }
 
 fn keys(a: &mut App, s: &str) {
@@ -127,7 +139,7 @@ fn nothing_breaks_or_moves_over_many_actions() {
 }
 
 fn many_actions(pics: bool, w: usize, h: usize) {
-    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGP/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}Ry";
+    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGPB/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}Ry";
     let mut a = app();
     let id = a.own.create("Road trip 夜");
     (0..9).for_each(|i| assert!(a.own.add(id, &t(if i % 2 == 0 { Service::Spotify } else { Service::YouTube }, i))));
@@ -135,6 +147,7 @@ fn many_actions(pics: bool, w: usize, h: usize) {
     a.resize(w, h);
     a.key(Key::Enter);
     answer(&mut a);
+    a.energy = std::array::from_fn(|i| (i % 27) as u8);
     let home = fixed(&draw(&a, pics));
     assert!(home.len() >= if pics { 6 } else { 4 }, "{w}x{h}: {home:?}");
     let mut n = 99u64 + w as u64;
@@ -179,6 +192,310 @@ fn many_actions(pics: bool, w: usize, h: usize) {
             assert!(a.rows(p).is_empty() || a.sel[p] < a.rows(p).len(), "pane {p} {:?} sel {} of {} step {step} r {r} {w}x{h} {:?} {}", a.mode, a.sel[p], a.rows(p).len(), LETTERS[r / 10 % LETTERS.len()] as char, r % 10);
         }
     }
+}
+
+/// Choose the row that does this, and press enter, as somebody who looks first.
+fn press(a: &mut App, j: Job) {
+    pass(a, 600.0);
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Do(k, ..) if *k == j)).unwrap_or_else(|| panic!("no row for {j:?}"));
+    a.key(Key::Enter);
+}
+
+fn says(a: &App, t: &str) -> bool {
+    // Long notes stand in several rows.
+    a.rows(1).iter().filter_map(|r| if let Row::Note(n) | Row::Warn(n) = r { Some(n.as_str()) } else { None }).collect::<Vec<_>>().join(" ").contains(t)
+}
+
+fn mended() -> (App, u64) {
+    let mut a = app();
+    let id = a.own.create("Road trip");
+    (0..6).for_each(|i| assert!(a.own.add(id, &t(if i < 2 { Service::Spotify } else { Service::YouTube }, i))));
+    a.show_own();
+    open(&mut a, 1);
+    a.cmds.clear();
+    (a, id)
+}
+
+#[test]
+fn a_playlist_is_repaired_after_a_yes_and_undone() {
+    let (mut a, id) = mended();
+    let was = a.own.get(id).unwrap().tracks.clone();
+    a.key(Key::Char('O'));
+    press(&mut a, Job::Repair);
+    assert!(a.work.is_some() && matches!(&a.cmds[..], [Cmd::Repair(_, p, None)] if p.id == id));
+    press(&mut a, Job::Repair);
+    assert_eq!(a.cmds.len(), 1, "only one look at a time");
+    answer(&mut a);
+    assert!(a.mode == Mode::Broken && a.work.is_none());
+    assert!(says(&a, "4 of 6 YouTube songs no longer play. Nothing is changed without a yes.") && says(&a, "1 song couldn't be checked"));
+    assert!(!matches!(a.rows(1)[a.sel[1]], Row::Do(Job::SwapAll, ..)), "an enter too many must not be a yes");
+    assert_eq!(a.own.get(id).unwrap().tracks, was);
+    // Closing changes nothing, and it can be opened again.
+    a.key(Key::Esc);
+    press(&mut a, Job::ShowBroken);
+    // One is left out.
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Song(..))).unwrap();
+    a.key(Key::Char('x'));
+    press(&mut a, Job::SwapAll);
+    let now = a.own.get(id).unwrap().tracks.clone();
+    let changed: Vec<usize> = (0..6).filter(|i| now[*i] != was[*i]).collect();
+    assert_eq!((changed, now.len()), (vec![4], 6));
+    assert!(a.cmds.contains(&Cmd::SaveLists) && a.msg.contains("u to undo"), "{}", a.msg);
+    while a.mode != Mode::List {
+        a.key(Key::Esc);
+    }
+    a.key(Key::Char('u'));
+    let back = a.own.get(id).unwrap().tracks.clone();
+    assert!(back == was && back[4].title == was[4].title);
+}
+
+/// A playlist whose first two YouTube songs are gone, as a check would tell it.
+fn two_gone(a: &App, id: u64, sure: [bool; 2]) -> Found {
+    let p = a.own.get(id).unwrap();
+    let swaps = (0..2).map(|i| Swap { was: p.tracks[2 + i].clone(), why: "it is private now", now: Some(t(Service::YouTube, 80 + i)), sure: sure[i], searched: true }).collect();
+    Found { id, swaps, checked: 4, unsure: 0, left: Vec::new(), end: None }
+}
+
+/// Start a check by hand and give its number.
+fn check(a: &mut App) -> u64 {
+    if a.mode != Mode::Manage {
+        a.key(Key::Char('O'));
+    }
+    press(a, Job::Repair);
+    a.cmds.iter().rev().find_map(|c| if let Cmd::Repair(n, ..) = c { Some(*n) } else { None }).expect("no check")
+}
+
+fn row_is(a: &App, j: Job) -> bool {
+    matches!(a.rows(1)[a.sel[1]], Row::Do(k, ..) if k == j)
+}
+
+#[test]
+fn leaving_the_last_song_out_never_selects_the_yes() {
+    let (mut a, id) = mended();
+    let n = check(&mut a);
+    a.hear(Event::Repaired(n, two_gone(&a, id, [true; 2])));
+    let was = a.own.get(id).unwrap().tracks.clone();
+    // From the bottom up: what is left is above.
+    a.sel[1] = a.rows(1).iter().rposition(|r| matches!(r, Row::Song(..))).unwrap();
+    a.key(Key::Char('x'));
+    assert!(matches!(a.rows(1)[a.sel[1]], Row::Song(..)));
+    pass(&mut a, 600.0);
+    a.key(Key::Char('x'));
+    assert!(row_is(&a, Job::KeepAll));
+    pass(&mut a, 600.0);
+    a.key(Key::Enter);
+    assert!(a.own.get(id).unwrap().tracks == was && a.mode == Mode::Manage);
+}
+
+#[test]
+fn the_second_of_two_enters_hits_nothing() {
+    let (mut a, id) = mended();
+    a.key(Key::Char('O'));
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Do(Job::Repair, ..))).unwrap();
+    a.key(Key::Enter);
+    pass(&mut a, 100.0);
+    a.key(Key::Enter);
+    // The rows of the work came above, and the selection went along.
+    assert!(row_is(&a, Job::Repair) && a.cmds.len() == 1 && a.typing == Typing::No && a.work.is_some());
+    let Some(Cmd::Repair(n, ..)) = a.cmds.pop() else { panic!() };
+    // The view opens under an enter that was meant for the page before, even with the yes selected.
+    a.hear(Event::Repaired(n, two_gone(&a, id, [true; 2])));
+    let was = a.own.get(id).unwrap().tracks.clone();
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Do(Job::SwapAll, ..))).unwrap();
+    a.key(Key::Enter);
+    assert!(a.own.get(id).unwrap().tracks == was && a.mode == Mode::Broken);
+    pass(&mut a, 600.0);
+    a.key(Key::Enter);
+    let now = a.own.get(id).unwrap().tracks.clone();
+    assert!(now != was && a.mode == Mode::Manage && row_is(&a, Job::Repair));
+    a.cmds.clear();
+    a.key(Key::Enter);
+    assert!(a.cmds.is_empty() && a.own.get(id).unwrap().tracks == now, "the second enter of the yes");
+}
+
+/// Click where this row is, and once more on the same spot.
+fn click_twice(a: &mut App, j: Job) {
+    let i = a.rows(1).iter().position(|r| matches!(r, Row::Do(k, ..) if *k == j)).unwrap();
+    a.sel[1] = i;
+    a.fix(1);
+    // The list glides to its place.
+    (0..60).for_each(|_| pass(a, 30.0));
+    let s = draw(a, false);
+    let (x, y) = s.hits.iter().find(|h| matches!(h.act, Act::Pick(1, n) | Act::Start(1, n) if n == i)).map(|h| (h.x + 8, h.y)).expect("the row isn't on screen");
+    for _ in 0..2 {
+        let s = draw(a, false);
+        if let Some((act, dx, w)) = s.act_at(x, y) {
+            a.click(act, dx as f32 / w.max(1) as f32);
+        }
+        pass(a, 120.0);
+    }
+}
+
+#[test]
+fn the_second_of_two_clicks_hits_nothing() {
+    let (mut a, id) = mended();
+    a.resize(80, 24);
+    a.key(Key::Char('O'));
+    click_twice(&mut a, Job::Repair);
+    assert!(a.cmds.len() == 1 && a.mode == Mode::Manage && a.typing == Typing::No && a.own.get(id).is_some(), "{:?}", a.cmds);
+    let Some(Cmd::Repair(n, ..)) = a.cmds.pop() else { panic!() };
+    a.hear(Event::Repaired(n, two_gone(&a, id, [true; 2])));
+    pass(&mut a, 600.0);
+    a.cmds.clear();
+    click_twice(&mut a, Job::SwapAll);
+    assert!(a.cmds == [Cmd::SaveLists] && a.mode == Mode::Manage && a.own.get(id).is_some(), "{:?} {:?}", a.cmds, a.mode);
+    a.key(Key::Esc);
+    pass(&mut a, 600.0);
+    a.cmds.clear();
+    a.sel[1] = 2;
+    a.key(Key::Char('B'));
+    answer(&mut a);
+    pass(&mut a, 600.0);
+    a.cmds.clear();
+    click_twice(&mut a, Job::UseCopy(0));
+    assert!(a.cmds == [Cmd::SaveLists] && a.mode == Mode::List, "{:?}", a.cmds);
+}
+
+#[test]
+fn a_copy_of_unknown_length_is_only_replaced_by_itself() {
+    let (mut a, id) = mended();
+    let was = a.own.get(id).unwrap().tracks.clone();
+    let n = check(&mut a);
+    a.hear(Event::Repaired(n, two_gone(&a, id, [true, false])));
+    assert!(a.rows(1).iter().any(|r| matches!(r, Row::Head(h, _) if h == "LENGTH NOT KNOWN, LISTEN FIRST")));
+    press(&mut a, Job::SwapAll);
+    let now = a.own.get(id).unwrap().tracks.clone();
+    assert!(now[2] == t(Service::YouTube, 80) && now[3] == was[3]);
+    press(&mut a, Job::ShowBroken);
+    press(&mut a, Job::SwapOne(0));
+    assert!(a.own.get(id).unwrap().tracks[3] == t(Service::YouTube, 81) && a.mode == Mode::Manage);
+    a.key(Key::Char('u'));
+    a.key(Key::Char('u'));
+    assert_eq!(a.own.get(id).unwrap().tracks, was);
+}
+
+#[test]
+fn undo_after_a_song_was_put_back_by_hand_is_told_right() {
+    let (mut a, id) = mended();
+    a.sel[1] = 0;
+    a.key(Key::Char('x'));
+    let first = a.own.get(id).unwrap().tracks.clone();
+    a.sel[1] = 2;
+    a.key(Key::Char('B'));
+    answer(&mut a);
+    press(&mut a, Job::UseCopy(0));
+    a.own.add(id, &first[2]);
+    let now = a.own.get(id).unwrap().tracks.clone();
+    a.key(Key::Char('u'));
+    assert!(a.msg.contains("in the list again already") && a.own.get(id).unwrap().tracks == now, "{}", a.msg);
+    a.key(Key::Char('u'));
+    assert!(a.msg.contains("The song is back in the playlist") && a.own.get(id).unwrap().tracks.len() == now.len() + 1, "{}", a.msg);
+}
+
+#[test]
+fn a_refused_check_goes_on_later() {
+    let (mut a, id) = mended();
+    let n = check(&mut a);
+    let mut f = two_gone(&a, id, [true; 2]);
+    f.swaps.truncate(1);
+    (f.end, f.left) = (Some("YouTube doesn't want to answer."), vec![t(Service::YouTube, 5)]);
+    a.hear(Event::Repaired(n, f.clone()));
+    assert!(a.bad && a.msg.contains("doesn't want to answer") && a.mode == Mode::Broken && a.work.is_none());
+    // What was found can be used at once, and the rest is still there to go on with.
+    press(&mut a, Job::SwapAll);
+    a.cmds.clear();
+    press(&mut a, Job::GoOn);
+    assert!(matches!(&a.cmds[..], [Cmd::Repair(m, _, Some(b))] if *m != n && b.left == f.left && b.swaps.is_empty()), "{:?}", a.cmds);
+}
+
+#[test]
+fn an_answer_after_a_stop_changes_nothing() {
+    let (mut a, id) = mended();
+    let old = check(&mut a);
+    press(&mut a, Job::StopWork);
+    a.hear(Event::Work(Some("Checking songs: 3 of 4, 1 left".into())));
+    assert!(a.work.is_none(), "late progress");
+    let found = two_gone(&a, id, [true; 2]);
+    a.hear(Event::Repaired(old, found.clone()));
+    assert!(a.mode == Mode::Manage && !a.rows(1).iter().any(|r| matches!(r, Row::Do(Job::ShowBroken, ..))));
+    let new = check(&mut a);
+    a.hear(Event::Repaired(old, found.clone()));
+    assert!(a.work.is_some() && a.mode == Mode::Manage, "a newer check runs");
+    a.hear(Event::Repaired(new, found));
+    assert!(a.work.is_none() && a.mode == Mode::Broken);
+}
+
+#[test]
+fn a_repair_that_ends_elsewhere_only_says_so() {
+    let (mut a, _) = mended();
+    a.key(Key::Char('O'));
+    press(&mut a, Job::Repair);
+    a.key(Key::Char('/'));
+    answer(&mut a);
+    assert!(a.mode == Mode::Search && a.msg.contains("press O to see more"), "{}", a.msg);
+    // The playlist may be deleted before the answer comes.
+    let (mut a, id) = mended();
+    a.key(Key::Char('O'));
+    press(&mut a, Job::Repair);
+    a.own.remove(id);
+    answer(&mut a);
+    assert!(a.mode != Mode::Broken && a.work.is_none());
+}
+
+#[test]
+fn the_best_version_plays_or_takes_the_songs_place() {
+    let (mut a, id) = mended();
+    a.sel[1] = 3;
+    let was = a.own.get(id).unwrap().tracks.clone();
+    a.key(Key::Char('B'));
+    assert!(a.mode == Mode::Best && says(&a, "Looking for other copies") && a.cmds == [Cmd::Best(was[3].clone())]);
+    // Asked twice, looked for once.
+    a.key(Key::Esc);
+    a.key(Key::Char('B'));
+    assert_eq!(a.cmds.len(), 1);
+    answer(&mut a);
+    a.key(Key::Enter);
+    assert!(a.cmds.is_empty(), "the rows have only just come");
+    pass(&mut a, 600.0);
+    a.cmds.clear();
+    a.key(Key::Enter);
+    assert!(matches!(&a.cmds[..], [Cmd::Start(s, _)] if *s == t(Service::YouTube, 40)), "enter plays the best one");
+    press(&mut a, Job::UseCopy(1));
+    let now = a.own.get(id).unwrap().tracks.clone();
+    assert!(now[3] == t(Service::YouTube, 41) && now.len() == 6 && a.mode == Mode::List);
+    a.key(Key::Char('u'));
+    assert_eq!(a.own.get(id).unwrap().tracks, was);
+    // In Saved songs too.
+    a.open_list(0);
+    let was = a.library.saved.clone();
+    a.key(Key::Char('B'));
+    answer(&mut a);
+    press(&mut a, Job::UseCopy(0));
+    assert!(a.library.saved[0] == t(Service::YouTube, 40) && a.list.tracks[0] == a.library.saved[0] && a.cmds.contains(&Cmd::Save));
+    a.key(Key::Char('u'));
+    assert_eq!(a.library.saved, was);
+}
+
+#[test]
+fn a_search_result_has_no_place_to_take_and_a_failure_can_be_tried_again() {
+    let mut a = app();
+    a.key(Key::Char('/'));
+    a.paste("some words that are in no list");
+    pass(&mut a, 400.0);
+    answer(&mut a);
+    a.key(Key::Tab);
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Song(..))).unwrap();
+    a.key(Key::Char('B'));
+    let Some(Cmd::Best(s)) = a.cmds.pop() else { panic!("not asked") };
+    a.hear(Event::Best(t(Service::YouTube, 3), Ok(Copies { all: Vec::new(), note: None })));
+    assert!(says(&a, "Looking for"), "an answer about another song is ignored");
+    a.hear(Event::Best(s.clone(), Err("No connection.".into())));
+    assert!(says(&a, "No connection."));
+    press(&mut a, Job::Press('B'));
+    assert_eq!(a.cmds.pop(), Some(Cmd::Best(s)));
+    answer(&mut a);
+    a.hear(Event::Best(t(Service::YouTube, 50), Ok(Copies { all: Vec::new(), note: None })));
+    assert!(!a.rows(1).iter().any(|r| matches!(r, Row::Do(Job::UseCopy(_), ..))));
 }
 
 /// A terminal just good enough to replay what the painter sends.
@@ -493,7 +810,7 @@ fn the_progress_line_grows_dot_by_dot() {
     a.key(Key::Enter);
     answer(&mut a);
     let secs = a.now().unwrap().secs as f64;
-    let played = |a: &App| draw(a, true).cells.iter().filter_map(|c| if let Glyph::Pic(Pic::Line(n, _), ..) = c.glyph { Some(n as usize) } else { None }).sum::<usize>();
+    let played = |a: &App| draw(a, true).cells.iter().filter_map(|c| if let Glyph::Pic(Pic::Line(n, ..), ..) = c.glyph { Some(n as usize) } else { None }).sum::<usize>();
     let mut before = 0;
     for dot in 0..=1200 {
         a.shown = secs * dot as f64 / 1200.0;
@@ -501,6 +818,89 @@ fn the_progress_line_grows_dot_by_dot() {
         assert!(n == dot && n - before <= 1, "{dot}: {n}");
         before = n;
     }
+}
+
+/// The song as loud as the number of its place, from unknown to the loudest.
+fn with_energy(theme: &str) -> App {
+    let mut a = app();
+    a.resize(120, 30);
+    a.key(Key::Enter);
+    answer(&mut a);
+    a.theme = super::theme::find(theme);
+    (0..40).for_each(|_| pass(&mut a, 30.0));
+    a.energy = std::array::from_fn(|i| (i * 27 / 120) as u8);
+    a
+}
+
+#[test]
+fn the_progress_line_shows_how_loud_the_song_is() {
+    let mut a = with_energy("Festival");
+    let secs = a.now().unwrap().secs as f64;
+    let y = a.player_top();
+    for part in [0.0, 1.0] {
+        a.shown = secs * part;
+        let s = draw(&a, true);
+        let mut p = Pictures::new((10, 20));
+        // Dots drawn in each cell: an unknown place looks as it did before, the others grow.
+        let cells: Vec<(u8, String)> = (0..120).map(|x| match s.cells[y * 120 + x].glyph {
+            Glyph::Pic(pic @ Pic::Line(_, _, level), ..) => {
+                let mut o = String::new();
+                p.row(&mut o, pic, 1, 1, 0, s.cells[y * 120 + x].pen);
+                (level, o)
+            }
+            _ => panic!("no line at {x}"),
+        }).collect();
+        assert!(cells[0].0 == 0 && cells[119].0 == crate::energy::LEVELS && cells[4..].windows(2).all(|w| w[0].0 <= w[1].0));
+        // The same place at another loudness, so the colours along the line can't be what differs.
+        a.energy = [crate::energy::QUIET; crate::energy::STEPS];
+        let quiet = draw(&a, true);
+        for x in [50, 110] {
+            let (mut o, c) = (String::new(), &quiet.cells[y * 120 + x]);
+            let Glyph::Pic(pic, ..) = c.glyph else { panic!("no line at {x}") };
+            p.row(&mut o, pic, 1, 1, 0, c.pen);
+            let dots = |s: &str| s.matches('#').count();
+            assert!(o != cells[x].1 && dots(&o) > 0, "{part} {x}");
+        }
+        a.energy = std::array::from_fn(|i| (i * 27 / 120) as u8);
+        // The place that is clicked stays the same.
+        assert!(matches!(s.act_at(70, y), Some((Act::Seek, 70, 120))));
+    }
+    // Without pictures: three weights, and the played part is told from the rest without colours.
+    let mut a = with_energy("Terminal");
+    let signs = |a: &App| draw(a, true).row(y).chars().collect::<Vec<_>>();
+    a.shown = 0.0;
+    let rest = signs(&a);
+    a.shown = secs;
+    let played = signs(&a);
+    assert_eq!([rest[0], rest[10], rest[60], rest[119]], ['─', '╌', '─', '═']);
+    assert_eq!([played[0], played[10], played[60], played[119]], ['━', '╍', '━', '■']);
+}
+
+/// Bytes for the terminal during a song's worth of frames, without the visualizer.
+fn traffic(energy: bool) -> usize {
+    let mut a = with_energy("Festival");
+    let secs = a.now().unwrap().secs as f64;
+    let mut n = 77u32;
+    a.energy = std::array::from_fn(|_| {
+        n = n.wrapping_mul(1103515245).wrapping_add(12345);
+        if energy { 1 + (n >> 16) as u8 % 26 } else { 0 }
+    });
+    a.hear(Event::Say(String::new(), false));
+    let (mut p, mut pics, mut sum) = (Painter::default(), Pictures::new((10, 20)), 0);
+    a.shown = 0.0;
+    p.paint(&draw(&a, true), &mut pics);
+    for dot in 1..=1200 {
+        a.shown = secs * dot as f64 / 1200.0;
+        sum += p.paint(&draw(&a, true), &mut pics).len();
+    }
+    sum
+}
+
+#[test]
+fn the_loudness_costs_the_terminal_little() {
+    let (without, with) = (traffic(false), traffic(true));
+    println!("bytes for one song's line: {without} without loudness, {with} with");
+    assert!(with < without * 3 / 2, "{without} {with}");
 }
 
 /// Look at the screen: cargo test show -- --ignored --nocapture
@@ -1766,7 +2166,7 @@ fn export_screens() {
                         Glyph::Ch(c) => text.push(*c),
                         Glyph::Pic(p, w, rows, row) => {
                             text.push(' ');
-                            let name = match p { Pic::Line(n, _) => format!("Line {n}"), Pic::Wedge(i, n, on, _) => format!("Wedge {i} {n} {on}"), Pic::Cover(..) => "Cover".into(), p => format!("{p:?}") };
+                            let name = match p { Pic::Line(n, ..) => format!("Line {n}"), Pic::Wedge(i, n, on, _) => format!("Wedge {i} {n} {on}"), Pic::Cover(..) => "Cover".into(), p => format!("{p:?}") };
                             if !name.contains(' ') && name != "Cover" {
                                 signs.entry(name.clone()).or_insert_with(|| super::pic::sample(*p, 48).concat().iter().map(|b| format!("{b:02x}")).collect::<String>());
                             }

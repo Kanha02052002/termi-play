@@ -40,7 +40,6 @@ details p { max-width: 62ch; }
 /* ---- the top line, which fills like the player's own ---- */
 .top { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: .9rem; padding: .7rem var(--wide); background: var(--bg); }
 .brand { display: flex; align-items: center; gap: .6rem; min-height: 44px; margin-right: auto; font: 750 1.15rem/1 Anybody, sans-serif; font-stretch: 115%; text-decoration: none; }
-.top nav .small { display: none; }
 .menu { display: none; min-height: 44px; padding: 0 .8rem; border: 1px solid var(--rule); border-radius: 8px; background: none; font-size: 1rem; }
 .top nav { display: flex; gap: 1.5rem; margin-right: .6rem; }
 .top nav a { text-decoration: none; font-size: 1rem; padding: .6rem 0; background: linear-gradient(var(--key) 0 0) 0 88% / 0 3px no-repeat; transition: background-size .35s var(--out); }
@@ -63,6 +62,10 @@ details p { max-width: 62ch; }
 .hero h1 { font-size: clamp(2.2rem, 4.1vw, 4.6rem); max-width: 19ch; }
 .words { position: relative; z-index: 1; }
 .words > p { max-width: 62ch; margin-top: 1.1rem; font-size: clamp(1.1rem, 1.4vw, 1.3rem); }
+.words .quick { max-width: 47rem; margin: 1.3rem 0 .4rem; }
+.quick code { font-size: .82em; }
+.what { font-size: 1rem; }
+.acts a.main { display: none; }
 .words .cost { margin: .9rem 0 0; font-size: 1rem; color: var(--dim); }
 .words .cost b { color: var(--fg); }
 .words .other { margin: .4rem 0 0; font-size: 1rem; color: var(--key); }
@@ -109,7 +112,7 @@ details p { max-width: 62ch; }
 
 /* ---- 107 blocks become the player ---- */
 .proof { padding-block: 0; }
-.js:not(.still) .proof { height: 230vh; }
+.js:not(.still) .proof { height: 190vh; }
 .js:not(.still) .hold { position: sticky; top: 68px; height: calc(100vh - 68px); }
 html:not(.js) .melt, html:not(.js) .key { display: none; }
 .hold { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 1rem; padding: 1.6rem 0 1.2rem; }
@@ -193,17 +196,18 @@ td:nth-child(2)::after { background: linear-gradient(var(--mine) 0 0) 0 50% / ca
 .credits dl { margin: 0; }
 .credits dl div { position: relative; padding: 1.1rem 0; }
 .credits dl div::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 1px; background: var(--rule); transform-origin: 0 0; transition: transform .7s var(--out); }
+.credits .stage { align-content: start; }
 .credits dt { font: 700 clamp(1.2rem, 1.9vw, 1.6rem)/1.3 Anybody, sans-serif; font-stretch: 110%; }
 .credits dt a { display: inline-flex; align-items: center; min-height: 44px; }
 .credits dd { margin: 0; max-width: 52ch; color: var(--dim); transition: color .25s; }
 .credits .now dd { color: var(--fg); }
 
 /* ---- limits: a hard cut, and nothing performs ---- */
-.limits { background: #ffc247; color: #1b1400; }
-.limits ::selection { background: #1b1400; color: #ffc247; }
-.limits :focus-visible { outline-color: #1b1400; }
+.limits { background: var(--key); color: var(--on-key); }
+.limits ::selection { background: var(--on-key); color: var(--key); }
+.limits :focus-visible { outline-color: var(--on-key); }
 .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2rem clamp(2rem, 6vw, 6rem); margin-top: 3rem; }
-.two h3 { font: 700 clamp(1.3rem, 2vw, 1.7rem)/1.2 Anybody, sans-serif; font-stretch: 110%; padding-bottom: 1rem; border-bottom: 3px solid #1b1400; margin-bottom: 1.5rem; }
+.two h3 { font: 700 clamp(1.3rem, 2vw, 1.7rem)/1.2 Anybody, sans-serif; font-stretch: 110%; padding-bottom: 1rem; border-bottom: 3px solid var(--on-key); margin-bottom: 1.5rem; }
 .two dl { margin: 0; max-width: 36rem; }
 .two dt { font-weight: 750; font-size: 1.2rem; }
 .two dd { margin: .2rem 0 1.5rem; }
@@ -229,6 +233,9 @@ td:nth-child(2)::after { background: linear-gradient(var(--mine) 0 0) 0 50% / ca
 .after dt { font-weight: 700; }
 .after dd { margin: 0; }
 .under { color: var(--dim); }
+.under a, .after dd a { display: inline-flex; align-items: center; min-height: 44px; }
+.red { padding: .7rem 1rem; background: var(--pane); color: var(--bulk); font: 400 .95rem/1.5 "Cascadia Mono", Consolas, monospace; }
+.keys dt { float: left; min-width: 5.5rem; }
 .after li::marker { color: var(--key); font-weight: 700; }
 .touch { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; }
 .touch[hidden] { display: none; }
@@ -269,7 +276,8 @@ footer a { display: inline-flex; align-items: center; min-height: 44px; }
   .top nav.open a { display: flex; align-items: center; min-height: 48px; font-size: 1.15rem; background: none; }
   .top nav.open a[aria-current] { color: var(--key); font-weight: 700; }
 }
-@media (max-width: 520px) { .top .get { display: none; } .top nav.open .small { display: flex; } }
+@media (max-width: 1250px) { .hero .bars { width: 32%; } }
+@media (max-width: 520px) { .brand span { display: none; } }
 @media (max-width: 860px) {
   .top { gap: .4rem; }
   .rest, .credits, .two, .split, .after { grid-template-columns: minmax(0, 1fr); }
@@ -287,7 +295,9 @@ footer a { display: inline-flex; align-items: center; min-height: 44px; }
   .walk .stage::after { content: ""; position: absolute; top: 100%; left: 0; right: 0; height: 1.2rem; background: linear-gradient(var(--pane), transparent); pointer-events: none; }
   .walk .lens { max-width: calc(40vh * 1.345); margin: 0 auto; }
   .place { justify-content: center; }
-  .walk li { min-height: 34vh; justify-content: start; padding-top: 1.4rem; }
+  .quick, .what { display: none; }
+  .acts a.main { display: inline-flex; }
+  .walk li { min-height: 26vh; justify-content: start; padding-top: 1.4rem; }
   .js .walk li h3 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .stage .name { text-align: center; font-size: 1.35rem; padding-bottom: .5rem; }
   .js .box:has(.touch:not([hidden])) .copy { background: none; border: 2px solid var(--rule); color: var(--fg); }
