@@ -49,6 +49,27 @@ Loop a part: one key sets the start, again the end, again clears; shown on the p
 ### Task 10: Focus — `src/focus.rs`
 Work and break timer (25/5, 50/10, own), shown in the player's line where the sleep timer stands; at a break the music fades down or a calmer playlist goes on, chosen by the user. Ends the sleep timer's work only when asked.
 
+### Task 12: Apple Music lists — `src/apple.rs`
+Asked for by the user on 2027-01-02. Apple's own sound can't play here: it needs a paid developer membership and a browser's copy protection. That protection isn't worked around, and no developer token is taken from elsewhere. What works without an account, as for Spotify without Premium:
+- **Links:** a public song, album or playlist link from music.apple.com, pasted or opened, becomes a list with title, artist, length and cover (the page's own data; read politely, one page per list). Private lists say so.
+- **A whole library:** the XML file that Apple's Music app and iTunes export ("File, Library, Export Library"), dropped or imported: playlists and loved songs. The limits and the import mark of `src/bring.rs` apply.
+- **Search:** not added as a third column. Apple's free song search (itunes.apple.com/search, about 20 questions a minute) is used only to complete missing artists or lengths.
+- Songs play from YouTube, or from Spotify with Premium, found with `playlist::best`. Accounts shows Apple Music with its logo and says in one sentence what works and what doesn't.
+- **Sign-in, wired now and tested later** (the user, 2027-01-02: "just wire up later we can test it out"). Apple's official MusicKit on the Web: TermiPlay serves one small page on 127.0.0.1 while the sign-in runs, as for Spotify; the page loads Apple's own script, Apple's window asks for the login, and only the user token comes back, tied to this sign-in by a random state. It is kept like the other logins (`win::lock`). Then the user's playlists and loved songs appear in an Apple Music group on the left, read only, and play like the links above.
+  - It needs a developer token of TermiPlay's own maker. It is read from a setting or an environment variable at build time; there is none yet. Never use the one from Apple's website. The private key is never in the program, the repository or a log.
+  - Without a token the sign-in isn't shown, and nothing on the screen hints at something that doesn't work. Until it has been tried with a real account, it is called untested in the code, the README and every report.
+  - Apple's sound isn't part of it.
+  - Tests with a made-up Apple on 127.0.0.1: success, refusal, a wrong state, a closed window, an expired token, long libraries in pages. Security review before merging, since it handles a login.
+Tests with saved, shortened real answers; broken and hostile files; a page whose form has changed gives a clear message. Starts after task 3 is merged.
+
+### Task 13: All of YouTube — `src/tube.rs`
+Asked for by the user on 2027-01-02: the YouTube page shows only YouTube Music's home. It gets a switch at the top, **Music** (as now) and **All of YouTube**, remembered in the settings.
+- **Signed in:** the home page of the user's YouTube, subscriptions (newest first), history only if YouTube itself keeps one, and Watch later. **Without an account:** YouTube shows an empty home page to guests (checked 2027-01-02) and has no trending page any more, so the page shows a search, channels followed here and the topics of what was played.
+- **Search** in this view finds every video, channel and playlist, not only songs; a channel opens as a page with its videos and playlists. Rows show length, channel, age and views; live streams and Shorts are marked, Shorts can be hidden (default hidden).
+- It plays the sound, and says so once: TermiPlay has no video. Everything works as with songs: queue, playlists, download, lyrics stay quiet when there are none.
+- The same rules as elsewhere in `src/youtube.rs`: audio links only from yt-dlp, no way around the bot check, the login only to YouTube. An answer is up to 2 MB: read it, keep only the rows. Long videos must not raise memory.
+Tests with saved, shortened real answers for home, search, channel and an empty home.
+
 ## Wave 3 (after wave 2)
 
 ### Task 8: Beat-matched mixing — in `src/mix.rs`

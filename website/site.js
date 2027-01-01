@@ -244,7 +244,9 @@ function drawMelt(p, force) {
     const row = wh / H, up = Math.round(36 * open), down = Math.round(6 * open), y = (36 - up) * row, tall = (up + down) * row;
     c.drawImage(hero.canvas, from * hero.cw, (36 - up) * hero.ch, wide * hero.cw, (up + down) * hero.ch, wx, wy + y, ww, tall);
   }
-  const left = 1 - smooth((open - .1) / .3);
+  const left = 1 - smooth((open - .1) / .3), note = $('.key span');
+  note.style.opacity = left;
+  note.textContent = drain > MANY - FEW - .5 ? `${FEW} blocks of 4 MB are left` : 'One block is 4 MB';
   for (let i = 0; i < MANY; i++) {
     const born = clamp(fill - i), gone = i >= FEW ? clamp(drain - (MANY - 1 - i)) : 0, size = born * (1 - gone);
     if (size <= 0) continue;
@@ -379,13 +381,16 @@ const steps = all('.walk li'), verse = all('.verse p'), links = all('.top nav a,
   b.type = 'button';
   b.setAttribute('aria-label', $('h3', s).textContent);
   b.onclick = () => { const r = s.getBoundingClientRect(), y = scrollY + r.top + (innerWidth > 860 ? r.height / 2 - innerHeight / 2 : 20 - innerHeight * .6); if (calm.matches) scrollTo(0, y); else glide(y); };
+  const tell = on => { $('.name').textContent = $('h3', on ? s : step).textContent; };
+  b.onpointerenter = b.onfocus = () => tell(true);
+  b.onpointerleave = b.onblur = () => tell(false);
   return $('.place').appendChild(b);
 }), apart = $('.apart');
 let step = null, line = -2, part = -2;
 function follow() {
   played.style.transform = `scaleX(${clamp(scrollY / Math.max(1, root.scrollHeight - innerHeight))})`;
   // On phones the picture covers the upper half, so the text below it counts.
-  const mid = innerHeight * (innerWidth > 860 ? .55 : .74);
+  const mid = innerHeight * (innerWidth > 860 ? .55 : .66);
   const at = steps.findLast(s => s.getBoundingClientRect().top < mid) || steps[0];
   if (at !== step) {
     step = at;
@@ -436,7 +441,7 @@ addEventListener('click', e => {
   if (!goal || a.classList.contains('skip') || e.ctrlKey || e.metaKey || e.shiftKey) return;
   e.preventDefault();
   if (location.hash !== a.hash) history.pushState(null, '', a.hash);
-  const y = a.hash === '#top' ? 0 : goal.getBoundingClientRect().top + scrollY - 60, head = $('h1, h2', goal) || goal;
+  const y = a.hash === '#top' ? 0 : goal.getBoundingClientRect().top + scrollY - (goal.matches('section') ? 60 : $('.top').offsetHeight + 24), head = $('h1, h2', goal) || goal;
   if (calm.matches) scrollTo(0, y); else glide(y);
   head.tabIndex = -1;
   head.focus({ preventScroll: true });
@@ -483,13 +488,13 @@ addEventListener('resize', () => { if (!look) return; tour.place(); proofs.place
 const system = navigator.userAgentData?.platform || navigator.platform || '';
 $('.other').hidden = !system || /win/i.test(system) || matchMedia('(pointer: coarse)').matches;
 
-const command = $('.line code'), row = $('.line');
-$('.copy').onclick = async e => {
-  const b = e.currentTarget, done = $('.done');
-  try { await navigator.clipboard.writeText(command.textContent); b.textContent = done.textContent = 'Copied'; row.classList.add('hit'); bars.at(-1).kick = 1; }
-  catch { getSelection().selectAllChildren(command); b.textContent = 'Press Ctrl+C'; done.textContent = 'Selected. Press Ctrl+C to copy.'; }
+const touch = matchMedia('(pointer: coarse)').matches;
+all('.copy').forEach(b => b.onclick = async () => {
+  const done = $('.done'), row = b.closest('.line'), command = $('code', row);
+  try { await navigator.clipboard.writeText(command.textContent); b.textContent = done.textContent = 'Copied'; row.classList.add('hit'); bars.forEach(o => { if (o.seen) o.kick = 1; }); }
+  catch { getSelection().selectAllChildren(command); b.textContent = touch ? 'Hold to copy' : 'Press Ctrl+C'; done.textContent = touch ? 'Selected. Press and hold it to copy.' : 'Selected. Press Ctrl+C to copy.'; }
   setTimeout(() => { b.textContent = 'Copy'; done.textContent = ''; row.classList.remove('hit'); }, 2500);
-};
+});
 if (matchMedia('(pointer: coarse) and (max-width: 860px)').matches) {
   const address = location.href.split('#')[0];
   $('.acts .send').hidden = $('.touch').hidden = false;

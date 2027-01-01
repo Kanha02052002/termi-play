@@ -18,7 +18,7 @@ You need 64-bit Windows. Open PowerShell and run this one line:
 irm https://raw.githubusercontent.com/Kanha02052002/termi-play/main/setup.ps1 | iex
 ```
 
-[`setup.ps1`](setup.ps1) sets up everything: it takes the newest release, or, while there is none, builds TermiPlay on your PC. For that it gets Rust if you don't have it (it stays installed) and a C toolchain (deleted afterwards); the build takes 5 to 20 minutes and about 3 GB while it runs. It also gets Python through winget if you have none, so YouTube songs start sooner.
+[`setup.ps1`](setup.ps1) sets up everything: it downloads the newest [release](https://github.com/Kanha02052002/termi-play/releases), checks it against its checksum and installs it. It also gets Python through winget if you have none, so YouTube songs start sooner. GitHub builds each release from the source here; [`release.yml`](.github/workflows/release.yml) shows how.
 
 If you have this folder and built TermiPlay yourself, run the installer in it:
 
@@ -58,7 +58,7 @@ Press `i` to sign in to either.
 
 | Part | What is in it |
 | --- | --- |
-| Left (`1`) | The queue: songs you added, then the rest of the list. |
+| Left (`1`) | The queue: songs you added, then the rest of the list. Below it your playlists in groups that fold: on this PC, Spotify and YouTube. |
 | Middle (`2`) | The pages Home, Playlists, Explore, YouTube, Spotify, This PC, Played and Settings. `R` or the refresh button gets a page again. `[` and `]` go from page to page, `H` goes Home, `esc` goes back. |
 | Right (`3`) | The visualizer, and the lyrics below it. `L` shows the lyrics in the middle; click a line to go to that moment. |
 
@@ -80,6 +80,7 @@ Add a folder under This PC, or drop it on the window. MP3, FLAC, M4A, AAC, OGG a
 
 These are under Settings:
 
+- **Fade on a switch:** when you choose another song in the middle of one, the old song fades out over 2 seconds. Up to 12, or off.
 - **Smooth change:** one song fades into the next, over up to 12 seconds. Off at first. Songs that Spotify itself plays change without it.
 - **Never stop:** similar songs from YouTube follow when the queue ends.
 - **Skip talking:** leaves out intros and talking in music videos, as marked by the users of SponsorBlock.
@@ -133,7 +134,11 @@ Press `S` to choose. In My room, drag a sound on the map with the mouse, or pres
 
 Make your own playlists with songs from Spotify and YouTube side by side.
 
-Press `o` on a song to put it into a playlist, and `O` to rename, export, import, carry over or delete.
+Your playlists stand on the left, under the queue: those on this PC, and those of your Spotify and YouTube accounts with your liked songs. Click a group to fold it. `enter` opens a playlist, `P` plays it from the start. It plays in order and begins again after the last song (`r` changes that). Songs you add with `a` or `A` go first, and then the playlist goes on.
+
+**New playlist** is on the left, on Home and on the Playlists page. You can also start from a playlist you already have, or from the songs in Up next.
+
+Press `o` on a song to put it into a playlist, or drag it there. Press `O` in a list to copy it into a playlist of your own, put all its songs into another one, rename, export, carry over or delete it. Your own copy can be changed as you like; the playlist in your account stays as it is.
 
 - **Carry over:** make a copy of a playlist with every song from the other service.
 - **Save to your account:** the services only allow this through your own free key. Press `i` and choose the service for the steps. The Spotify key needs Premium.
@@ -148,7 +153,7 @@ The volume goes up to 200%. 100% is the sound as recorded. Above that, a limiter
 
 | Key | What it does |
 | --- | --- |
-| `/` | Search |
+| `/` or `ctrl+E` | Search |
 | `E` | Equalizer |
 | `v` `z` | Visualizers, full screen |
 | `T` | Stop after this song, or a sleep timer |
