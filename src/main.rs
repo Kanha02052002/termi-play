@@ -6,6 +6,7 @@ mod dsp;
 mod energy;
 mod engine;
 mod explore;
+mod focus;
 mod history;
 mod hearing;
 mod limiter;
@@ -214,6 +215,10 @@ fn run() -> Result<(), String> {
     app.music = store::load("music.json");
     app.linked = [Service::Spotify, Service::YouTube].map(link::linked);
     app.restore(store::load::<Session>("session.json"));
+    let mut rounds = focus::Keeper::new(store::data_dir());
+    if let Some(r) = rounds.last(seconds()) {
+        app.focus_go_on(r);
+    }
     if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
         app.theme = ui::theme::find("Terminal");
         app.ambient.never = true;
@@ -271,6 +276,7 @@ fn run() -> Result<(), String> {
         words: None,
         stopped: Arc::default(),
         scan: Arc::default(),
+        rounds,
         flood: None,
     };
     main.engine.out.energy().load();
@@ -454,6 +460,8 @@ struct Main {
     writer: Option<std::thread::JoinHandle<()>>,
     /// The settings couldn't be saved, and that was said.
     unkept: bool,
+    /// Keeps the round of work that runs in this window.
+    rounds: focus::Keeper,
 }
 
 fn seconds() -> u64 {
@@ -564,7 +572,9 @@ impl Main {
             self.app.beat(parts, hit, ms);
             self.app.room_clock = self.engine.out.surround_clock();
             self.app.clock = seconds();
+            self.app.second = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.subsec_millis() as f64);
             self.app.advance(ms, &want);
+            self.rounds.keep(self.app.focus_now());
             if self.app.mode == ui::app::Mode::Accounts && memory.elapsed() > Duration::from_secs(1) {
                 memory = Instant::now();
                 self.app.memory = win::memory_mb();
@@ -658,6 +668,7 @@ impl Main {
                     pace.step("drawing");
                     let mut bytes = painter.paint(&s, &mut self.pictures).to_string();
                     pace.step("painting");
+                    tab.part = self.app.focus_word();
                     bytes += &tab.update(self.app.now().filter(|_| !self.app.ended), !self.app.sounding(), self.app.colours().get(ui::theme::Role::Bg));
                     if !bytes.is_empty() {
                         let mut o = std::io::stdout().lock();
@@ -669,7 +680,9 @@ impl Main {
                 }
                 win::fine(fps > 15);
                 due = if fps > 0 {
-                    next_frame(due, now, Duration::from_micros(1_000_000 / fps as u64))
+                    let next = next_frame(due, now, Duration::from_micros(1_000_000 / fps as u64));
+                    // Few pictures a second would show a new second too late.
+                    if fps < 12 { next.min(now + Duration::from_secs_f64(self.app.focus_due() / 1000.0)) } else { next }
                 } else {
                     // Wake when the clock on screen changes.
                     let tick = if self.app.sounding() { 1000.0 - (self.app.at.fract() * 1000.0) } else { 1000.0 };
@@ -837,6 +850,7 @@ impl Main {
                 let _ = w.tx.send(Msg::App(Event::Say(m, r.added == 0)));
                 Ok(None)
             }),
+            Cmd::Stop => self.engine.stop(),
             Cmd::StopWork => {
                 self.work.store(true, Relaxed);
                 self.work_number += 1;

@@ -265,6 +265,7 @@ impl App {
         let press = |c, t: &str| Row::Do(Job::Press(c), t.into(), None);
         let mut o = vec![head("PLAYING")];
         o.extend([Fade, Switch, Endless, Skip, Lyrics].map(Row::Set));
+        o.push(press('N', "Focus: work and breaks in turns"));
         o.extend([press('E', "Equalizer"), press('S', "Surround sound"), Row::Blank, head("DOWNLOADS")]);
         o.extend([Dir, Name, Folders, AtOnce, Exists, PlaySaved, Tags, Cover, Words].map(Row::Set));
         o.extend([Row::Blank, head("LOOK")]);
@@ -294,6 +295,7 @@ impl App {
             SetRow::Words => ("Lyrics file", on(d.lyrics), "lyrics beside the song, as .lrc"),
             SetRow::Density => ("Song rows", if s.roomy { "roomy" } else { "compact" }.into(), ""),
             SetRow::Effects => ("Effects", s.effects.clone(), "full, calm or off"),
+            SetRow::Focus(l) => s.focus.line(l),
             SetRow::Turns => ("New visualizer", match s.visualizer_turns.as_str() { "song" => "every song", "time" => "every 30 s", _ => "never" }.into(), "changes by itself"),
             SetRow::Ambient => ("Ambient light", self.ambient_set().into(), "the cover's colours around the edges: off, soft or full"),
         }
@@ -331,6 +333,7 @@ impl App {
             SetRow::Words => s.saving.lyrics = !s.saving.lyrics,
             SetRow::Density => return self.job(Job::Density),
             SetRow::Effects => return self.next_effects(),
+            SetRow::Focus(l) => s.focus.change(l, d),
             SetRow::Turns => s.visualizer_turns = turn(["never", "song", "time"], match s.visualizer_turns.as_str() { "song" => "song", "time" => "time", _ => "never" }, v).into(),
             SetRow::Ambient => return self.next_ambient(d),
             SetRow::Dir => {
@@ -677,6 +680,7 @@ impl App {
                 self.say("Stopped saving.");
             }
             Job::ClearDone => self.items.retain(|i| busy(&i.state)),
+            Job::Focus(j) => self.focus_job(j),
             _ => {}
         }
     }

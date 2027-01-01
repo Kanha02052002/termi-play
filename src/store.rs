@@ -58,11 +58,13 @@ pub struct Settings {
     pub ambient: String,
     /// What each ear gets a little more of.
     pub hearing: crate::hearing::Hearing,
+    /// Lengths of work and break, and what plays in the break.
+    pub focus: crate::focus::Plan,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), ambient: String::new(), hearing: Default::default() }
+        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), focus: Default::default(), ambient: String::new(), hearing: Default::default() }
     }
 }
 
@@ -102,6 +104,8 @@ pub struct Session {
     pub repeat: Repeat,
     /// False in a session from before lists started again by themselves.
     pub looped: bool,
+    /// The queue of the work, when something chosen in a break plays on.
+    pub work: Option<Box<Session>>,
 }
 
 /// A file was damaged and has been put aside.

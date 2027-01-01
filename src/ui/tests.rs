@@ -139,7 +139,7 @@ fn nothing_breaks_or_moves_over_many_actions() {
 }
 
 fn many_actions(pics: bool, w: usize, h: usize) {
-    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGPB/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}R";
+    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGPB/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}RN";
     let mut a = app();
     let id = a.own.create("Road trip 夜");
     (0..9).for_each(|i| assert!(a.own.add(id, &t(if i % 2 == 0 { Service::Spotify } else { Service::YouTube }, i))));
@@ -151,6 +151,7 @@ fn many_actions(pics: bool, w: usize, h: usize) {
     let home = fixed(&draw(&a, pics));
     assert!(home.len() >= if pics { 6 } else { 4 }, "{w}x{h}: {home:?}");
     let mut n = 99u64 + w as u64;
+    a.clock = 1_800_000_000;
     for step in 0..1200 {
         n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         let r = (n >> 33) as usize;
@@ -181,6 +182,8 @@ fn many_actions(pics: bool, w: usize, h: usize) {
         if step % 3 > 0 {
             answer(&mut a);
         }
+        // Now and then minutes go by, so that rounds of work and breaks end.
+        a.clock += if step % 40 == 0 { 290 } else { 1 };
         pass(&mut a, 30.0);
         let s = draw(&a, pics);
         sound(&s);
