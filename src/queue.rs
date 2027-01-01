@@ -6,7 +6,7 @@ use std::sync::Arc;
 const UNDO_STEPS: usize = 50;
 const HISTORY: usize = 200;
 /// Where a list of similar songs says it is from.
-const SIMILAR: &str = "similar";
+pub const SIMILAR: &str = "similar";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {

@@ -451,7 +451,12 @@ impl Draw<'_> {
         if !map && (sel || tint || trail > 0.0) {
             self.s.fill(x, y, w, ' ', ink(Fg));
         }
-        if sel {
+        // A playlist on the left has its own play sign, always there for the mouse.
+        let plays = p == 0 && matches!(r, Row::Shelf(_));
+        if plays {
+            self.icon(x + 4, y, Icon::Play, "\u{25b6}", ink(if sel { Fg } else { Dim }));
+            self.s.hit(x + 3, y, 4, Act::Start(p, i));
+        } else if sel {
             if self.s.pics && !matches!(r, Row::Fold(_)) {
                 self.s.pic(x + 1, y, 2, 1, Pic::Icon(Icon::Play), ink(Fg));
             }
