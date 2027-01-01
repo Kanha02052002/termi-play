@@ -9,6 +9,7 @@ use super::pic::{Icon, Pic};
 use super::theme::{Color, HUES, Pen, Role::*, THEMES, Theme};
 use super::vis::{self, Scene};
 use crate::dsp::{BandWidth, MAX_VOLUME};
+use crate::energy;
 use crate::model::{Service, Track, clock};
 use crate::queue::Repeat;
 
@@ -307,7 +308,7 @@ impl Draw<'_> {
     fn scene(&mut self, x: usize, y: usize, w: usize, h: usize, bg: Color) {
         let a = self.a;
         let now = a.now();
-        let hits: Vec<(u8, f32)> = a.hits.iter().map(|h| (h.0, (a.vt - h.1) as f32)).collect();
+        let hits: Vec<(u8, f32, f32)> = a.hits.iter().map(|h| (h.0, (a.vt - h.1) as f32, h.2)).collect();
         let scene = Scene {
             parts: a.parts,
             hits: &hits,
@@ -876,17 +877,27 @@ impl Draw<'_> {
         let full = f * w as f32;
         let whole = full as usize;
         self.s.fill(0, y, w, '─', th.pen(Track));
-        if let (true, Some(rest)) = (self.s.pics, th.get(Track)) {
+        let level = |x: usize| if secs > 0 { energy::at(&a.energy, x, w) } else { 0 };
+        if self.s.pics && !th.own {
             // Drawn in dots, so the line grows evenly instead of cell by cell.
             let played = (full * a.dots as f32).round() as usize;
             for x in 0..w {
                 let n = played.saturating_sub(x * a.dots).min(a.dots);
-                let pen = if n > 0 { th.rainbow(x as f32 / w as f32) } else { th.pen(Track) };
-                self.s.pic(x, y, 1, 1, Pic::Line(n as u8, rest), pen);
+                let (l, hue) = (level(x), th.rainbow(x as f32 / w as f32));
+                let pen = if n > 0 { hue.fg(th.loud(Some(hue.fg), l)) } else { th.pen(Track) };
+                self.s.pic(x, y, 1, 1, Pic::Line(n as u8, th.loud(None, l).unwrap_or_default(), l), pen);
             }
         } else {
+            // Quiet, middle and loud, in light signs for the rest and heavy ones for what was played.
+            let sign = |x: usize, signs: [char; 3]| match level(x) {
+                0 => signs[1],
+                l => signs[(l as usize - 1) * 3 / energy::LEVELS as usize],
+            };
+            for x in whole..w {
+                self.s.fill(x, y, 1, sign(x, ['╌', '─', '═']), th.pen(Track));
+            }
             for x in 0..whole.min(w) {
-                self.s.fill(x, y, 1, '━', th.rainbow(x as f32 / w as f32).bold());
+                self.s.fill(x, y, 1, sign(x, ['╍', '━', '■']), th.rainbow(x as f32 / w as f32).bold());
             }
             if whole < w && full - whole as f32 >= 0.5 {
                 self.s.fill(whole, y, 1, '╸', th.rainbow(f).bold());

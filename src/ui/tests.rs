@@ -147,6 +147,7 @@ fn many_actions(pics: bool, w: usize, h: usize) {
     a.resize(w, h);
     a.key(Key::Enter);
     answer(&mut a);
+    a.energy = std::array::from_fn(|i| (i % 27) as u8);
     let home = fixed(&draw(&a, pics));
     assert!(home.len() >= if pics { 6 } else { 4 }, "{w}x{h}: {home:?}");
     let mut n = 99u64 + w as u64;
@@ -809,7 +810,7 @@ fn the_progress_line_grows_dot_by_dot() {
     a.key(Key::Enter);
     answer(&mut a);
     let secs = a.now().unwrap().secs as f64;
-    let played = |a: &App| draw(a, true).cells.iter().filter_map(|c| if let Glyph::Pic(Pic::Line(n, _), ..) = c.glyph { Some(n as usize) } else { None }).sum::<usize>();
+    let played = |a: &App| draw(a, true).cells.iter().filter_map(|c| if let Glyph::Pic(Pic::Line(n, ..), ..) = c.glyph { Some(n as usize) } else { None }).sum::<usize>();
     let mut before = 0;
     for dot in 0..=1200 {
         a.shown = secs * dot as f64 / 1200.0;
@@ -817,6 +818,89 @@ fn the_progress_line_grows_dot_by_dot() {
         assert!(n == dot && n - before <= 1, "{dot}: {n}");
         before = n;
     }
+}
+
+/// The song as loud as the number of its place, from unknown to the loudest.
+fn with_energy(theme: &str) -> App {
+    let mut a = app();
+    a.resize(120, 30);
+    a.key(Key::Enter);
+    answer(&mut a);
+    a.theme = super::theme::find(theme);
+    (0..40).for_each(|_| pass(&mut a, 30.0));
+    a.energy = std::array::from_fn(|i| (i * 27 / 120) as u8);
+    a
+}
+
+#[test]
+fn the_progress_line_shows_how_loud_the_song_is() {
+    let mut a = with_energy("Festival");
+    let secs = a.now().unwrap().secs as f64;
+    let y = a.player_top();
+    for part in [0.0, 1.0] {
+        a.shown = secs * part;
+        let s = draw(&a, true);
+        let mut p = Pictures::new((10, 20));
+        // Dots drawn in each cell: an unknown place looks as it did before, the others grow.
+        let cells: Vec<(u8, String)> = (0..120).map(|x| match s.cells[y * 120 + x].glyph {
+            Glyph::Pic(pic @ Pic::Line(_, _, level), ..) => {
+                let mut o = String::new();
+                p.row(&mut o, pic, 1, 1, 0, s.cells[y * 120 + x].pen);
+                (level, o)
+            }
+            _ => panic!("no line at {x}"),
+        }).collect();
+        assert!(cells[0].0 == 0 && cells[119].0 == crate::energy::LEVELS && cells[4..].windows(2).all(|w| w[0].0 <= w[1].0));
+        // The same place at another loudness, so the colours along the line can't be what differs.
+        a.energy = [crate::energy::QUIET; crate::energy::STEPS];
+        let quiet = draw(&a, true);
+        for x in [50, 110] {
+            let (mut o, c) = (String::new(), &quiet.cells[y * 120 + x]);
+            let Glyph::Pic(pic, ..) = c.glyph else { panic!("no line at {x}") };
+            p.row(&mut o, pic, 1, 1, 0, c.pen);
+            let dots = |s: &str| s.matches('#').count();
+            assert!(o != cells[x].1 && dots(&o) > 0, "{part} {x}");
+        }
+        a.energy = std::array::from_fn(|i| (i * 27 / 120) as u8);
+        // The place that is clicked stays the same.
+        assert!(matches!(s.act_at(70, y), Some((Act::Seek, 70, 120))));
+    }
+    // Without pictures: three weights, and the played part is told from the rest without colours.
+    let mut a = with_energy("Terminal");
+    let signs = |a: &App| draw(a, true).row(y).chars().collect::<Vec<_>>();
+    a.shown = 0.0;
+    let rest = signs(&a);
+    a.shown = secs;
+    let played = signs(&a);
+    assert_eq!([rest[0], rest[10], rest[60], rest[119]], ['─', '╌', '─', '═']);
+    assert_eq!([played[0], played[10], played[60], played[119]], ['━', '╍', '━', '■']);
+}
+
+/// Bytes for the terminal during a song's worth of frames, without the visualizer.
+fn traffic(energy: bool) -> usize {
+    let mut a = with_energy("Festival");
+    let secs = a.now().unwrap().secs as f64;
+    let mut n = 77u32;
+    a.energy = std::array::from_fn(|_| {
+        n = n.wrapping_mul(1103515245).wrapping_add(12345);
+        if energy { 1 + (n >> 16) as u8 % 26 } else { 0 }
+    });
+    a.hear(Event::Say(String::new(), false));
+    let (mut p, mut pics, mut sum) = (Painter::default(), Pictures::new((10, 20)), 0);
+    a.shown = 0.0;
+    p.paint(&draw(&a, true), &mut pics);
+    for dot in 1..=1200 {
+        a.shown = secs * dot as f64 / 1200.0;
+        sum += p.paint(&draw(&a, true), &mut pics).len();
+    }
+    sum
+}
+
+#[test]
+fn the_loudness_costs_the_terminal_little() {
+    let (without, with) = (traffic(false), traffic(true));
+    println!("bytes for one song's line: {without} without loudness, {with} with");
+    assert!(with < without * 3 / 2, "{without} {with}");
 }
 
 /// Look at the screen: cargo test show -- --ignored --nocapture
@@ -2024,7 +2108,7 @@ fn export_screens() {
                         Glyph::Ch(c) => text.push(*c),
                         Glyph::Pic(p, w, rows, row) => {
                             text.push(' ');
-                            let name = match p { Pic::Line(n, _) => format!("Line {n}"), Pic::Wedge(i, n, on, _) => format!("Wedge {i} {n} {on}"), Pic::Cover(..) => "Cover".into(), p => format!("{p:?}") };
+                            let name = match p { Pic::Line(n, ..) => format!("Line {n}"), Pic::Wedge(i, n, on, _) => format!("Wedge {i} {n} {on}"), Pic::Cover(..) => "Cover".into(), p => format!("{p:?}") };
                             if !name.contains(' ') && name != "Cover" {
                                 signs.entry(name.clone()).or_insert_with(|| super::pic::sample(*p, 48).concat().iter().map(|b| format!("{b:02x}")).collect::<String>());
                             }
@@ -2059,10 +2143,10 @@ fn music(t: f32, loud: f32, see: impl FnOnce(&vis::Scene)) {
     let wave = std::array::from_fn(|i| (i as f32 * 0.11 + t / 90.0).sin() * 0.8);
     let mut hits = Vec::new();
     for (drum, every, late) in [(0, 500.0, 0.0), (1, 1000.0, 500.0), (2, 250.0, 125.0)] {
-        hits.extend((0..12).map(|i| (drum, (t - late).rem_euclid(every) + i as f32 * every)).filter(|_| loud > 0.0));
+        hits.extend((0..12).map(|i| (drum, (t - late).rem_euclid(every) + i as f32 * every, loud)).filter(|_| loud > 0.0));
     }
     let hit = |every: f32, late: f32| loud * (1.0 - (t - late).rem_euclid(every) / 250.0).max(0.0);
-    let parts = crate::dsp::Parts { kick: hit(500.0, 0.0), snare: hit(1000.0, 500.0), hat: hit(250.0, 125.0), voice: loud * 0.5 };
+    let parts = crate::dsp::Parts { kick: hit(500.0, 0.0), snare: hit(1000.0, 500.0), hat: hit(250.0, 125.0), voice: loud * 0.5, level: loud, light: loud, low: loud * 0.6, mid: loud * 0.5, high: loud * 0.3 };
     let now = band(t);
     see(&vis::Scene { t, band: &now, peak: &now, vu: [loud * (0.5 + 0.3 * (t / 210.0).sin()), loud * 0.6], past: &past, title: "Paper Lanterns", artist: "The Night Ferry", done: 0.4, parts, hits: &hits, wave: &wave, travel: t });
 }

@@ -30,7 +30,7 @@
 <body>
 <a class="skip" href="#main">Skip to the content</a>
 <header class="top">
-  <a class="brand" href="#top"><img src="mark.svg" alt="" width="30" height="30"><span>TermiPlay</span></a>
+  <a class="brand" href="#top" aria-label="TermiPlay, to the top"><img src="mark.svg" alt="" width="30" height="30"><span>TermiPlay</span></a>
   <nav id="sections" aria-label="Sections">
     <a href="#problem">Problem</a>
     <a href="#tour">What you get</a>
@@ -38,7 +38,6 @@
     <a href="#impact">Impact</a>
     <a href="#inspired">Inspired by</a>
     <a href="#limits">Limits</a>
-    <a href="#install" class="small">Install</a>
   </nav>
   <button class="menu" type="button" aria-expanded="false" aria-controls="sections">Sections</button>
   <button class="round pause" type="button" aria-pressed="false" aria-label="Pause the moving pictures" title="Pause the moving pictures">
@@ -56,8 +55,9 @@
   <div class="words">
     <h1>Spotify and YouTube in one small terminal player</h1>
     <p>TermiPlay searches both, queues both and plays both, next to your own music files. It runs inside the terminal, the text window Windows already has, and needs about 30&nbsp;MB of memory while a song plays.</p>
-    <p class="acts"><a class="main" href="#install">Install on Windows</a><button class="main send" type="button" hidden>Share with my PC</button><a class="more" href="https://github.com/Kanha02052002/termi-play">See the source</a></p>
-    <p class="cost"><b>Free and open source.</b> Works on 64-bit Windows. Setup takes 5 to 20 minutes, because it builds the program on your PC. It needs 4 GB of free space for that; most of it is freed again afterwards.</p>
+    <div class="line quick"><code>irm https://raw.githubusercontent.com/Kanha02052002/termi-play/main/setup.ps1 | iex</code><button type="button" class="copy">Copy</button></div>
+    <p class="acts"><a class="main" href="#install">Install on Windows</a><a class="more what" href="#install">Paste it in PowerShell to install. What does it do?</a><button class="main send" type="button" hidden>Send myself the link</button><a class="more" href="https://github.com/Kanha02052002/termi-play">See the source</a></p>
+    <p class="cost"><b>Free and open source.</b> Works on 64-bit Windows, without administrator rights. It downloads the finished program, which takes a minute or two.</p>
     <p class="other" hidden>This looks like another system. TermiPlay only works on Windows for now.</p>
     <p class="sent" role="status" aria-live="polite"></p>
   </div>
@@ -97,7 +97,7 @@
       <p class="us"><b>30 MB</b> TermiPlay, the same song <small>without the terminal window</small></p>
     </div>
     <canvas class="melt" role="img" aria-label="107 blocks of 4 megabytes for Chrome shrink to 8 blocks for TermiPlay. Those eight become the progress line of the player, and its window opens from there."></canvas>
-    <p class="key">One block is 4 MB</p>
+    <p class="key"><span>One block is 4 MB</span></p>
   </div>
 </section>
 <section class="method">
@@ -156,7 +156,7 @@
     <p>Two queues, and you are the one who switches</p><p><b>One queue</b> that goes on by itself</p>
     <p>Two volumes, rarely the same</p><p><b>One volume</b>, up to 200%</p>
     <p>Playlists that stop at the service's border</p><p><b>One playlist</b> for songs of both and your own files</p>
-    <p>428 MB for the browser tab alone</p><p><b>30 MB</b> for all of it, next to the terminal window</p>
+    <p>428 MB for the browser tab alone</p><p><b>30 MB</b>, plus the terminal window's own memory</p>
   </div>
   <p class="lead">A YouTube song is found in about 4 seconds, and at 100% volume nothing crackles.</p>
   <details class="wide"><summary>The measurements, next to our first version</summary>
@@ -176,7 +176,7 @@
   <h2>Inspired by, and built on</h2>
   <div class="credits">
     <dl>
-      <div data-to="0" data-view="0,2,37"><dt><a href="https://github.com/LargeModGames/spotatui">spotatui</a></dt><dd>Showed that Spotify can live in a terminal. Its open issues became our list of things to get right, and the part that plays Spotify here is its version of librespot.</dd></div>
+      <div data-to="0" data-view="0,2,37"><dt><a href="https://github.com/LargeModGames/spotatui">spotatui</a></dt><dd>Showed that Spotify can live in a terminal. Its open issues became our list of things to get right, and TermiPlay plays Spotify with the same free building blocks.</dd></div>
       <div data-to="5" data-view="112,24,48"><dt><a href="https://www.videolan.org/vlc/">VLC</a></dt><dd>The volume that goes to 200%.</dd></div>
       <div data-to="3" data-view="36,2,78" data-wear="Tokyo Night"><dt><a href="https://github.com/omacom/omarchy">Omarchy</a></dt><dd>31 of the themes, adjusted where text was hard to read.</dd></div>
       <div data-to="1" data-view="37,2,76"><dt><a href="https://discord.com">Discord</a></dt><dd>The idea of placing sounds around you, which became My room.</dd></div>
@@ -196,7 +196,7 @@
       <h3>Before you install it</h3>
       <dl>
         <dt>Windows only, for now</dt><dd>It needs 64-bit Windows. A Mac version is being worked on and isn't ready.</dd>
-        <dt>No ready-made download yet</dt><dd>Until the first release, the installer builds it on your PC. That takes 5 to 20 minutes and about 3 GB while it runs, so it asks for 4 GB of free space.</dd>
+        <dt>Windows doesn't know its maker</dt><dd>A certificate that says so costs money every year. The install line works without one, but if you download the program with a browser, Windows may warn you.</dd>
         <dt>Spotify playback needs Premium</dt><dd>That is Spotify's rule for other players. With a free account, Spotify songs play from YouTube instead, which can be a different version.</dd>
         <dt>The services don't endorse it</dt><dd>It isn't made or approved by Spotify or Google. Spotify's developer policy doesn't want its music mixed with other services, and YouTube's terms don't allow saving without permission.</dd>
       </dl>
@@ -218,22 +218,25 @@
   <div class="box">
     <h2>One line in PowerShell</h2>
     <p>Free, for 64-bit Windows, and no administrator rights needed. It runs a script from the internet, and <a href="https://github.com/Kanha02052002/termi-play/blob/main/setup.ps1">you can read it first</a>.</p>
-    <p class="touch" hidden><button class="main send" type="button">Share this page with my PC</button><span class="sent" role="status" aria-live="polite"></span></p>
+    <p class="touch" hidden><button class="main send" type="button">Send myself the link</button><span class="sent" role="status" aria-live="polite"></span></p>
     <p>Press the Windows key, type <kbd>PowerShell</kbd>, press <kbd>Enter</kbd> and paste this:</p>
     <div class="line"><code>irm https://raw.githubusercontent.com/Kanha02052002/termi-play/main/setup.ps1 | iex</code><button type="button" class="copy">Copy</button></div>
     <p class="vh done" role="status" aria-live="polite"></p>
-    <p class="under">Leave the window open for 5 to 20 minutes. It builds the program and needs 4 GB of free space; most of it is freed again afterwards. <a href="#stops">It stopped?</a></p>
+    <p class="under">It downloads the finished program and checks it, which takes a minute or two. <a href="#stops">It stopped?</a></p>
     <dl class="facts" id="facts">
-      <div><dt>It stays</dt><dd>TermiPlay, yt-dlp (finds YouTube songs), and if you didn't have them Rust (builds TermiPlay) and Python (makes yt-dlp faster). Rust also keeps the packages it downloaded. The other build files are deleted.</dd></div>
-      <div><dt>To remove it</dt><dd><code>termi-play uninstall</code>, and <code>rustup self uninstall</code> if you don't need Rust. Your playlists and settings stay in <code>%APPDATA%\termi-play</code>.</dd></div>
+      <div><dt>It stays</dt><dd>TermiPlay, yt-dlp (finds YouTube songs), and Python if you didn't have it (makes yt-dlp faster).</dd></div>
+      <div><dt>To remove it</dt><dd>Type <code>termi-play uninstall</code>. Your playlists and settings stay in <code>%APPDATA%\termi-play</code>.</dd></div>
     </dl>
     <div class="after">
       <section aria-labelledby="first"><h3 id="first">Your first song</h3>
-        <ol><li>Open TermiPlay from the Start menu, or type <code>termi-play</code> and press <kbd>Enter</kbd>.</li><li>Press <kbd>/</kbd>, type a song and press <kbd>Enter</kbd>. YouTube needs no account.</li><li>Press <kbd>i</kbd> to sign in to Spotify or YouTube, and <kbd>?</kbd> to see every key. The mouse works too.</li></ol></section>
+        <ol><li>Open TermiPlay from the Start menu, or type <code>termi-play</code> and press <kbd>Enter</kbd>.</li><li>Press <kbd>/</kbd>, type a song and press <kbd>Enter</kbd>. YouTube needs no account.</li><li>Press <kbd>i</kbd> to sign in to Spotify or YouTube. The mouse works too.</li></ol>
+        <details><summary>The keys you'll use most</summary>
+          <dl class="keys"><div><dt><kbd>space</kbd></dt><dd>Pause and go on</dd></div><div><dt><kbd>/</kbd></dt><dd>Search, or paste a link</dd></div><div><dt><kbd>a</kbd></dt><dd>Add the song to the queue</dd></div><div><dt><kbd>o</kbd></dt><dd>Put it in a playlist</dd></div><div><dt><kbd>v</kbd> <kbd>z</kbd></dt><dd>Visualizers, full screen</dd></div><div><dt><kbd>S</kbd> <kbd>E</kbd></dt><dd>Surround sound, equalizer</dd></div><div><dt><kbd>t</kbd></dt><dd>Themes</dd></div><div><dt><kbd>?</kbd></dt><dd>Every key</dd></div></dl></details></section>
       <section aria-labelledby="stops"><h3 id="stops">If it stops</h3>
-        <p>The last red line says why. Running the same line again is safe; it starts over.</p>
+        <p>The red text says why. Running the same line again is safe; it starts over.</p>
+        <p class="red" aria-hidden="true">GitHub couldn't be reached. Check the connection, then run this again.</p>
         <dl><div><dt>“TermiPlay is open”</dt><dd>Close it, then run the line again.</dd></div>
-          <div><dt>“Building needs 4 GB”</dt><dd>Make room on the drive it names.</dd></div>
+          <div><dt>“Doesn't match its checksum”</dt><dd>The download was damaged. Run the line again.</dd></div>
           <div><dt>“GitHub couldn't be reached”</dt><dd>Check the connection.</dd></div>
           <div><dt>Blocked by an antivirus</dt><dd>Leave the protection on, and ask whoever looks after the PC.</dd></div>
           <div><dt>Anything else</dt><dd><a href="https://github.com/Kanha02052002/termi-play/issues">Tell us what the last lines say</a>.</dd></div></dl></section>
