@@ -55,6 +55,11 @@ Asked for by the user on 2027-01-02. Apple's own sound can't play here: it needs
 - **A whole library:** the XML file that Apple's Music app and iTunes export ("File, Library, Export Library"), dropped or imported: playlists and loved songs. The limits and the import mark of `src/bring.rs` apply.
 - **Search:** not added as a third column. Apple's free song search (itunes.apple.com/search, about 20 questions a minute) is used only to complete missing artists or lengths.
 - Songs play from YouTube, or from Spotify with Premium, found with `playlist::best`. Accounts shows Apple Music with its logo and says in one sentence what works and what doesn't.
+- **Sign-in, wired now and tested later** (the user, 2027-01-02: "just wire up later we can test it out"). Apple's official MusicKit on the Web: TermiPlay serves one small page on 127.0.0.1 while the sign-in runs, as for Spotify; the page loads Apple's own script, Apple's window asks for the login, and only the user token comes back, tied to this sign-in by a random state. It is kept like the other logins (`win::lock`). Then the user's playlists and loved songs appear in an Apple Music group on the left, read only, and play like the links above.
+  - It needs a developer token of TermiPlay's own maker. It is read from a setting or an environment variable at build time; there is none yet. Never use the one from Apple's website. The private key is never in the program, the repository or a log.
+  - Without a token the sign-in isn't shown, and nothing on the screen hints at something that doesn't work. Until it has been tried with a real account, it is called untested in the code, the README and every report.
+  - Apple's sound isn't part of it.
+  - Tests with a made-up Apple on 127.0.0.1: success, refusal, a wrong state, a closed window, an expired token, long libraries in pages. Security review before merging, since it handles a login.
 Tests with saved, shortened real answers; broken and hostile files; a page whose form has changed gives a clear message. Starts after task 3 is merged.
 
 ### Task 13: All of YouTube — `src/tube.rs`
