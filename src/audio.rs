@@ -66,6 +66,8 @@ struct Shared {
     heard: Mutex<Heard>,
     /// Microseconds from now until the sound the device takes now is heard.
     late: AtomicU32,
+    /// The same with what the sound effects hold back.
+    behind: AtomicU32,
     broken: AtomicBool,
     energy: Energy,
 }
@@ -133,6 +135,7 @@ impl Output {
             clock: AtomicU32::new(0),
             heard: Mutex::new(Heard { last: vec![0.0; BACK], at: BACK as u64, from: BACK as u64, when: Instant::now() }),
             late: AtomicU32::new(0),
+            behind: AtomicU32::new(0),
             broken: AtomicBool::new(false),
             energy: Energy::default(),
         });
@@ -258,6 +261,11 @@ impl Output {
     pub fn position(&self) -> f64 {
         (self.shared.from.load(Relaxed) + self.shared.played.load(Relaxed)) as f64 / RATE as f64
     }
+    /// Seconds into the song that come out of the speakers now. `position` is ahead of that by all that is on its way.
+    pub fn heard_place(&self) -> f64 {
+        let on_its_way = if self.paused() { 0 } else { self.shared.behind.load(Relaxed) };
+        self.position() - on_its_way as f64 / 1e6
+    }
     /// The song before is still heard.
     pub fn fading(&self) -> bool {
         self.shared.ring.lock().unwrap().old.is_some()
@@ -306,6 +314,7 @@ fn fill(s: &Shared, dsp: &mut Dsp, out: &mut [f32]) {
         dsp.set_surround(&v);
     }
     s.clock.store(dsp.clock().to_bits(), Relaxed);
+    s.behind.store(s.late.load(Relaxed) + (dsp.delay() as u64 * 1_000_000 / RATE as u64) as u32, Relaxed);
     dsp.set_volume(s.volume.load(Relaxed));
     if !s.paused.load(Relaxed) {
         let mut r = s.ring.lock().unwrap();
@@ -543,6 +552,20 @@ mod tests {
     }
 
     /// The visualizers must see what is heard at this moment, not what the device has taken for later.
+    #[test]
+    fn the_place_that_is_heard_is_behind_the_one_that_is_sent() {
+        let o = Output::new();
+        let mut d = Dsp::new(RATE);
+        let turn = o.start(50.0);
+        o.feed().push(turn, &vec![0.1; RATE as usize * 2]);
+        o.shared.late.store(200_000, Relaxed);
+        (0..10).for_each(|_| fill(&o.shared, &mut d, &mut vec![0.0; RATE as usize / 50]));
+        let held = d.delay() as f64 / RATE as f64;
+        assert!((o.position() - 50.1).abs() < 0.001 && (o.heard_place() - (50.1 - 0.2 - held)).abs() < 0.001, "{} {}", o.position(), o.heard_place());
+        o.set_paused(true);
+        assert_eq!(o.heard_place(), o.position(), "nothing is on its way any more");
+    }
+
     #[test]
     fn what_is_shown_is_what_is_heard_now() {
         let o = Output::new();

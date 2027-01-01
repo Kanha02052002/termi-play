@@ -142,7 +142,13 @@ impl Draw<'_> {
         self.s.fill(x, 0, box_w, ' ', pen);
         self.s.hit(x, 0, box_w, Act::Search);
         let from = x + 1 + self.icon(x + 1, 0, Icon::Search, "find", if typing { pen } else { th.pen(H2).on(ground) }) + 1;
-        let room = (x + box_w).saturating_sub(from + 1);
+        let mut room = (x + box_w).saturating_sub(from + 1);
+        // Stays as long as others can come in, whatever else is on the screen.
+        if let Some(sign) = a.room_sign() {
+            let at = self.s.right(x + box_w - 1, 0, sign, pen.bold());
+            self.s.hit(at, 0, sign.len(), Act::Key(Key::Char('C')));
+            room = at.saturating_sub(from + 1);
+        }
         // A secret is only shown as dots.
         let hidden = "•".repeat(if a.typing == Typing::Line(Ask::ClientSecret) { a.path.chars().count() } else { 0 });
         let text = match a.typing {

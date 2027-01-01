@@ -56,6 +56,7 @@ pub struct Pick {
 
 #[derive(Clone)]
 struct Before {
+    uid: u64,
     added: Vec<Entry>,
     context: Option<Context>,
     history: Vec<Played>,
@@ -90,6 +91,13 @@ pub struct Queue {
     undo: Vec<Undo>,
     uid: u64,
     seed: u64,
+}
+
+impl Pick {
+    /// Which added song it is.
+    pub fn added(&self) -> Option<u64> {
+        if let How::Added(uid) = self.how { Some(uid) } else { None }
+    }
 }
 
 impl Queue {
@@ -163,7 +171,7 @@ impl Queue {
 
     /// The picked song has started. Returns how many songs of the list were skipped.
     pub fn commit(&mut self, pick: Pick) -> usize {
-        let before = Before { added: self.added.clone(), context: self.context.clone(), history: self.history.clone(), forward: self.forward.clone(), now: self.now.clone() };
+        let before = Before { uid: self.uid, added: self.added.clone(), context: self.context.clone(), history: self.history.clone(), forward: self.forward.clone(), now: self.now.clone() };
         let mut skipped = 0;
         let left = self.now.take();
         match pick.how {
@@ -257,6 +265,19 @@ impl Queue {
         self.uid
     }
 
+    /// A song that the user didn't add here: undo leaves it alone and keeps its steps for what the user did.
+    pub fn put(&mut self, track: &Track, first: bool) -> u64 {
+        self.uid += 1;
+        let e = Entry { uid: self.uid, track: track.clone() };
+        if first { self.added.insert(0, e) } else { self.added.push(e) }
+        self.uid
+    }
+
+    /// There is nothing to undo any more.
+    pub fn forget(&mut self) {
+        self.undo.clear();
+    }
+
     pub fn remove(&mut self, uid: u64) -> Option<Track> {
         let at = self.added.iter().position(|e| e.uid == uid)?;
         let e = self.added.remove(at);
@@ -346,7 +367,9 @@ impl Queue {
                 Undone::Done(m)
             }
             Some(Undo::Jump(b)) => {
-                let b = *b;
+                let mut b = *b;
+                // What others put in since then stays.
+                b.added.extend(self.added.iter().filter(|e| e.uid > b.uid).cloned());
                 (self.added, self.context, self.history, self.forward, self.now) = (b.added, b.context, b.history, b.forward, b.now);
                 self.playing().cloned().map_or(Undone::Nothing, Undone::Replay)
             }

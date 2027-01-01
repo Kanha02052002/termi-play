@@ -1,7 +1,7 @@
 //! The connection of a room. Both sides prove the code with a Noise handshake (NNpsk0, by the library `snow`), which also encrypts everything after it.
 //! Whoever hasn't proven the code gets no answer at all. Nothing here writes to the log.
-use super::home::{self, Bell, Home};
-use super::{Clock, Code, Down, GUESTS, MAX_DOWN, MAX_UP, Moment, News, Now, Song, To, Up, read_down, read_up, write};
+use super::home::{self, Bell, Card, Home, Net};
+use super::{Clock, Code, Down, GUESTS, Latest, MAX_DOWN, MAX_UP, Moment, News, Now, Song, To, Up, another, read_down, read_up, write};
 use snow::{Builder, HandshakeState, TransportState};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Error, ErrorKind, Read, Write};
@@ -22,16 +22,27 @@ const HELLO: usize = 32 + SEAL;
 const SEAL: usize = 16;
 /// How long a caller may take to prove the code and say hello.
 const PROVE: Duration = Duration::from_secs(3);
-/// Callers that haven't proven the code yet: in all, and from one address.
-const KNOCKING: usize = 4;
+/// Callers that haven't proven the code yet: in all, and from one address. The one that waits longest makes room for a new one.
+const KNOCKING: usize = 16;
 const KNOCKING_ONE: usize = 2;
+/// Callers that one look at a door lets in: fewer than there is room for, so that each has until the next look at least.
+const AT_ONCE: usize = 8;
+/// Places in the room for one address.
+const PLACES: usize = 2;
 /// Silence this long means that the connection is lost.
 const SILENT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 12 });
 /// The rest of a message that has begun, and sending one.
 const SLOW: Duration = Duration::from_secs(4);
-/// Messages a second, and songs a minute, from one guest.
-const MANY: u32 = 40;
-const SONGS: u32 = 30;
+/// Messages a second from one side. They may come late and all at once, so two seconds are looked at.
+const MANY: usize = 40;
+/// Songs, and times to come in, in one minute: from one address, and from all.
+const SONGS: usize = 30;
+const SONGS_ALL: usize = 60;
+const LOGINS: usize = 10;
+const LOGINS_ALL: usize = 40;
+const MINUTE: Duration = Duration::from_secs(60);
+/// How often it is looked whether the network is still the same.
+const LOOK: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 3000 });
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -39,6 +50,27 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
     std::thread::Builder::new().name(name.into()).stack_size(256 << 10).spawn(f).is_ok()
+}
+
+/// Counts what happened in the last while.
+#[derive(Default)]
+struct Few(VecDeque<Instant>);
+
+impl Few {
+    fn may(&mut self, now: Instant, long: Duration, most: usize) -> bool {
+        while self.0.front().is_some_and(|t| now.saturating_duration_since(*t) >= long) {
+            self.0.pop_front();
+        }
+        let yes = self.0.len() < most;
+        if yes {
+            self.0.push_back(now);
+        }
+        yes
+    }
+
+    fn messages(&mut self) -> bool {
+        self.may(Instant::now(), Duration::from_secs(2), MANY * 2)
+    }
 }
 
 // ---- a proven, encrypted connection ----
@@ -63,7 +95,7 @@ fn fill(mut s: &TcpStream, b: &mut [u8], end: Instant) -> std::io::Result<()> {
 }
 
 struct Wire {
-    stream: TcpStream,
+    stream: Arc<TcpStream>,
     noise: Mutex<TransportState>,
     /// Held while a message goes out, so that they leave in the order they were numbered.
     out: Mutex<()>,
@@ -79,26 +111,27 @@ fn noise(key: &[u8; 32], first: bool) -> Result<HandshakeState, snow::Error> {
 }
 
 impl Wire {
-    fn new(stream: TcpStream, h: HandshakeState) -> std::io::Result<Wire> {
+    fn new(stream: Arc<TcpStream>, h: HandshakeState) -> std::io::Result<Wire> {
         Ok(Wire { noise: Mutex::new(h.into_transport_mode().map_err(bad)?), stream, out: Mutex::new(()) })
     }
 
     /// The side that calls speaks first.
     fn call(stream: TcpStream, key: &[u8; 32]) -> std::io::Result<Wire> {
+        let stream = Arc::new(stream);
         let end = Instant::now() + PROVE;
         let _ = stream.set_nodelay(true);
         stream.set_write_timeout(Some(SLOW))?;
         let mut h = noise(key, true).map_err(bad)?;
         let (mut b, mut none) = ([0; HELLO], [0; HELLO]);
         h.write_message(&[], &mut b).map_err(bad)?;
-        (&stream).write_all(&b)?;
+        (&*stream).write_all(&b)?;
         fill(&stream, &mut b, end)?;
         h.read_message(&b, &mut none).map_err(bad)?;
         Wire::new(stream, h)
     }
 
     /// The side that is called. It sends nothing until the first message has proven the code.
-    fn answer(stream: TcpStream, key: &[u8; 32], end: Instant, seen: &Mutex<VecDeque<[u8; HELLO]>>) -> std::io::Result<Wire> {
+    fn answer(stream: Arc<TcpStream>, key: &[u8; 32], end: Instant, seen: &Mutex<VecDeque<[u8; HELLO]>>) -> std::io::Result<Wire> {
         let _ = stream.set_nodelay(true);
         stream.set_write_timeout(Some(SLOW))?;
         let mut h = noise(key, false).map_err(bad)?;
@@ -117,7 +150,7 @@ impl Wire {
             seen.push_back(b);
         }
         h.write_message(&[], &mut b).map_err(bad)?;
-        (&stream).write_all(&b)?;
+        (&*stream).write_all(&b)?;
         Wire::new(stream, h)
     }
 
@@ -126,7 +159,7 @@ impl Wire {
         let mut b = vec![0; 2 + text.len() + SEAL];
         let n = lock(&self.noise).write_message(text, &mut b[2..]).map_err(bad)?;
         b[..2].copy_from_slice(&(n as u16).to_be_bytes());
-        (&self.stream).write_all(&b[..2 + n])
+        (&*self.stream).write_all(&b[..2 + n])
     }
 
     /// The next message. After any error the connection is of no more use.
@@ -167,32 +200,20 @@ pub enum Who {
     Radio(u64),
 }
 
+/// Each address only slows down itself: a limit for all of them would let one person keep everybody out.
+/// Against somebody with many addresses the code is long enough.
 #[derive(Default)]
 struct Slow {
     /// Wrong tries, and until when nobody listens to this one.
     all: HashMap<Who, (u32, Instant)>,
-    /// Wrong tries of everybody in the last minute, and the last caller let through.
-    wrong: VecDeque<Instant>,
-    last: Option<Instant>,
 }
 
 impl Slow {
-    fn may(&mut self, who: Who, now: Instant) -> bool {
-        self.wrong.retain(|t| now.saturating_duration_since(*t) < Duration::from_secs(60));
-        // Somebody tries from many addresses: one caller a second then.
-        let many = self.wrong.len() >= 20 && self.last.is_some_and(|l| now.saturating_duration_since(l) < Duration::from_secs(1));
-        if many || self.all.get(&who).is_some_and(|w| now < w.1) {
-            return false;
-        }
-        self.last = Some(now);
-        true
+    fn may(&self, who: Who, now: Instant) -> bool {
+        self.all.get(&who).is_none_or(|w| now >= w.1)
     }
 
     fn wrong(&mut self, who: Who, now: Instant) {
-        self.wrong.push_back(now);
-        if self.wrong.len() > 20 {
-            self.wrong.pop_front();
-        }
         self.all.retain(|_, w| now.saturating_duration_since(w.1) < Duration::from_secs(600));
         if self.all.len() >= 256 && !self.all.contains_key(&who) {
             if let Some(old) = self.all.iter().min_by_key(|w| w.1.1).map(|w| *w.0) {
@@ -205,10 +226,40 @@ impl Slow {
     }
 }
 
+/// What those who know the code did in the last minute. It is kept as long as the room is, so a new connection starts no new count.
+#[derive(Default)]
+struct Book {
+    all: HashMap<Who, (Few, Few)>,
+    logins: Few,
+    songs: Few,
+}
+
+impl Book {
+    fn of(&mut self, who: Who) -> &mut (Few, Few) {
+        if self.all.len() >= 256 && !self.all.contains_key(&who) {
+            if let Some(old) = self.all.iter().min_by_key(|b| b.1.0.0.back().copied()).map(|b| *b.0) {
+                self.all.remove(&old);
+            }
+        }
+        self.all.entry(who).or_default()
+    }
+
+    fn login(&mut self, who: Who, now: Instant) -> bool {
+        self.of(who).0.may(now, MINUTE, LOGINS) && self.logins.may(now, MINUTE, LOGINS_ALL)
+    }
+
+    fn song(&mut self, who: Who, now: Instant) -> bool {
+        self.of(who).1.may(now, MINUTE, SONGS) && self.songs.may(now, MINUTE, SONGS_ALL)
+    }
+}
+
 // ---- the room ----
 
 struct Guest {
     id: u64,
+    who: Who,
+    /// The address of this PC it came to.
+    door: Option<Home>,
     name: String,
     line: SyncSender<Arc<Vec<u8>>>,
     wire: Arc<Wire>,
@@ -221,31 +272,63 @@ struct Host {
     stop: AtomicBool,
     from: Instant,
     guests: Mutex<Vec<Guest>>,
-    knocking: Mutex<Vec<Who>>,
+    knocking: Mutex<Vec<Knocking>>,
     slow: Mutex<Slow>,
+    book: Mutex<Book>,
+    /// Addresses that are no longer the home's.
+    shut: Mutex<Vec<Home>>,
     seen: Mutex<VecDeque<[u8; HELLO]>>,
 }
 
-/// A caller that hasn't proven the code yet.
-struct Knock(Arc<Host>, Who);
+fn number() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    N.fetch_add(1, Relaxed)
+}
+
+/// A caller that hasn't proven the code yet, oldest first in the list.
+struct Knocking {
+    id: u64,
+    who: Who,
+    stream: Arc<TcpStream>,
+}
+
+/// A place in that list, given back when dropped.
+struct Knock(Arc<Host>, u64);
 
 impl Knock {
-    fn new(h: &Arc<Host>, who: Who) -> Option<Knock> {
+    fn new(h: &Arc<Host>, who: Who, stream: &Arc<TcpStream>) -> Option<Knock> {
         let mut all = lock(&h.knocking);
-        if all.len() >= KNOCKING || all.iter().filter(|w| **w == who).count() >= KNOCKING_ONE || !lock(&h.slow).may(who, Instant::now()) {
+        if !lock(&h.slow).may(who, Instant::now()) {
             return None;
         }
-        all.push(who);
-        Some(Knock(h.clone(), who))
+        // The oldest has had the most time already.
+        if all.iter().filter(|k| k.who == who).count() >= KNOCKING_ONE {
+            lock(&h.slow).wrong(who, Instant::now());
+            Knock::out(&mut all, |k| k.who == who);
+        }
+        if all.len() >= KNOCKING {
+            Knock::out(&mut all, |_| true);
+        }
+        let id = number();
+        all.push(Knocking { id, who, stream: stream.clone() });
+        Some(Knock(h.clone(), id))
+    }
+
+    fn out(all: &mut Vec<Knocking>, f: impl Fn(&Knocking) -> bool) {
+        if let Some(i) = all.iter().position(f) {
+            let _ = all.remove(i).stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// False when it had to make room for another.
+    fn stands(&self) -> bool {
+        lock(&self.0.knocking).iter().any(|k| k.id == self.1)
     }
 }
 
 impl Drop for Knock {
     fn drop(&mut self) {
-        let mut all = lock(&self.0.knocking);
-        if let Some(i) = all.iter().position(|w| *w == self.1) {
-            all.swap_remove(i);
-        }
+        lock(&self.0.knocking).retain(|k| k.id != self.1);
     }
 }
 
@@ -276,9 +359,17 @@ impl Host {
         (self.tell)(News::People(names, 0));
     }
 
-    /// Somebody called. `None` for the connection's own thread when it isn't even listened to.
-    fn greet(self: &Arc<Host>, stream: TcpStream, who: Who) {
-        let Some(k) = Knock::new(self, who) else { return };
+    /// This address isn't the home's any more: nobody who came by it stays.
+    fn leave(&self, door: &Home) {
+        let all = lock(&self.guests);
+        lock(&self.shut).push(*door);
+        all.iter().filter(|g| g.door == Some(*door)).for_each(|g| g.wire.close());
+    }
+
+    /// Somebody called.
+    fn greet(self: &Arc<Host>, stream: TcpStream, who: Who, door: Option<Home>) {
+        let stream = Arc::new(stream);
+        let Some(k) = Knock::new(self, who, &stream) else { return };
         spawn("room guest", move || {
             let h = k.0.clone();
             let end = Instant::now() + PROVE;
@@ -289,48 +380,52 @@ impl Host {
             match proven {
                 Ok((w, name)) => {
                     lock(&h.slow).all.remove(&who);
-                    drop(k);
-                    h.serve(Arc::new(w), name);
+                    h.serve(Arc::new(w), name, who, door, k);
                 }
-                Err(_) => lock(&h.slow).wrong(who, Instant::now()),
+                Err(_) => {
+                    if k.stands() {
+                        lock(&h.slow).wrong(who, Instant::now());
+                    }
+                }
             }
         });
     }
 
     /// Everything a guest says, until it leaves.
-    fn serve(&self, wire: Arc<Wire>, name: String) {
-        static ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = ID.fetch_add(1, Relaxed);
+    fn serve(&self, wire: Arc<Wire>, name: String, who: Who, door: Option<Home>, k: Knock) {
+        let id = number();
         let (line, rx) = sync_channel::<Arc<Vec<u8>>>(16);
-        {
+        let name = {
             let mut all = lock(&self.guests);
-            if all.len() >= GUESTS || self.stop.load(Relaxed) {
+            if door.is_some_and(|d| lock(&self.shut).contains(&d)) {
+                return wire.close();
+            }
+            let places = all.iter().filter(|g| g.who == who).count();
+            if all.len() >= GUESTS || places >= PLACES || self.stop.load(Relaxed) || !lock(&self.book).login(who, Instant::now()) {
                 drop(all);
+                // It still has its place among those who knock, so there are never many of these.
                 let _ = wire.send(&write(&Down::Full, MAX_DOWN).unwrap_or_default());
                 wire.done();
                 let end = Instant::now() + Duration::from_secs(1);
                 while wire.read(MAX_UP, end).is_ok() && Instant::now() < end {}
                 return;
             }
-            all.push(Guest { id, name: name.clone(), line, wire: wire.clone() });
-        }
+            let names: Vec<String> = std::iter::once(&self.name).chain(all.iter().map(|g| &g.name)).cloned().collect();
+            let name = another(&name, &names);
+            all.push(Guest { id, who, door, name: name.clone(), line, wire: wire.clone() });
+            name
+        };
+        drop(k);
         let w = wire.clone();
         if !spawn("room writer", move || writer(&w, &rx)) {
             wire.close();
         }
         self.people();
         (self.tell)(News::Joined(name.clone()));
-        let (mut second, mut minute) = ((Instant::now(), 0), (Instant::now(), 0));
-        let few = |x: &mut (Instant, u32), long: u64, most: u32| {
-            if x.0.elapsed() >= Duration::from_secs(long) {
-                *x = (Instant::now(), 0);
-            }
-            x.1 += 1;
-            x.1 <= most
-        };
+        let mut few = Few::default();
         while let Ok(b) = wire.read(MAX_UP, Instant::now() + SILENT) {
             let got = self.clock();
-            if !few(&mut second, 1, MANY) {
+            if !few.messages() {
                 break;
             }
             match read_up(&b) {
@@ -341,7 +436,7 @@ impl Host {
                     }
                 }
                 Some(Up::Add(s)) => {
-                    if few(&mut minute, 60, SONGS) {
+                    if lock(&self.book).song(who, Instant::now()) {
                         (self.tell)(News::Added(name.clone(), s));
                     }
                 }
@@ -375,6 +470,14 @@ enum Door {
 }
 
 impl Door {
+    fn home(&self) -> Option<Home> {
+        match self {
+            Door::Net(_, h) => Some(*h),
+            #[cfg(windows)]
+            Door::Radio(_) => None,
+        }
+    }
+
     fn caller(&self) -> Option<(TcpStream, Who)> {
         match self {
             Door::Net(l, h) => {
@@ -415,13 +518,35 @@ fn shown(homes: &[Home], port: u16) -> Vec<String> {
     homes.iter().filter(|h| h.ip.is_ipv4() == old).map(|h| if port == home::PORT { h.ip.to_string() } else { Home { scope: 0, ..*h }.socket(port).to_string() }).take(3).collect()
 }
 
-/// Let callers in until the room closes.
-fn doors(h: &Arc<Host>, doors: Vec<Door>, mut bell: Option<(Bell, u16)>) {
+const MOVED: &str = "This PC's network changed, so the room was closed. Open a new one if this network is all right.";
+
+/// Let callers in until the room closes. Of the network it is asked every few seconds whether it is still the one the user knows of.
+fn doors(h: &Arc<Host>, mut doors: Vec<Door>, mut bell: Option<(Bell, u16)>, cards: Vec<Card>, look: &dyn Fn() -> Vec<Card>) {
+    let (mut cards, mut looked) = (cards, Instant::now());
     while !h.stop.load(Relaxed) {
+        if !cards.is_empty() && looked.elapsed() >= LOOK {
+            let new = look();
+            let (stay, gone): (Vec<_>, Vec<_>) = cards.into_iter().partition(|c| new.iter().any(|n| c.same(n)) || c.stays(look));
+            (cards, looked) = (stay, Instant::now());
+            for c in &gone {
+                doors.retain(|d| d.home() != Some(c.home));
+                bell.iter_mut().for_each(|b| b.0.leave(&c.home));
+                h.leave(&c.home);
+            }
+            if doors.is_empty() {
+                if !h.stop.swap(true, Relaxed) {
+                    (h.tell)(News::Over(MOVED.into()));
+                }
+                return;
+            }
+            if let (false, Some((_, port))) = (gone.is_empty(), &bell) {
+                (h.tell)(News::Where(shown(&cards.iter().map(|c| c.home).collect::<Vec<_>>(), *port)));
+            }
+        }
         for d in &doors {
-            for _ in 0..8 {
+            for _ in 0..AT_ONCE {
                 let Some((s, who)) = d.caller() else { break };
-                h.greet(s, who);
+                h.greet(s, who, d.home());
             }
         }
         if let Some((b, room)) = &mut bell {
@@ -439,24 +564,35 @@ struct Visit {
     from: Instant,
     clock: Mutex<Clock>,
     wire: Mutex<Option<Arc<Wire>>>,
+    latest: Arc<Latest>,
+    /// Why this side hung up.
+    why: Mutex<Option<&'static str>>,
 }
 
-const WRONG: &str = "No room here takes this code. Look at it again, and wait a few seconds before the next try.";
+pub const WRONG: &str = "No room here takes this code. Look at it again, and wait a few seconds before the next try.";
 
 impl Visit {
     fn clock(&self) -> f64 {
         self.from.elapsed().as_secs_f64()
     }
 
-    fn connect(&self, to: Vec<SocketAddr>, key: &[u8; 32]) -> Result<Wire, String> {
-        let mut why = "The room couldn't be reached. The other PC's firewall may keep callers out.";
-        for a in to {
+    fn new(tell: Tell) -> Visit {
+        Visit { tell, stop: AtomicBool::new(false), from: Instant::now(), clock: Mutex::default(), wire: Mutex::default(), latest: Arc::default(), why: Mutex::default() }
+    }
+
+    fn connect(&self, to: Vec<(SocketAddr, Card)>, key: &[u8; 32]) -> Result<(Wire, Card), String> {
+        let mut why = "The room couldn't be reached. Windows' firewall on the PC with the room may keep you out; that PC's page says where to allow it.";
+        for (a, card) in to {
             if self.stop.load(Relaxed) {
                 break;
             }
             let Ok(s) = TcpStream::connect_timeout(&a, PROVE) else { continue };
+            // Windows chooses the way, and it has to be this network.
+            if s.local_addr().is_ok_and(|l| l.ip().to_canonical() != card.home.ip) {
+                continue;
+            }
             match Wire::call(s, key) {
-                Ok(w) => return Ok(w),
+                Ok(w) => return Ok((w, card)),
                 Err(_) => why = WRONG,
             }
         }
@@ -464,8 +600,8 @@ impl Visit {
     }
 
     /// Follow the room until it is over. Returns why.
-    fn stay(self: &Arc<Visit>, w: Wire, name: &str, rx: Receiver<Up>) -> String {
-        const LOST: &str = "The connection to the room is lost. Your music goes on alone.";
+    fn stay(self: &Arc<Visit>, w: Wire, card: Option<Card>, look: fn() -> Vec<Card>, name: &str, rx: Receiver<Up>) -> String {
+        const LOST: &str = "The connection to the room is lost.";
         let w = Arc::new(w);
         *lock(&self.wire) = Some(w.clone());
         if self.stop.load(Relaxed) || write(&Up::Hello(name.into()), MAX_UP).is_none_or(|b| w.send(&b).is_err()) {
@@ -473,27 +609,36 @@ impl Visit {
             return LOST.into();
         }
         let (v, out) = (self.clone(), w.clone());
-        spawn("room writer", move || v.speak(&out, &rx));
-        let mut inside = false;
+        spawn("room writer", move || v.speak(&out, &rx, card, look));
+        let (mut inside, mut few) = (false, Few::default());
         let why = loop {
             let Ok(b) = w.read(MAX_DOWN, Instant::now() + SILENT) else { break if inside { LOST } else { WRONG } };
             let got = self.clock();
+            if !few.messages() {
+                break "The room sent far too much, so TermiPlay left it.";
+            }
             match read_down(&b) {
-                Some(Down::Full) => break "The room is full.",
-                Some(Down::Bye) => break "The room is closed. Your music goes on alone.",
+                Some(Down::Full) => break "The room is full, or you came in too often. Wait a minute, then try again.",
+                Some(Down::Bye) => break "The room is closed.",
                 Some(Down::Pong(sent, theirs)) => lock(&self.clock).heard(sent, theirs, got),
                 Some(Down::People(v, you)) => {
                     if !std::mem::replace(&mut inside, true) {
                         (self.tell)(News::In);
                     }
-                    (self.tell)(News::People(v, you));
+                    self.newest(None, Some((v, you)));
                 }
-                Some(Down::Now(n)) => (self.tell)(News::Now(self.here(n))),
-                None => break "The room sent something TermiPlay doesn't understand. Your music goes on alone.",
+                Some(Down::Now(n)) => self.newest(Some(self.here(n)), None),
+                None => break "The room sent something TermiPlay doesn't understand.",
             }
         };
         w.close();
-        why.into()
+        lock(&self.why).unwrap_or(why).into()
+    }
+
+    fn newest(&self, m: Option<Moment>, p: Option<(Vec<String>, usize)>) {
+        if self.latest.put(m, p) {
+            (self.tell)(News::Newest(self.latest.clone()));
+        }
     }
 
     /// The room's time as this PC's own. A clock that makes no sense counts as now.
@@ -502,13 +647,20 @@ impl Visit {
         let age = lock(&self.clock).ahead().map_or(0.0, |a| now - (n.when - a));
         let age = if (0.0..10.0).contains(&age) { age } else { 0.0 };
         let when = Instant::now();
-        Moment { turn: n.turn, song: n.song, at: n.at, when: when.checked_sub(Duration::from_secs_f64(age)).unwrap_or(when), playing: n.playing, next: n.next }
+        Moment { turn: n.turn, song: n.song, at: n.at, when: when.checked_sub(Duration::from_secs_f64(age)).unwrap_or(when), playing: n.playing, loads: n.loads, next: n.next }
     }
 
-    /// Asks for the room's clock, often at first, and sends what the guest wants.
-    fn speak(&self, w: &Wire, rx: &Receiver<Up>) {
-        let (mut n, mut due) = (0, Instant::now());
+    /// Asks for the room's clock, often at first, and sends what the guest wants. Leaves when the network isn't the same any more.
+    fn speak(&self, w: &Wire, rx: &Receiver<Up>, card: Option<Card>, look: fn() -> Vec<Card>) {
+        let (mut n, mut due, mut looked) = (0, Instant::now(), Instant::now());
         loop {
+            if looked.elapsed() >= LOOK {
+                if card.as_ref().is_some_and(|c| !c.stays(&look)) {
+                    *lock(&self.why) = Some("This PC's network changed, so TermiPlay left the room.");
+                    break;
+                }
+                looked = Instant::now();
+            }
             let m = match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
                 Ok(m) => m,
                 Err(RecvTimeoutError::Timeout) => {
@@ -537,8 +689,10 @@ pub enum Room {
     Guest(Arc<Visit>, SyncSender<Up>),
 }
 
+const NONE: &str = "No open room was found. Windows' firewall on the PC with the room may keep you out; its page says where to allow it. Or type the address it shows.";
+
 impl Room {
-    pub fn open(bluetooth: bool, name: String, public: bool, tell: Tell) -> Room {
+    pub fn open(bluetooth: bool, name: String, yes: Option<Net>, tell: Tell) -> Room {
         let code = Code::new();
         let h = Arc::new(Room::host(code.as_ref().map_or([0; 32], Code::key), name, tell.clone()));
         let room = h.clone();
@@ -554,14 +708,18 @@ impl Room {
                     Ok(l) => {
                         tell(News::Open(code.show(), Vec::new()));
                         room.people();
-                        return doors(&room, vec![Door::Radio(l)], None);
+                        return doors(&room, vec![Door::Radio(l)], None, Vec::new(), &Vec::new);
                     }
                     Err(e) => return tell(News::Over(e)),
                 }
                 #[cfg(not(windows))]
                 return over("Bluetooth isn't available here.");
             }
-            let Ok(homes) = home::choose(home::homes(), public) else { return tell(News::Public) };
+            let cards = match home::choose(home::cards(), yes.as_ref()) {
+                Ok(c) => c,
+                Err(nets) => return tell(News::Ask(nets)),
+            };
+            let homes: Vec<Home> = cards.iter().map(|c| c.home).collect();
             if homes.is_empty() {
                 return over("This PC isn't on a home network. Connect it by cable or Wi-Fi first.");
             }
@@ -572,45 +730,58 @@ impl Room {
             let bell = Bell::new(&homes, home::PORT);
             tell(News::Open(code.show(), shown(&homes, port)));
             room.people();
-            doors(&room, all, Some((bell, port)));
+            let open: Vec<_> = all.iter().filter_map(Door::home).collect();
+            let cards = cards.into_iter().filter(|c| open.contains(&c.home)).collect();
+            doors(&room, all, Some((bell, port)), cards, &home::cards);
         });
         Room::Host(h)
     }
 
     fn host(key: [u8; 32], name: String, tell: Tell) -> Host {
-        Host { key, name, tell, stop: AtomicBool::new(false), from: Instant::now(), guests: Mutex::default(), knocking: Mutex::default(), slow: Mutex::default(), seen: Mutex::default() }
+        Host { key, name, tell, stop: AtomicBool::new(false), from: Instant::now(), guests: Mutex::default(), knocking: Mutex::default(), slow: Mutex::default(), book: Mutex::default(), shut: Mutex::default(), seen: Mutex::default() }
     }
 
-    pub fn join(code: Code, to: To, name: String, public: bool, tell: Tell) -> Room {
+    pub fn join(code: Code, to: To, name: String, yes: Option<Net>, tell: Tell) -> Room {
         let (tx, rx) = sync_channel(32);
-        let v = Arc::new(Visit { tell: tell.clone(), stop: AtomicBool::new(false), from: Instant::now(), clock: Mutex::default(), wire: Mutex::default() });
+        let v = Arc::new(Visit::new(tell.clone()));
         let room = v.clone();
         spawn("room", move || {
             let v = room;
             let key = code.key();
             let wire = if let To::Bluetooth(a) = to {
                 #[cfg(windows)]
-                let r = super::bluetooth::connect(a).and_then(|s| Wire::call(s, &key).map_err(|_| WRONG.into()));
+                let r = super::bluetooth::connect(a).and_then(|s| Wire::call(s, &key).map(|w| (w, None)).map_err(|_| WRONG.into()));
                 #[cfg(not(windows))]
                 let r = Err(format!("Bluetooth isn't available here ({a})."));
                 r
             } else {
-                let Ok(homes) = home::choose(home::homes(), public) else { return tell(News::Public) };
-                let all = match to {
+                let mut cards = home::cards();
+                if let To::Address(a) = to {
                     // The room turns callers from other networks away, so they aren't even called.
-                    To::Address(a) => {
-                        let all: Vec<_> = homes.iter().filter(|h| h.lets_in(a.ip())).map(|h| Home { ip: a.ip(), ..*h }.socket(a.port())).collect();
-                        if all.is_empty() {
-                            return tell(News::Over("This address isn't on the same network as this PC.".into()));
-                        }
-                        all
+                    cards.retain(|c| c.home.lets_in(a.ip()));
+                    if cards.is_empty() {
+                        return tell(News::Over("This address isn't on the same network as this PC.".into()));
                     }
-                    _ => home::find(&homes, home::PORT, Duration::from_millis(1600), &|| v.stop.load(Relaxed)),
+                }
+                let cards = match home::choose(cards, yes.as_ref()) {
+                    Ok(c) => c,
+                    Err(nets) => return tell(News::Ask(nets)),
                 };
-                if all.is_empty() { Err("No open room was found on this network. Try again with the address that the room shows.".into()) } else { v.connect(all, &key) }
+                if cards.is_empty() {
+                    return tell(News::Over("This PC isn't on a home network. Connect it by cable or Wi-Fi first.".into()));
+                }
+                let all: Vec<_> = match to {
+                    To::Address(a) => cards.into_iter().map(|c| (Home { ip: a.ip(), ..c.home }.socket(a.port()), c)).collect(),
+                    _ => {
+                        let homes: Vec<Home> = cards.iter().map(|c| c.home).collect();
+                        let found = home::find(&homes, home::PORT, Duration::from_millis(1600), &|| v.stop.load(Relaxed));
+                        found.into_iter().filter_map(|(a, h)| Some((a, cards.iter().find(|c| c.home == h)?.clone()))).collect()
+                    }
+                };
+                if all.is_empty() { Err(NONE.into()) } else { v.connect(all, &key).map(|(w, c)| (w, Some(c))) }
             };
             let why = match wire {
-                Ok(w) => v.stay(w, &name, rx),
+                Ok((w, card)) => v.stay(w, card, home::cards, &name, rx),
                 Err(e) => e,
             };
             if !v.stop.load(Relaxed) {
@@ -623,7 +794,7 @@ impl Room {
     pub fn now(&self, m: &Moment) {
         if let Room::Host(h) = self {
             let when = h.clock() - m.when.elapsed().as_secs_f64();
-            h.all(&Down::Now(Now { turn: m.turn, song: m.song.clone(), at: m.at, when, playing: m.playing, next: m.next.clone() }));
+            h.all(&Down::Now(Now { turn: m.turn, song: m.song.clone(), at: m.at, when, playing: m.playing, loads: m.loads, next: m.next.clone() }));
         }
     }
 
@@ -669,7 +840,7 @@ mod tests {
     use std::sync::mpsc::{Receiver, channel};
 
     fn me(bits: u8) -> Home {
-        Home { ip: [127, 0, 0, 1].into(), bits, scope: 0, public: false }
+        Home { ip: [127, 0, 0, 1].into(), bits, scope: 0 }
     }
 
     struct Test {
@@ -692,20 +863,40 @@ mod tests {
         let host = Arc::new(Room::host(code.key(), "Ana".into(), Arc::new(move |n| _ = lock(&tx).send(n))));
         let (all, port) = listen(&[h], 0).unwrap();
         let (a, b) = (host.clone(), host.clone());
-        std::thread::spawn(move || doors(&a, all, None));
+        std::thread::spawn(move || doors(&a, all, None, vec![], &Vec::new));
         Test { room: Some(Room::Host(b)), host, code, at: h.socket(port), news }
     }
 
+    fn card() -> Card {
+        Card::of(me(8), home::Kind::Own)
+    }
+
     fn visit(t: &Test, name: &str) -> (Room, Receiver<News>) {
+        visit_on(t, name, || vec![card()])
+    }
+
+    /// The same, as if it came from another address of the network.
+    fn visit_from(t: &Test, name: &str, who: u8) -> (Room, Receiver<News>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (at, h) = (l.local_addr().unwrap(), t.host.clone());
+        std::thread::spawn(move || h.greet(l.accept().unwrap().0, Who::Ip([10, 0, 0, who].into()), None));
+        visit_at(t, name, at, || vec![card()])
+    }
+
+    fn visit_on(t: &Test, name: &str, look: fn() -> Vec<Card>) -> (Room, Receiver<News>) {
+        visit_at(t, name, t.at, look)
+    }
+
+    fn visit_at(t: &Test, name: &str, at: SocketAddr, look: fn() -> Vec<Card>) -> (Room, Receiver<News>) {
         let (tx, news) = channel();
         let tx = Mutex::new(tx);
         let tell: Tell = Arc::new(move |n| _ = lock(&tx).send(n));
         // The same as `join`, without looking at this PC's networks.
         let (line, rx) = sync_channel(32);
-        let v = Arc::new(Visit { tell: tell.clone(), stop: AtomicBool::new(false), from: Instant::now() - Duration::from_secs(777), clock: Mutex::default(), wire: Mutex::default() });
-        let (a, key, at, name) = (v.clone(), t.code.key(), t.at, name.to_string());
+        let v = Arc::new(Visit { from: Instant::now() - Duration::from_secs(777), ..Visit::new(tell.clone()) });
+        let (a, key, name) = (v.clone(), t.code.key(), name.to_string());
         std::thread::spawn(move || {
-            let why = a.connect(vec![at], &key).map_or_else(|e| e, |w| a.stay(w, &name, rx));
+            let why = a.connect(vec![(at, card())], &key).map_or_else(|e| e, |(w, c)| a.stay(w, Some(c), look, &name, rx));
             if !a.stop.load(Relaxed) {
                 tell(News::Over(why));
             }
@@ -718,7 +909,8 @@ mod tests {
         let end = Instant::now() + Duration::from_secs(10);
         loop {
             let n = rx.recv_timeout(end.saturating_duration_since(Instant::now())).expect("no news in time");
-            if let Some(x) = f(n) {
+            let all = if let News::Newest(l) = n { l.take() } else { vec![n] };
+            if let Some(x) = all.into_iter().find_map(&f) {
                 return x;
             }
         }
@@ -768,7 +960,7 @@ mod tests {
         wait(&an, |n| if let News::People(v, 1) = n { (v == ["Ana", "Bo", ""]).then_some(()) } else { None });
         // The clocks of the two differ by 777 s, and are compared first.
         std::thread::sleep(Duration::from_millis(700));
-        let m = Moment { turn: 3, song: Some(song(1)), at: 42.0, when: Instant::now() - Duration::from_millis(500), playing: true, next: vec![song(2)] };
+        let m = Moment { turn: 3, song: Some(song(1)), at: 42.0, when: Instant::now() - Duration::from_millis(500), playing: true, loads: false, next: vec![song(2)] };
         t.room.as_ref().unwrap().now(&m);
         for rx in [&an, &bn] {
             let got = wait(rx, |n| if let News::Now(m) = n { Some(m) } else { None });
@@ -782,7 +974,7 @@ mod tests {
 
     #[test]
     fn the_address_to_type_is_short() {
-        let six = Home { ip: "fe80::1:2".parse().unwrap(), bits: 64, scope: 7, public: false };
+        let six = Home { ip: "fe80::1:2".parse().unwrap(), bits: 64, scope: 7 };
         assert_eq!(shown(&[me(8), six], home::PORT), ["127.0.0.1"]);
         assert_eq!(shown(&[me(8)], 99), ["127.0.0.1:99"]);
         for port in [home::PORT, 99] {
@@ -835,12 +1027,12 @@ mod tests {
             assert!(!s.may(who(1), t + sec(wait) - Duration::from_millis(1)) && s.may(who(1), t + sec(wait)), "{n}");
         }
         assert!(s.may(who(2), t + sec(100)), "others don't wait");
-        // From many addresses: one a second.
+        // Somebody who tries from many addresses keeps nobody else out.
         let t = t + sec(1000);
         (0..40).for_each(|i| s.wrong(who(100 + i), t));
-        assert!(s.may(who(3), t) && !s.may(who(4), t) && s.may(who(4), t + sec(1)));
+        assert!(s.may(who(3), t) && s.may(who(4), t));
         (0..2000u32).for_each(|i| s.wrong(Who::Ip(std::net::Ipv4Addr::from_bits(i).into()), t));
-        assert!(s.all.len() <= 256 && s.wrong.len() <= 20);
+        assert!(s.all.len() <= 256);
     }
 
     #[test]
@@ -854,9 +1046,9 @@ mod tests {
         }
         // Silent callers: two from one address at once, and not for longer than 3 seconds.
         let (from, a, b, c) = (Instant::now(), raw(&t), raw(&t), raw(&t));
-        assert_eq!(said(&c), 0);
-        assert!(from.elapsed() < Duration::from_secs(2), "the third is turned away at once");
-        assert_eq!((said(&a), said(&b)), (0, 0));
+        assert_eq!(said(&a), 0);
+        assert!(from.elapsed() < Duration::from_secs(2), "the first makes room for the third at once");
+        assert_eq!((said(&b), said(&c)), (0, 0));
         assert!(from.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(100));
         assert!(lock(&t.host.knocking).is_empty());
@@ -903,13 +1095,13 @@ mod tests {
         let w = guest(&t);
         let mut b = sealed(&w);
         b[20] ^= 1;
-        (&w.stream).write_all(&b).unwrap();
+        (&*w.stream).write_all(&b).unwrap();
         thrown_out(&t);
         // Sent twice: the first counts, the second doesn't.
         let w = guest(&t);
         let b = sealed(&w);
-        (&w.stream).write_all(&b).unwrap();
-        (&w.stream).write_all(&b).unwrap();
+        (&*w.stream).write_all(&b).unwrap();
+        (&*w.stream).write_all(&b).unwrap();
         let mut songs = 0;
         while let Ok(n) = t.news.recv_timeout(Duration::from_secs(5)) {
             songs += matches!(n, News::Added(..)) as usize;
@@ -921,11 +1113,11 @@ mod tests {
         // One that is left out.
         let w = guest(&t);
         sealed(&w);
-        (&w.stream).write_all(&sealed(&w)).unwrap();
+        (&*w.stream).write_all(&sealed(&w)).unwrap();
         thrown_out(&t);
         // Longer than allowed, by its own length and by its text.
         let w = guest(&t);
-        (&w.stream).write_all(&[255, 255]).unwrap();
+        (&*w.stream).write_all(&[255, 255]).unwrap();
         thrown_out(&t);
         let w = guest(&t);
         w.send(&[b' '; MAX_UP + 1]).unwrap();
@@ -935,7 +1127,7 @@ mod tests {
         w.send(b"{\"Add\":{\"at\":\"Elsewhere\",\"id\":\"C:\\\\x\"}}").unwrap();
         thrown_out(&t);
         let w = guest(&t);
-        (&w.stream).write_all(&[0, 50, 1, 2, 3]).unwrap();
+        (&*w.stream).write_all(&[0, 50, 1, 2, 3]).unwrap();
         w.stream.shutdown(Shutdown::Write).unwrap();
         thrown_out(&t);
         let from = Instant::now();
@@ -960,7 +1152,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(songs, SONGS);
+        assert_eq!(songs, SONGS as u32);
     }
 
     #[test]
@@ -971,7 +1163,7 @@ mod tests {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let t = Test { room: None, code: code.clone(), at: l.local_addr().unwrap(), news: channel().1, host: Arc::new(Room::host([0; 32], String::new(), Arc::new(|_| ()))) };
             let (_r, rx) = visit(&t, "x");
-            let w = Wire::answer(l.accept().unwrap().0, &code.key(), Instant::now() + PROVE, &Mutex::default()).unwrap();
+            let w = Wire::answer(l.accept().unwrap().0.into(), &code.key(), Instant::now() + PROVE, &Mutex::default()).unwrap();
             w.send(bad).unwrap();
             assert!(over(&rx).contains(says));
         }
@@ -994,12 +1186,143 @@ mod tests {
         assert_eq!(said(&s), 0);
         assert!(lock(&t.host.knocking).is_empty() && lock(&t.host.slow).all.is_empty());
         let t = open();
-        let all: Vec<_> = (0..GUESTS).map(|i| visit(&t, &format!("{i}"))).map(|v| {
+        let all: Vec<_> = (0..GUESTS).map(|i| visit_from(&t, &format!("{i}"), i as u8)).map(|v| {
             inside(&v.1);
             v
         }).collect();
-        let (_r, rx) = visit(&t, "one too many");
+        let (_r, rx) = visit_from(&t, "one too many", 99);
         assert!(over(&rx).contains("full"));
         drop(all);
+    }
+
+    #[test]
+    fn one_address_has_two_places_and_its_counts_stay() {
+        let t = open();
+        let (a, b) = (visit(&t, "Bo"), visit(&t, "Bo"));
+        inside(&a.1);
+        inside(&b.1);
+        let (_c, rx) = visit(&t, "Bo");
+        assert!(over(&rx).contains("full"));
+        let (d, rx) = visit_from(&t, "ana", 7);
+        inside(&rx);
+        let mut names: Vec<String> = lock(&t.host.guests).iter().map(|g| g.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, ["Bo", "Bo (2)", "ana (2)"], "equal names are marked");
+        drop((a, b, d));
+        // Songs and logins are counted on after coming back.
+        let (mut b, now) = (Book::default(), Instant::now());
+        let who = |i: u8| Who::Ip([10, 0, 0, i].into());
+        assert_eq!((0..100).filter(|_| b.song(who(1), now)).count(), SONGS);
+        assert_eq!((2..100).map(|i| (0..9).filter(|_| b.song(who(i), now)).count()).sum::<usize>(), SONGS_ALL - SONGS);
+        assert_eq!((0..100).filter(|_| b.login(who(1), now)).count(), LOGINS);
+        assert_eq!((2..100).map(|i| (0..9).filter(|_| b.login(who(i), now)).count()).sum::<usize>(), LOGINS_ALL - LOGINS);
+        assert!(b.song(who(1), now + MINUTE) && b.login(who(1), now + MINUTE));
+        (0..3000u32).for_each(|i| _ = b.login(Who::Ip(std::net::Ipv4Addr::from_bits(i).into()), now + MINUTE));
+        assert!(b.all.len() <= 256);
+    }
+
+    #[test]
+    fn songs_are_counted_on_over_a_new_connection() {
+        let t = open();
+        let mut songs = 0;
+        for _ in 0..3 {
+            let w = guest(&t);
+            for _ in 0..SONGS - 5 {
+                w.send(&write(&Up::Add(song(1)), MAX_UP).unwrap()).unwrap();
+            }
+            w.done();
+            while let Ok(n) = t.news.recv_timeout(Duration::from_secs(5)) {
+                songs += matches!(n, News::Added(..)) as usize;
+                if matches!(n, News::Left(_)) {
+                    break;
+                }
+            }
+        }
+        assert_eq!(songs, SONGS);
+    }
+
+    #[test]
+    fn those_who_only_knock_keep_nobody_out() {
+        let t = open();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        // Many addresses call and say nothing.
+        let silent: Vec<_> = (0..3 * KNOCKING as u8).map(|i| {
+            let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            t.host.greet(l.accept().unwrap().0, Who::Ip([10, 0, 1, i].into()), None);
+            s
+        }).collect();
+        assert!(lock(&t.host.knocking).len() <= KNOCKING);
+        let from = Instant::now();
+        let (_a, rx) = visit(&t, "Bo");
+        inside(&rx);
+        assert!(from.elapsed() < Duration::from_secs(2), "{:?}", from.elapsed());
+        assert!(!lock(&t.host.slow).all.contains_key(&Who::Ip([10, 0, 1, 0].into())), "making room isn't a wrong try");
+        drop(silent);
+    }
+
+    #[test]
+    fn a_changed_network_closes_the_room_and_the_visit() {
+        static CHANGED: AtomicBool = AtomicBool::new(false);
+        fn look() -> Vec<Card> {
+            vec![if CHANGED.load(Relaxed) { Card::of(me(8), home::Kind::Public) } else { card() }]
+        }
+        let t = open();
+        let (_a, rx) = visit_on(&t, "Bo", look);
+        inside(&rx);
+        // The same for a room, with a guest in it.
+        let (tx, news) = channel();
+        let tx = Mutex::new(tx);
+        let code = Code::new().unwrap();
+        let host = Arc::new(Room::host(code.key(), "Ana".into(), Arc::new(move |n| _ = lock(&tx).send(n))));
+        let (all, port) = listen(&[me(8)], 0).unwrap();
+        let h = host.clone();
+        let open = std::thread::spawn(move || doors(&h, all, None, vec![card()], &look));
+        let u = Test { room: None, host: host.clone(), code, at: me(8).socket(port), news };
+        let (_b, bx) = visit(&u, "Cy");
+        inside(&bx);
+        std::thread::sleep(LOOK * 4);
+        assert!(!open.is_finished() && rx.try_iter().all(|n| !matches!(n, News::Over(_))), "nothing changed yet");
+        CHANGED.store(true, Relaxed);
+        assert!(over(&rx).contains("network changed"));
+        assert!(over(&u.news).contains("network changed"));
+        over(&bx);
+        open.join().unwrap();
+        assert!(TcpStream::connect_timeout(&u.at, Duration::from_millis(300)).is_err(), "the port is closed");
+        // One who was still proving the code when that happened doesn't get in either.
+        let k = TcpListener::bind("127.0.0.1:0").unwrap();
+        host.stop.store(false, Relaxed);
+        let at = k.local_addr().unwrap();
+        std::thread::spawn(move || host.greet(k.accept().unwrap().0, Who::Ip([10, 0, 0, 1].into()), Some(me(8))));
+        let (_c, cx) = visit_at(&u, "Di", at, || vec![card()]);
+        over(&cx);
+    }
+
+    #[test]
+    fn a_room_that_floods_its_guests_is_left() {
+        let code = Code::new().unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let t = Test { room: None, code: code.clone(), at: l.local_addr().unwrap(), news: channel().1, host: Arc::new(Room::host([0; 32], String::new(), Arc::new(|_| ()))) };
+        let (_r, rx) = visit(&t, "x");
+        let w = Wire::answer(l.accept().unwrap().0.into(), &code.key(), Instant::now() + PROVE, &Mutex::default()).unwrap();
+        let people = write(&Down::People(vec!["Ana".into(), "x".into()], 1), MAX_DOWN).unwrap();
+        w.send(&people).unwrap();
+        for i in 0..2000 {
+            let n = Now { turn: i, song: Some(song(i as usize)), at: 0.0, when: 0.0, playing: true, loads: false, next: vec![] };
+            if w.send(&write(&Down::Now(n), MAX_DOWN).unwrap()).is_err() {
+                break;
+            }
+        }
+        // Nobody looked meanwhile: of everything only the newest is kept.
+        std::thread::sleep(Duration::from_millis(500));
+        let (mut kept, mut why) = (0, String::new());
+        for n in rx.try_iter() {
+            match n {
+                News::Newest(l) => kept += l.take().len(),
+                News::Over(e) => why = e,
+                _ => {}
+            }
+        }
+        assert!(why.contains("too much"), "{why}");
+        assert!((1..=2).contains(&kept), "{kept}");
     }
 }

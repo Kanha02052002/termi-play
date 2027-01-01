@@ -183,7 +183,7 @@ fn many_actions(pics: bool, w: usize, h: usize) {
             answer(&mut a);
         }
         pass(&mut a, 30.0);
-        a.together_step(std::time::Instant::now());
+        a.together_step(std::time::Instant::now(), None);
         let s = draw(&a, pics);
         sound(&s);
         // The Terminal theme has words in place of pictures.

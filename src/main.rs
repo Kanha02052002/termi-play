@@ -489,7 +489,7 @@ impl Main {
             if self.engine.playing() && self.app.pending.is_none() {
                 self.app.at = self.engine.out.position();
             }
-            self.app.together_step(Instant::now());
+            self.together();
             if self.app.stage_seen() && self.app.sounding() && self.app.set.effects != "off" {
                 self.engine.heard(&mut sound);
                 levels.bands(&sound[..], &mut want);
@@ -548,6 +548,11 @@ impl Main {
             self.news();
             self.commands();
             self.news();
+            if urgent {
+                // A pause or a jump is told, and followed, at once and not with the next picture.
+                self.together();
+                self.commands();
+            }
             pace.step("commands");
             if self.app.quit {
                 return;
@@ -610,6 +615,11 @@ impl Main {
                 };
             }
         }
+    }
+
+    /// Also while the next song loads, the one before is still heard somewhere.
+    fn together(&mut self) {
+        self.app.together_step(Instant::now(), self.engine.playing().then(|| self.engine.out.heard_place()));
     }
 
     /// Many different letters at once are a paste, not typing.
@@ -680,6 +690,7 @@ impl Main {
                 News::Started(t) => {
                     self.app.hear(Event::Started(t));
                     self.app.borrow(self.engine.borrowed());
+                    self.app.room_copy(self.engine.copy.clone());
                     self.save_energy();
                     continue;
                 }

@@ -12,7 +12,61 @@ pub struct Home {
     pub bits: u8,
     /// Which network card, for IPv6.
     pub scope: u32,
-    pub public: bool,
+}
+
+/// What kind of network it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// Cable or Wi-Fi, and Windows calls it private: the only kind that is used without a question.
+    Own,
+    Public,
+    /// It belongs to a company or a school.
+    Work,
+    /// The card is made by a program, such as a VPN or a virtual machine.
+    Made,
+}
+
+/// A network to ask about. A yes is for this one only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Net {
+    card: String,
+    /// Windows' number for the network.
+    id: String,
+    pub name: String,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Debug)]
+pub struct Card {
+    pub net: Net,
+    pub home: Home,
+}
+
+impl Card {
+    /// The same card, address and network, still of the same kind. Only its name may differ.
+    pub fn same(&self, o: &Card) -> bool {
+        (self.home, &self.net.card, &self.net.id, self.net.kind) == (o.home, &o.net.card, &o.net.id, o.net.kind)
+    }
+
+    /// Whether it is as it was. Windows may not know for a moment, so it is asked twice.
+    pub fn stays(&self, look: &dyn Fn() -> Vec<Card>) -> bool {
+        (0..2).any(|_| look().iter().any(|c| self.same(c)))
+    }
+
+    #[cfg(test)]
+    pub fn of(home: Home, kind: Kind) -> Card {
+        Card { net: Net { card: "{1}".into(), id: "{2}".into(), name: "Net".into(), kind }, home }
+    }
+}
+
+fn kind(real: bool, category: Option<i32>) -> Kind {
+    match category {
+        _ if !real => Kind::Made,
+        Some(1) => Kind::Own,
+        Some(2) => Kind::Work,
+        // Also when Windows says nothing.
+        _ => Kind::Public,
+    }
 }
 
 /// Private and link-local addresses: nothing else is listened on, answered or called.
@@ -49,12 +103,22 @@ impl Home {
     }
 }
 
-/// Leave public networks out when there is another. Err when all of them are public and nobody agreed to that.
-pub fn choose(mut all: Vec<Home>, public: bool) -> Result<Vec<Home>, ()> {
-    if all.iter().any(|h| !h.public) {
-        all.retain(|h| !h.public);
-    } else if !public && !all.is_empty() {
-        return Err(());
+/// The networks to use: the one the user said yes to, or else the home's. Err with what has to be asked about when there is neither.
+pub fn choose(mut all: Vec<Card>, yes: Option<&Net>) -> Result<Vec<Card>, Vec<Net>> {
+    let mut nets: Vec<Net> = Vec::new();
+    for c in &all {
+        if c.net.kind != Kind::Own && !nets.iter().any(|n| n.card == c.net.card) {
+            nets.push(c.net.clone());
+        }
+    }
+    let agreed = |c: &Card| yes.is_some_and(|y| (&y.card, &y.id, y.kind) == (&c.net.card, &c.net.id, c.net.kind));
+    let own = |c: &Card| c.net.kind == Kind::Own;
+    if all.iter().any(agreed) {
+        all.retain(agreed);
+    } else if all.iter().any(own) {
+        all.retain(own);
+    } else if !all.is_empty() {
+        return Err(nets);
     }
     Ok(all)
 }
@@ -66,7 +130,7 @@ pub fn read(s: &str) -> Option<SocketAddr> {
         let (ip, scope) = s.split_once('%').map_or((s, None), |(a, b)| (a, Some(b)));
         let ip: IpAddr = ip.parse().ok()?;
         let scope = scope.map_or(Some(0), |s| s.parse().ok())?;
-        Some(Home { ip, bits: 0, scope, public: false }.socket(PORT))
+        Some(Home { ip, bits: 0, scope }.socket(PORT))
     };
     s.parse().ok().or_else(|| bare(s.trim_matches(['[', ']']))).filter(|a| is_home(a.ip()) && a.port() > 0)
 }
@@ -79,11 +143,24 @@ const YES: &[u8; 8] = b"TProom!1";
 /// Longer than the answer, so that nobody can use rooms to send much to others.
 const ASKED: usize = 32;
 const ANSWER: usize = 26;
+/// Answers a second, in all.
+const ANSWERS: usize = 50;
+
+fn is_ask(b: &[u8]) -> bool {
+    b.len() == ASKED && b[..8] == *ASK
+}
+
+/// The room's port in an answer to this question. Where the room is, only the sender's own address tells.
+fn answered(b: &[u8], ask: &[u8; ASKED]) -> Option<u16> {
+    let port = (b.len() == ANSWER && b[..8] == *YES && b[8..24] == ask[8..24]).then(|| u16::from_be_bytes([b[24], b[25]]))?;
+    (port > 0).then_some(port)
+}
 
 /// Answers those who look for a room.
 pub struct Bell {
     sockets: Vec<(UdpSocket, Home)>,
-    second: (Instant, u32),
+    /// Who got an answer a moment ago.
+    done: Vec<(IpAddr, Instant)>,
 }
 
 impl Bell {
@@ -93,7 +170,7 @@ impl Bell {
             s.set_nonblocking(true).ok()?;
             Some((s, *h))
         });
-        Bell { sockets: sockets.collect(), second: (Instant::now(), 0) }
+        Bell { sockets: sockets.collect(), done: Vec::new() }
     }
 
     #[cfg(test)]
@@ -101,11 +178,14 @@ impl Bell {
         self.sockets[0].0.local_addr().unwrap()
     }
 
-    /// Answer what came in since the last time, at most 20 a second.
+    /// This address isn't the home's any more.
+    pub fn leave(&mut self, h: &Home) {
+        self.sockets.retain(|s| s.1 != *h);
+    }
+
+    /// Answer what came in since the last time: each address once in 300 ms, as somebody who looks asks every 400.
     pub fn answer(&mut self, room: u16) {
-        if self.second.0.elapsed() > Duration::from_secs(1) {
-            self.second = (Instant::now(), 0);
-        }
+        self.done.retain(|d| d.1.elapsed() < Duration::from_secs(1));
         for (s, h) in &self.sockets {
             let mut b = [0; 64];
             for _ in 0..20 {
@@ -115,10 +195,11 @@ impl Bell {
                     // Too long, or an earlier answer couldn't be delivered.
                     Err(_) => continue,
                 };
-                if n != ASKED || b[..8] != *ASK || !h.lets_in(who.ip()) || self.second.1 >= 20 {
+                let again = self.done.iter().any(|d| d.0 == who.ip() && d.1.elapsed() < Duration::from_millis(300));
+                if !is_ask(&b[..n]) || !h.lets_in(who.ip()) || again || self.done.len() >= ANSWERS {
                     continue;
                 }
-                self.second.1 += 1;
+                self.done.push((who.ip(), Instant::now()));
                 let mut a = [0; ANSWER];
                 a[..8].copy_from_slice(YES);
                 a[8..24].copy_from_slice(&b[8..24]);
@@ -129,8 +210,8 @@ impl Bell {
     }
 }
 
-/// Ask all of the network who has a room open. At most 8 answers count.
-pub fn find(homes: &[Home], port: u16, wait: Duration, stop: &dyn Fn() -> bool) -> Vec<SocketAddr> {
+/// Ask all of the network who has a room open. At most 8 answers count, and one from each address.
+pub fn find(homes: &[Home], port: u16, wait: Duration, stop: &dyn Fn() -> bool) -> Vec<(SocketAddr, Home)> {
     let mut ask = [0; ASKED];
     ask[..8].copy_from_slice(ASK);
     if getrandom::fill(&mut ask[8..24]).is_err() {
@@ -143,7 +224,7 @@ pub fn find(homes: &[Home], port: u16, wait: Duration, stop: &dyn Fn() -> bool) 
         s.set_nonblocking(true).ok()?;
         Some((s, *h, all))
     }).collect();
-    let (from, mut asked, mut found) = (Instant::now(), 0, Vec::new());
+    let (from, mut asked, mut found) = (Instant::now(), 0, Vec::<(SocketAddr, Home)>::new());
     while from.elapsed() < wait && !stop() && found.len() < 8 {
         // Three times, as one may get lost.
         if asked < 3 && from.elapsed() >= wait / 4 * asked {
@@ -158,9 +239,9 @@ pub fn find(homes: &[Home], port: u16, wait: Duration, stop: &dyn Fn() -> bool) 
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(_) => continue,
                 };
-                let room = SocketAddr::new(who.ip(), u16::from_be_bytes([b[24], b[25]]));
-                if n == ANSWER && b[..8] == *YES && b[8..24] == ask[8..24] && h.lets_in(who.ip()) && room.port() > 0 && !found.contains(&room) {
-                    found.push(room);
+                let Some(port) = answered(&b[..n], &ask) else { continue };
+                if h.lets_in(who.ip()) && !found.iter().any(|f| f.0.ip() == who.ip()) {
+                    found.push((SocketAddr::new(who.ip(), port), *h));
                 }
             }
         }
@@ -172,16 +253,21 @@ pub fn find(homes: &[Home], port: u16, wait: Duration, stop: &dyn Fn() -> bool) 
 
 // ---- this PC's addresses ----
 
-/// The addresses of cables and Wi-Fi. Tunnels such as a VPN's are left out.
+/// Whether the card is a thing with a plug or an antenna, and not made by a program.
 #[cfg(windows)]
-pub fn homes() -> Vec<Home> {
-    cards().into_iter().map(|c| c.1).collect()
+fn real(luid: windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH) -> bool {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetIfEntry2, MIB_IF_ROW2};
+    const HARDWARE: u8 = 1;
+    const CONNECTOR: u8 = 4;
+    let mut r = MIB_IF_ROW2 { InterfaceLuid: luid, ..Default::default() };
+    // SAFETY: Windows fills the row of the card that is named in it.
+    unsafe { GetIfEntry2(&mut r) == 0 && r.InterfaceAndOperStatusFlags._bitfield & (HARDWARE | CONNECTOR) == HARDWARE | CONNECTOR }
 }
 
-/// The same, each with the name of its card.
+/// The addresses of everything that looks like cable or Wi-Fi. Other tunnels are left out.
 #[cfg(windows)]
-fn cards() -> Vec<(String, Home)> {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH};
+pub fn cards() -> Vec<Card> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH};
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6};
     const CABLE: u32 = 6;
@@ -192,7 +278,7 @@ fn cards() -> Vec<(String, Home)> {
         // In u64 so that it lies right for the pointers inside.
         let mut b = vec![0u64; size as usize / 8 + 1];
         let first = b.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-        let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_FRIENDLY_NAME;
+        let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
         match unsafe { GetAdaptersAddresses(AF_UNSPEC as u32, flags, std::ptr::null(), first, &mut size) } {
             0 => {}
             // ERROR_BUFFER_OVERFLOW: `size` says how much it needs.
@@ -208,8 +294,10 @@ fn cards() -> Vec<(String, Home)> {
                 if c.OperStatus != IfOperStatusUp || !matches!(c.IfType, CABLE | WIFI) {
                     continue;
                 }
-                let name = std::ffi::CStr::from_ptr(c.AdapterName.cast()).to_string_lossy().to_uppercase();
-                let public = kinds.iter().find(|k| k.0 == name).is_none_or(|k| k.1);
+                let id = std::ffi::CStr::from_ptr(c.AdapterName.cast()).to_string_lossy().to_uppercase();
+                let known = kinds.iter().find(|k| k.0 == id);
+                let called = known.map(|k| k.2.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| if c.FriendlyName.is_null() { String::new() } else { text(c.FriendlyName) });
+                let net = Net { card: id, id: known.map_or(String::new(), |k| k.1.clone()), name: super::clean(&called, 40), kind: kind(real(c.Luid), known.map(|k| k.3)) };
                 let alone = c.FirstGatewayAddress.is_null();
                 let mut one = c.FirstUnicastAddress;
                 while let Some(u) = one.as_ref() {
@@ -227,22 +315,29 @@ fn cards() -> Vec<(String, Home)> {
                         _ => continue,
                     };
                     if is_home(ip) {
-                        all.push((alone, name.clone(), Home { ip, bits: u.OnLinkPrefixLength, scope, public }));
+                        all.push((alone, Card { net: net.clone(), home: Home { ip, bits: u.OnLinkPrefixLength, scope } }));
                     }
                 }
             }
         }
         // The addresses people can type come first, and a network with a router before one that only exists inside this PC.
-        all.sort_by_key(|(alone, _, h)| (h.ip.is_ipv6(), *alone));
-        return all.into_iter().map(|(_, name, h)| (name, h)).collect();
+        all.sort_by_key(|(alone, c)| (c.home.ip.is_ipv6(), *alone));
+        return all.into_iter().map(|a| a.1).collect();
     }
     Vec::new()
 }
 
-/// Every connected card, and whether Windows calls its network public. One that Windows says nothing about counts as public.
+/// Text of Windows that ends with a zero.
 #[cfg(windows)]
-fn kinds() -> Vec<(String, bool)> {
-    use windows::Win32::Networking::NetworkListManager::{INetworkListManager, NLM_NETWORK_CATEGORY_PUBLIC, NetworkListManager};
+unsafe fn text(p: *const u16) -> String {
+    // SAFETY: the caller has it from Windows.
+    unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(p, (0..256).take_while(|i| *p.add(*i) != 0).count())) }
+}
+
+/// Every connected card: its network's number and name, and what Windows calls it (0 public, 1 private, 2 a company's).
+#[cfg(windows)]
+fn kinds() -> Vec<(String, String, String, i32)> {
+    use windows::Win32::Networking::NetworkListManager::{INetworkListManager, NetworkListManager};
     use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
     let mut v = Vec::new();
     // SAFETY: this thread's own use of COM, given back at the end.
@@ -256,8 +351,9 @@ fn kinds() -> Vec<(String, bool)> {
                         break;
                     }
                     let Some(c) = one[0].take() else { break };
-                    let public = c.GetNetwork().and_then(|n| n.GetCategory()).map_or(true, |k| k == NLM_NETWORK_CATEGORY_PUBLIC);
-                    v.extend(c.GetAdapterId().map(|g| (format!("{{{g:?}}}").to_uppercase(), public)));
+                    let Ok(n) = c.GetNetwork() else { continue };
+                    let (Ok(card), Ok(id), Ok(kind)) = (c.GetAdapterId(), n.GetNetworkId(), n.GetCategory()) else { continue };
+                    v.push((format!("{{{card:?}}}").to_uppercase(), format!("{id:?}"), n.GetName().map_or(String::new(), |s| s.to_string()), kind.0));
                 }
             }
         }
@@ -269,7 +365,7 @@ fn kinds() -> Vec<(String, bool)> {
 }
 
 #[cfg(not(windows))]
-pub fn homes() -> Vec<Home> {
+pub fn cards() -> Vec<Card> {
     Vec::new()
 }
 
@@ -278,7 +374,7 @@ mod tests {
     use super::*;
 
     fn home(ip: &str, bits: u8) -> Home {
-        Home { ip: ip.parse().unwrap(), bits, scope: 0, public: false }
+        Home { ip: ip.parse().unwrap(), bits, scope: 0 }
     }
 
     #[test]
@@ -299,13 +395,60 @@ mod tests {
     }
 
     #[test]
-    fn a_public_network_needs_a_yes() {
-        let (a, b) = (home("192.168.1.2", 24), Home { public: true, ..home("10.0.0.2", 8) });
-        assert_eq!(choose(vec![a, b], false), Ok(vec![a]));
-        assert_eq!(choose(vec![a, b], true), Ok(vec![a]), "the other one isn't needed");
-        assert_eq!(choose(vec![b], false), Err(()));
-        assert_eq!(choose(vec![b], true), Ok(vec![b]));
-        assert_eq!(choose(vec![], false), Ok(vec![]));
+    fn only_a_real_card_on_a_private_network_is_used_without_a_question() {
+        let card = |n: u8, kind: Kind| Card { net: Net { card: format!("{{{n}}}"), id: format!("net {n}"), name: format!("N{n}"), kind }, home: home(&format!("10.0.{n}.2"), 24) };
+        let used = |r: Result<Vec<Card>, Vec<Net>>| r.map(|v| v.iter().map(|c| c.home).collect::<Vec<_>>()).map_err(|v| v.into_iter().map(|n| n.name).collect::<Vec<_>>());
+        let own = card(1, Kind::Own);
+        // A VPN with a card like a cable's, a café, and a company, as Windows describes them.
+        assert_eq!([kind(true, Some(1)), kind(false, Some(1)), kind(false, None), kind(true, Some(0)), kind(true, Some(2)), kind(true, None)], [Kind::Own, Kind::Made, Kind::Made, Kind::Public, Kind::Work, Kind::Public]);
+        for kind in [Kind::Made, Kind::Public, Kind::Work] {
+            let other = card(2, kind);
+            assert_eq!(used(choose(vec![own.clone(), other.clone()], None)), Ok(vec![own.home]), "{kind:?} isn't needed");
+            assert_eq!(used(choose(vec![other.clone()], None)), Err(vec!["N2".into()]), "{kind:?}");
+            assert_eq!(used(choose(vec![other.clone(), card(3, Kind::Public)], Some(&other.net))), Ok(vec![other.home]), "the yes is for one");
+            // The same card on another network, or a network of another kind now: asked again.
+            let moved = Card { net: Net { id: "net 9".into(), ..other.net.clone() }, ..other.clone() };
+            assert!(choose(vec![moved], Some(&other.net)).is_err());
+            let worse = Card { net: Net { kind: if kind == Kind::Made { Kind::Public } else { Kind::Made }, ..other.net.clone() }, ..other.clone() };
+            assert!(choose(vec![worse], Some(&other.net)).is_err());
+        }
+        assert_eq!(used(choose(vec![], None)), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_change_of_the_network_is_noticed() {
+        let c = Card::of(home("192.168.1.2", 24), Kind::Own);
+        let now = |c: Card| move || vec![c.clone()];
+        assert!(c.stays(&now(Card { net: Net { name: "Other name".into(), ..c.net.clone() }, ..c.clone() })));
+        for other in [
+            Card { home: home("192.168.1.3", 24), ..c.clone() },
+            Card { home: home("192.168.1.2", 16), ..c.clone() },
+            Card { net: Net { kind: Kind::Public, ..c.net.clone() }, ..c.clone() },
+            Card { net: Net { id: "{3}".into(), ..c.net.clone() }, ..c.clone() },
+            Card { net: Net { card: "{9}".into(), ..c.net.clone() }, ..c.clone() },
+        ] {
+            assert!(!c.stays(&now(other.clone())), "{other:?}");
+        }
+        // Once without an answer is no change.
+        let n = std::cell::Cell::new(0);
+        assert!(c.stays(&|| if n.replace(1) == 0 { vec![] } else { vec![c.clone()] }));
+    }
+
+    #[test]
+    fn nonsense_from_the_network_is_no_answer() {
+        let (mut r, mut ask, mut good) = (crate::together::tests::Dice(5), [0u8; ASKED], 0);
+        ask[..8].copy_from_slice(ASK);
+        let mut yes = [0u8; ANSWER];
+        yes[..8].copy_from_slice(YES);
+        yes[24..].copy_from_slice(&[0, 9]);
+        assert_eq!((answered(&yes, &ask), is_ask(&ask)), (Some(9), true));
+        for _ in 0..200_000 {
+            let from: &[u8] = if r.up_to(2) == 0 { &yes } else { &ask };
+            let b = r.change(from);
+            let b = &b[..b.len().min(64)];
+            good += answered(b, &ask).is_some() as u32 + is_ask(b) as u32;
+        }
+        assert!(good > 0 && good < 150_000, "{good}");
     }
 
     #[test]
@@ -332,7 +475,7 @@ mod tests {
             }
         });
         let found = find(&me, port, Duration::from_millis(600), &|| false);
-        assert_eq!(found, ["127.0.0.1:4242".parse().unwrap()]);
+        assert_eq!(found, [("127.0.0.1:4242".parse().unwrap(), me[0])]);
         // Anything else gets no answer.
         let s = UdpSocket::bind("127.0.0.1:0").unwrap();
         s.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
@@ -340,12 +483,35 @@ mod tests {
             s.send_to(bad, ("127.0.0.1", port)).unwrap();
         }
         assert!(s.recv_from(&mut [0; 64]).is_err());
-        // Too many questions: most stay unanswered.
+        // Many questions of one address: one answer.
+        std::thread::sleep(Duration::from_millis(350));
         let mut q = [7; ASKED];
         q[..8].copy_from_slice(ASK);
         (0..60).for_each(|_| _ = s.send_to(&q, ("127.0.0.1", port)));
         let n = std::iter::from_fn(|| s.recv_from(&mut [0; 64]).ok()).count();
-        assert!((1..=40).contains(&n), "{n}");
+        assert_eq!(n, 1);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn one_address_has_one_answer() {
+        let me = [home("127.0.0.1", 32)];
+        // Somebody claims a hundred rooms.
+        let liar = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = liar.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || {
+            let mut b = [0; 64];
+            let (_, who) = liar.recv_from(&mut b).unwrap();
+            for i in 1..=100u16 {
+                let mut a = [0; ANSWER];
+                a[..8].copy_from_slice(YES);
+                a[8..24].copy_from_slice(&b[8..24]);
+                a[24..].copy_from_slice(&i.to_be_bytes());
+                liar.send_to(&a, who).unwrap();
+            }
+        });
+        let found = find(&me, port, Duration::from_millis(500), &|| false);
+        assert_eq!(found, [("127.0.0.1:1".parse().unwrap(), me[0])]);
         t.join().unwrap();
     }
 
@@ -356,10 +522,9 @@ mod tests {
         let t = Instant::now();
         let all = cards();
         let kinds = kinds();
-        println!("{} of {} cards are known by name", kinds.iter().filter(|k| all.iter().any(|c| c.0 == k.0)).count(), kinds.len());
-        let all: Vec<Home> = all.into_iter().map(|c| c.1).collect();
-        // No addresses: only what kind they are.
-        println!("{:?} in {:?}", all.iter().map(|h| (h.ip.is_ipv4(), h.bits, h.public)).collect::<Vec<_>>(), t.elapsed());
-        assert!(all.iter().all(|h| is_home(h.ip)));
+        println!("{} of {} cards are known by name", kinds.iter().filter(|k| all.iter().any(|c| c.net.card == k.0)).count(), kinds.len());
+        // No addresses and names: only what kind they are.
+        println!("{:?} in {:?}", all.iter().map(|c| (c.home.ip.is_ipv4(), c.home.bits, c.net.kind, c.net.name.is_empty())).collect::<Vec<_>>(), t.elapsed());
+        assert!(all.iter().all(|c| is_home(c.home.ip) && c.stays(&cards)));
     }
 }

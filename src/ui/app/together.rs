@@ -1,6 +1,6 @@
 //! Listening together on the screen: opening and joining a room, telling the others what plays here, and following theirs.
 use super::*;
-use crate::together::{At, Code, Keeper, Moment, Move, NEXT, News, Order, Song, To, home, name};
+use crate::together::{At, Code, Keeper, Moment, Move, NEXT, News, Order, Song, To, home, name, net};
 use std::time::Instant;
 
 /// What can be chosen on the page.
@@ -14,8 +14,13 @@ pub enum Near {
     JoinBluetooth(usize),
     Name,
     NoName,
-    /// Yes, also on a public network.
-    Anyway,
+    /// Yes, also on this network, by its place in the list.
+    Anyway(usize),
+    /// The same room once more.
+    Again,
+    /// The sound here comes a little earlier, or later.
+    Earlier,
+    Later,
     Leave,
 }
 
@@ -44,8 +49,36 @@ const CALM: f64 = 700.0;
 const AGAIN: f64 = 5000.0;
 /// Milliseconds between two searches for songs that only their titles tell.
 const LOOK: f64 = 1500.0;
+/// Songs that a room can start here in a minute, and searches it can cause. After too many it waits until the room holds still for a while.
+const STARTS: usize = 15;
+const LOOKS: usize = 10;
+const MINUTE: f64 = 60_000.0;
+const STILL: f64 = 5000.0;
+/// News that go out in a second: far fewer than a guest takes.
+const TELLS: usize = 12;
+/// Milliseconds one press moves the sound, and the most.
+const SHIFT: i16 = 20;
+const MOST: i16 = 1000;
+const FIREWALL: &str = "If Windows asks about its firewall, allow the kind of network you are on: private at home, public in a café or hotel. To allow it later, or take it back: Windows Security, Firewall & network protection, Allow an app through firewall.";
+const TRUST: &str = "Everybody with the code is trusted alike and can add songs or pass the code on. A new room gets a new code.";
 /// As many songs as others may put into the queue here.
 const ENOUGH: usize = 300;
+
+/// Whether the sound moves on.
+#[derive(Default)]
+struct Flow {
+    at: f64,
+    /// When it was looked last, and when it last moved on.
+    seen: f64,
+    moved: f64,
+    on: bool,
+}
+
+/// Forgets what is longer ago than `long`. True when there were fewer than `most` since.
+fn few(v: &mut VecDeque<f64>, t: f64, long: f64, most: usize) -> bool {
+    v.retain(|x| t - x < long);
+    v.len() < most
+}
 
 #[derive(Default)]
 pub struct Together {
@@ -58,9 +91,15 @@ pub struct Together {
     you: usize,
     /// Why it didn't work, or why it is over.
     why: String,
-    /// What to do again when a public network is all right.
-    public: Option<Order>,
+    /// What to do once one of these networks is all right.
+    public: Option<(Order, Vec<home::Net>)>,
     again: Option<Order>,
+    /// The room that was lost or not found, and whether its code was wrong.
+    last: Option<(Order, bool)>,
+    /// The YouTube song that plays in place of a Spotify song, and its length.
+    copy: Option<(String, u32)>,
+    /// Songs that were left in the middle, by their number in the queue, and where.
+    left: Vec<(u64, Track, f64)>,
     radio: Option<Vec<(u64, String)>>,
     to: Option<To>,
 
@@ -70,6 +109,8 @@ pub struct Together {
     /// The song of this turn, and when it began.
     song: Option<(Track, f64)>,
     next: (f64, Vec<Song>),
+    flow: Flow,
+    tells: VecDeque<f64>,
 
     // ---- a room that is visited ----
     moment: Option<Moment>,
@@ -86,11 +127,21 @@ pub struct Together {
     tries: u8,
     missed: bool,
     keeper: Keeper,
+    /// The place it was put to while it is paused.
+    parked: Option<f64>,
+    /// The room's turn, and since when.
+    turned: (u64, f64),
+    starts: VecDeque<f64>,
+    /// The room changes its songs too fast.
+    wild: bool,
+    told_wild: bool,
 
     // ---- songs that have to be looked for ----
     found: VecDeque<(Song, Option<Track>)>,
     looking: Option<(Song, f64)>,
     looked: f64,
+    looks: VecDeque<f64>,
+    many: bool,
     /// Added by these people.
     wishes: VecDeque<(String, Song)>,
 }
@@ -123,8 +174,13 @@ impl App {
     /// Pause only here; afterwards the music goes on where the room is. True when a room is followed.
     pub(super) fn room_pause(&mut self, away: Option<bool>) -> bool {
         if self.follows() {
-            self.together.away = away.unwrap_or(!self.together.away);
-            self.together.keeper.again();
+            let to = away.unwrap_or(!self.together.away);
+            if !self.together.away && self.together.moment.as_ref().is_some_and(|m| !m.playing && !m.loads) && away != Some(true) {
+                self.say("The room is paused.");
+                return true;
+            }
+            self.together.away = to;
+            self.together.keeper.pause();
             self.say(if self.together.away { "Paused here only. Press space to go on with the room." } else { "Back with the room." });
         }
         self.follows()
@@ -138,6 +194,40 @@ impl App {
 
     fn order(&mut self, o: Order) {
         self.cmds.push(Cmd::Together(self.together.n, o));
+    }
+
+    /// The YouTube song that is heard in place of the one that was chosen, if there is one.
+    pub fn room_copy(&mut self, c: Option<(String, u32)>) {
+        self.together.copy = c;
+    }
+
+    /// Always on the screen while a room is open, or visited.
+    pub fn room_sign(&self) -> Option<&'static str> {
+        match self.together.part {
+            Part::Host => Some("Room open"),
+            Part::Guest => Some("In a room"),
+            _ => None,
+        }
+    }
+
+    /// Milliseconds until something of the room has to be looked at.
+    pub(super) fn room_due(&self) -> f64 {
+        let g = &self.together;
+        let soon = match g.part {
+            Part::Host => self.sounding() && !g.flow.on,
+            Part::Guest => g.moment.as_ref().is_some_and(|m| g.begun != Some(m.turn)),
+            _ => false,
+        };
+        if soon { 50.0 } else { 1000.0 }
+    }
+
+    /// Where a song starts: one that was left in the middle goes on there.
+    pub(super) fn room_left_at(&mut self, pick: Option<&Pick>, at: f64) -> f64 {
+        let Some(p) = pick.filter(|_| at == 0.0) else { return at };
+        let Some(i) = self.together.left.iter().position(|l| Some(l.0) == p.added() && l.1 == p.track) else { return at };
+        // Its own lyrics are fetched when it starts.
+        self.lyrics = None;
+        self.together.left.remove(i).2
     }
 
     // ---- the page ----
@@ -163,19 +253,34 @@ impl App {
             Row::Note(format!("  {}{more}", who(n)))
         });
         match g.part {
-            _ if g.public.is_some() => o.extend([
-                Row::Warn("Windows calls this network public, as in a café or a hotel. Strangers may be on it.".into()),
-                note("They can't come in without the code, and what you send is encrypted. But they can see that a room is open."),
-                note("If this is your home, set the network to private in Windows' settings first. Otherwise the firewall may keep the others out."),
-                Row::Blank,
-                row(Near::Anyway, "Go on anyway"),
-                row(Near::Leave, "Don't"),
-            ]),
+            _ if g.public.is_some() => {
+                let nets = g.public.iter().flat_map(|p| &p.1);
+                let called = |n: &home::Net| if n.name.is_empty() { "a network without a name".to_string() } else { cut(&n.name, 40) };
+                for n in nets.clone() {
+                    o.push(Row::Warn(match n.kind {
+                        home::Kind::Made => format!("{}: this isn't this PC's own cable or Wi-Fi. A program made it, such as a VPN, and the others on it can be anywhere.", called(n)),
+                        home::Kind::Work => format!("{}: this network belongs to a company or a school. Many people may be on it.", called(n)),
+                        _ => format!("{}: Windows calls this network public, as in a café or a hotel. Strangers may be on it.", called(n)),
+                    }));
+                }
+                o.extend([
+                    note("They can't come in without the code, and what you send is encrypted. But they can see that a room is open."),
+                    note("If this is your home, set the network to private in Windows' settings first."),
+                    note(FIREWALL),
+                    Row::Blank,
+                ]);
+                o.extend(nets.enumerate().map(|(i, n)| row(Near::Anyway(i), &format!("Use {} this time", called(n)))));
+                o.push(row(Near::Leave, "Don't"));
+            }
             Part::Alone => {
+                if let Some((_, wrong)) = &g.last {
+                    o.extend([row(Near::Again, if *wrong { "Type the code again" } else { "Join again" }), Row::Blank]);
+                }
                 o.extend([head("OPEN A ROOM"), row(Near::Open, "Open a room on this network")]);
-                o.push(note("The others hear the songs you play, at the same time. Windows may ask about its firewall: allow private networks only. Nobody from the internet can come in, and everything closes with the room."));
+                o.push(note("The others hear the songs you play, at the same time. Only a PC with an address of this same network can reach the room, and only the code lets it in. Everything closes with the room."));
+                o.push(note(FIREWALL));
                 if g.radio.is_some() {
-                    o.extend([row(Near::OpenBluetooth, "Open a room by Bluetooth"), note("For PCs that are paired with this one in Windows.")]);
+                    o.extend([row(Near::OpenBluetooth, "Open a room by Bluetooth"), note("Pair the PCs in Windows first. Refuse pairing requests you didn't start. Not tried between two PCs yet.")]);
                 }
                 o.extend([Row::Blank, head("JOIN A ROOM"), row(Near::Join, "Type the code of a room on this network"), row(Near::JoinAddress, "Type its address too, if it isn't found")]);
                 o.extend(g.radio.iter().flatten().enumerate().map(|(i, d)| row(Near::JoinBluetooth(i), &format!("By Bluetooth: {}", d.1))));
@@ -185,7 +290,7 @@ impl App {
                 if !n.is_empty() {
                     o.push(row(Near::NoName, "Use no name"));
                 }
-                o.extend([Row::Blank, note("Only the songs' names, the place in the song and your name are sent, never sound. Everybody plays from their own accounts.")]);
+                o.extend([Row::Blank, note("What the others in a room can see: the name you chose, this song, its place, and the next 20 songs. Of a file without a title that is the file's name. Sound is never sent: everybody plays from their own accounts."), note(TRUST)]);
             }
             Part::Opening => o.extend([note("Opening the room..."), Row::Blank, row(Near::Leave, "Stop")]),
             Part::Joining => o.extend([note("Looking for the room..."), Row::Blank, row(Near::Leave, "Stop")]),
@@ -196,15 +301,28 @@ impl App {
                 }
                 o.extend([Row::Blank, Row::Head("IN THE ROOM".into(), format!("{} of 8", g.names.len()))]);
                 o.extend(people());
-                o.extend([Row::Blank, row(Near::Leave, "Close the room")]);
+                o.extend([Row::Blank, row(Near::Leave, "Close the room"), Row::Blank]);
+                o.extend(self.shift_rows());
+                o.extend([Row::Blank, note("They see your name, this song and the next 20."), note(TRUST), note(FIREWALL)]);
             }
             Part::Guest => {
                 o.push(Row::Head("IN THE ROOM".into(), format!("{} of 8", g.names.len())));
                 o.extend(people());
-                o.extend([Row::Blank, note("Press a on any song to add it for everybody. Space pauses only here."), Row::Blank, row(Near::Leave, "Leave the room")]);
+                o.extend([Row::Blank, note("Press a on any song to add it for everybody. Space pauses only here."), Row::Blank, row(Near::Leave, "Leave the room"), Row::Blank]);
+                o.extend(self.shift_rows());
             }
         }
         o
+    }
+
+    /// For speakers that are later than Windows knows.
+    fn shift_rows(&self) -> Vec<Row<'static>> {
+        let now = match self.set.room_late {
+            0 => "as Windows says".into(),
+            n => format!("{} ms {}", n.abs(), if n > 0 { "earlier" } else { "later" }),
+        };
+        let row = |n: Near, t: &str| Row::Do(Job::Together(n), t.into(), None);
+        vec![Row::Head("NOT QUITE TOGETHER?".into(), String::new()), row(Near::Earlier, "Play a little earlier here"), row(Near::Later, "Play a little later here"), Row::Note(format!("Now: {now}. Some wireless speakers need this."))]
     }
 
     /// The queue on the left, while a room is followed.
@@ -227,7 +345,7 @@ impl App {
     pub(super) fn together_job(&mut self, n: Near) {
         let name = self.set.room_name.clone();
         match n {
-            Near::Open | Near::OpenBluetooth => self.enter(Part::Opening, Order::Open { bluetooth: n == Near::OpenBluetooth, name, public: false }),
+            Near::Open | Near::OpenBluetooth => self.enter(Part::Opening, Order::Open { bluetooth: n == Near::OpenBluetooth, name, yes: None }),
             Near::Join => self.ask_code(To::Network),
             Near::JoinAddress => self.ask(Ask::RoomAddress),
             Near::JoinBluetooth(i) => {
@@ -240,18 +358,36 @@ impl App {
                 self.set.room_name.clear();
                 self.cmds.push(Cmd::Save);
             }
-            Near::Anyway => match self.together.public.take() {
-                Some(Order::Open { bluetooth, name, .. }) => self.enter(Part::Opening, Order::Open { bluetooth, name, public: true }),
-                Some(Order::Join { code, to, name, .. }) => self.enter(Part::Joining, Order::Join { code, to, name, public: true }),
+            Near::Anyway(i) => {
+                let Some((o, nets)) = self.together.public.take() else { return };
+                let yes = nets.into_iter().nth(i);
+                match o {
+                    Order::Open { bluetooth, name, .. } => self.enter(Part::Opening, Order::Open { bluetooth, name, yes }),
+                    Order::Join { code, to, name, .. } => self.enter(Part::Joining, Order::Join { code, to, name, yes }),
+                    _ => {}
+                }
+            }
+            // A yes to a network was for that time only.
+            Near::Again => match self.together.last.clone() {
+                Some((Order::Join { to, .. }, true)) => self.ask_code(to),
+                Some((Order::Join { code, to, .. }, false)) => self.enter(Part::Joining, Order::Join { code, to, name, yes: None }),
                 _ => {}
             },
+            Near::Earlier | Near::Later => {
+                let d = if n == Near::Earlier { SHIFT } else { -SHIFT };
+                self.set.room_late = self.set.room_late.saturating_add(d).clamp(-MOST, MOST);
+                self.cmds.push(Cmd::Save);
+                if !self.nudge(1.0) {
+                    self.together.keeper.tune();
+                }
+            }
             Near::Leave => {
                 let m = match self.together.part {
                     Part::Host => "The room is closed.",
                     Part::Guest => "You left the room.",
                     _ => "",
                 };
-                self.leave_room("");
+                self.leave_room();
                 if !m.is_empty() {
                     self.say(m);
                 }
@@ -276,7 +412,7 @@ impl App {
                 None => self.warn("That isn't an address on a home network. It looks like 192.168.1.20."),
             },
             _ => match (Code::read(&text), self.together.to.take()) {
-                (Some(code), Some(to)) => self.enter(Part::Joining, Order::Join { code, to, name: self.set.room_name.clone(), public: false }),
+                (Some(code), Some(to)) => self.enter(Part::Joining, Order::Join { code, to, name: self.set.room_name.clone(), yes: None }),
                 _ => self.warn("A code has 16 letters and digits. Look at it again."),
             },
         }
@@ -285,9 +421,9 @@ impl App {
 
     /// Begin with a new room.
     fn enter(&mut self, part: Part, o: Order) {
-        self.leave_room("");
+        self.leave_room();
         self.together.part = part;
-        // Kept in case Windows calls the network public.
+        // Kept in case the network has to be asked about, or the room is lost.
         self.order(o.clone());
         self.together.again = Some(o);
     }
@@ -303,10 +439,12 @@ impl App {
                 (self.together.part, self.together.code, self.together.at) = (Part::Host, code, at);
                 self.say("The room is open. Tell the others its code.");
             }
-            News::Public => {
+            News::Where(at) => self.together.at = at,
+            News::Newest(l) => l.take().into_iter().for_each(|e| self.together_news(n, e)),
+            News::Ask(nets) => {
                 let again = self.together.again.take();
-                self.leave_room("");
-                self.together.public = again;
+                self.leave_room();
+                self.together.public = again.map(|o| (o, nets));
             }
             News::In => {
                 self.together.part = Part::Guest;
@@ -324,8 +462,13 @@ impl App {
                     self.together.moment = Some(m);
                 }
             }
-            News::Over(why) => {
-                self.leave_room(&why);
+            News::Over(mut why) => {
+                let last = self.together.again.take().filter(|o| matches!(o, Order::Join { .. })).map(|o| (o, why == net::WRONG));
+                let followed = self.follows();
+                if self.leave_room() && followed {
+                    why += " Your music goes on alone.";
+                }
+                (self.together.last, self.together.why) = (last, why.clone());
                 self.warn(why);
             }
             News::Found(s, t) => {
@@ -362,8 +505,7 @@ impl App {
             match t {
                 _ if self.queue.added.len() >= ENOUGH => self.say("The queue is full, so a song from the room was left out."),
                 Some(t) => {
-                    let uid = self.held(0, |a| a.queue.add(&t, false));
-                    self.undo.push(super::Step::Queue);
+                    let uid = self.held(0, |a| a.queue.put(&t, false));
                     self.flash = Some((uid, self.t));
                     self.say(format!("{by} added {title}."));
                 }
@@ -388,23 +530,58 @@ impl App {
             return;
         }
         if let Some(s) = songs.into_iter().find(|s| self.known(s).is_none()) {
-            (self.together.looking, self.together.looked) = (Some((s.clone(), t)), t);
+            if !few(&mut self.together.looks, t, MINUTE, LOOKS) {
+                if !std::mem::replace(&mut self.together.many, true) {
+                    self.say("The room has many songs to look for. The rest wait for a minute.");
+                }
+                return;
+            }
+            self.together.looks.push_back(t);
+            (self.together.looking, self.together.looked, self.together.many) = (Some((s.clone(), t)), t, false);
             self.order(Order::Find(s));
         }
     }
 
     // ---- staying together ----
 
-    /// Called in every turn of the main loop, right after the place in the song was read.
-    pub fn together_step(&mut self, now: Instant) {
+    /// Called in every turn of the main loop, and again when something was done in it.
+    /// `place` is what comes out of the speakers now, also of the song before while the next one loads. None when nothing plays.
+    pub fn together_step(&mut self, now: Instant, place: Option<f64>) {
+        let at = place.unwrap_or(self.at) - self.set.room_late as f64 / 1000.0;
         match self.together.part {
-            Part::Host => self.tell_room(now),
-            Part::Guest => self.follow(now),
+            Part::Host => {
+                let flows = place.is_none_or(|p| self.flows(p));
+                self.tell_room(now, at, flows);
+            }
+            Part::Guest => self.follow(now, at),
             _ => {}
         }
     }
 
-    fn tell_room(&mut self, now: Instant) {
+    /// Whether sound comes out: the place moves on, and didn't just jump.
+    fn flows(&mut self, at: f64) -> bool {
+        let (t, f) = (self.t, &mut self.together.flow);
+        let (by, long) = (at - f.at, (t - f.seen) / 1000.0);
+        if by != 0.0 {
+            f.on = by > 0.0 && by < long * 1.5 + 0.3;
+            f.moved = t;
+        } else if t - f.moved > 400.0 {
+            f.on = false;
+        }
+        (f.at, f.seen) = (at, t);
+        f.on
+    }
+
+    /// The song as it is heard here. A Spotify song that comes from YouTube is told as that one, so that all hear the same recording.
+    fn told_song(&self) -> Option<Song> {
+        let t = self.now()?;
+        match &self.together.copy {
+            Some((id, secs)) if self.borrowed && t.service == Service::Spotify => Song::of(&Track { service: Service::YouTube, id: id.as_str().into(), secs: if *secs > 0 { *secs } else { t.secs }, ..t.clone() }),
+            _ => Song::of(t),
+        }
+    }
+
+    fn tell_room(&mut self, now: Instant, at: f64, flows: bool) {
         let wishes = self.together.wishes.iter().map(|w| w.1.clone()).collect();
         self.look_for(wishes);
         let t = self.now().cloned();
@@ -421,21 +598,22 @@ impl App {
             let next = q.returning().chain(q.added.iter().map(|e| &e.track)).chain(q.upcoming().map(|u| u.1)).filter_map(Song::of).take(NEXT).collect();
             self.together.next = (self.t, next);
         }
-        let m = Moment { turn: self.together.turn, song: t.as_ref().and_then(Song::of), at: self.at, when: now, playing: self.sounding(), next: self.together.next.1.clone() };
-        if self.together.told.as_ref().is_none_or(|l| m.is_news(l)) {
+        let m = Moment { turn: self.together.turn, song: self.told_song(), at, when: now, playing: self.sounding() && flows, loads: self.sounding() && !flows, next: self.together.next.1.clone() };
+        if self.together.told.as_ref().is_none_or(|l| m.is_news(l)) && few(&mut self.together.tells, self.t, 1000.0, TELLS) {
+            self.together.tells.push_back(self.t);
             self.together.told = Some(m.clone());
             self.order(Order::Now(m));
         }
     }
 
-    fn follow(&mut self, now: Instant) {
+    fn follow(&mut self, now: Instant, at: f64) {
         let Some(m) = self.together.moment.clone() else { return };
         if !self.follows() {
             self.put_aside();
         }
         self.together.own = true;
         self.follow_queue(&m);
-        self.follow_song(&m, now);
+        self.follow_song(&m, now, at);
         self.together.own = false;
     }
 
@@ -462,6 +640,9 @@ impl App {
                 v => format!("Sent to the room: {}.", count(v.len(), "song")),
             });
             songs.into_iter().for_each(|s| self.order(Order::Add(s)));
+            // It is the room's now, and can't be taken back here.
+            self.undo.retain(|s| !matches!(s, super::Step::Queue));
+            self.queue.forget();
         }
         let want: Vec<Track> = m.next.iter().filter_map(|s| self.known(s)?).collect();
         if want.len() != self.queue.added.len() || want.iter().zip(&self.queue.added).any(|(w, e)| *w != e.track) {
@@ -491,7 +672,24 @@ impl App {
         }
     }
 
-    fn follow_song(&mut self, m: &Moment, now: Instant) {
+    /// Whether the room may start another song here now.
+    fn calm(&mut self) -> bool {
+        let t = self.t;
+        let g = &mut self.together;
+        let wait = !few(&mut g.starts, t, MINUTE, STARTS);
+        g.wild = wait || (g.wild && t - g.turned.1 < STILL);
+        if wait && !std::mem::replace(&mut g.told_wild, true) {
+            self.say("The room changes its songs very fast. Waiting until it settles.");
+        }
+        let g = &mut self.together;
+        g.told_wild &= g.wild;
+        !g.wild
+    }
+
+    fn follow_song(&mut self, m: &Moment, now: Instant, at: f64) {
+        if self.together.turned.0 != m.turn || self.together.turned.1 == 0.0 {
+            self.together.turned = (m.turn, self.t);
+        }
         // The sleep timer ended the music here.
         if std::mem::take(&mut self.ended) {
             self.together.away = true;
@@ -504,6 +702,9 @@ impl App {
         if self.together.begun != Some(m.turn) {
             if self.t - self.together.begun_at < CALM {
                 return;
+            }
+            if !self.calm() {
+                return self.hush_song();
             }
             match self.known(song) {
                 // The song before is over in the room, so it is over here.
@@ -531,7 +732,7 @@ impl App {
         if self.paused == play {
             self.paused = !play;
             self.cmds.push(Cmd::Pause(!play));
-            self.together.keeper.again();
+            self.together.keeper.pause();
         }
         let end = self.now().map_or(0, |t| t.secs) as f64;
         // This version is shorter, or nearly over.
@@ -539,12 +740,16 @@ impl App {
             return;
         }
         if !play {
-            if (want - self.at).abs() > 0.3 {
+            // Once is enough: what the speakers say about a place they don't play yet may differ.
+            if (want - self.together.parked.unwrap_or(at)).abs() > 0.3 {
+                self.together.parked = Some(want);
                 self.seek(want);
             }
             return;
         }
-        match self.together.keeper.step(want, self.at, self.t) {
+        self.together.parked = None;
+        match self.together.keeper.step(want, at, self.t) {
+            Move::Enough => self.say("Jumps take too long here to stay close to the room. It stays a little apart until the next song."),
             Move::Jump(to) => self.seek(to),
             Move::Pace(p) => _ = self.nudge(p),
             Move::Stay => {}
@@ -555,8 +760,10 @@ impl App {
     fn begin(&mut self, t: Track, at: f64, play: bool) {
         let end = t.secs as f64;
         let at = if end > 0.0 { at.min((end - 1.0).max(0.0)) } else { at };
-        (self.together.begun_at, self.at) = (self.t, at);
-        self.together.keeper.again();
+        let at = at.max(0.0);
+        (self.together.begun_at, self.together.parked, self.at) = (self.t, None, at);
+        self.together.starts.push_back(self.t);
+        self.together.keeper.again(self.t);
         self.lyrics = None;
         let added = std::mem::take(&mut self.queue.added);
         self.queue.restore(added, None, Some(t.clone()));
@@ -576,7 +783,7 @@ impl App {
             if !std::mem::replace(&mut self.together.missed, true) {
                 self.warn(format!("{} can't play here. Waiting for the room's next song.", cut(&t.title, 40)));
             }
-        } else if self.t - self.together.begun_at > AGAIN {
+        } else if self.t - self.together.begun_at > AGAIN && self.calm() {
             self.together.tries += 1;
             self.begin(t, want, play);
         }
@@ -585,22 +792,26 @@ impl App {
     // ---- leaving ----
 
     /// The session to keep on the disk: the guest's own, never the room's.
-    pub(super) fn own_session(&self) -> Option<Session> {
+    pub(super) fn room_session(&self) -> Option<Session> {
         let k = self.together.kept.as_ref()?;
         Some(Session { added: k.queue.added.clone(), context: k.queue.context.clone(), now: k.queue.playing().cloned(), at: k.at, shuffle: k.queue.shuffle, repeat: k.queue.repeat, looped: true })
     }
 
-    /// Out of any room. The guest's own queue is back, and the song that is heard plays on before it.
-    fn leave_room(&mut self, why: &str) {
+    /// Out of any room. The guest's own queue is back, and the song that is heard plays on before it. True when there is music.
+    fn leave_room(&mut self) -> bool {
         let g = std::mem::take(&mut self.together);
         if g.part != Part::Alone {
             self.cmds.push(Cmd::Together(g.n, Order::Leave));
         }
-        self.together = Together { n: g.n + 1, radio: g.radio, why: why.into(), ..Together::default() };
+        self.together = Together { n: g.n + 1, radio: g.radio, copy: g.copy, left: g.left, ..Together::default() };
         self.nudge(1.0);
-        let Some(k) = g.kept else { return self.fix(1) };
-        let heard = self.now().cloned().filter(|_| self.sounding() && self.pending.is_none());
-        let waits = self.pending.as_ref().is_some_and(|p| !p.hold);
+        let Some(k) = g.kept else {
+            self.fix(1);
+            return self.means_to_play();
+        };
+        // At its end, or while the next one is looked for, the room's song is nothing to go on with.
+        let heard = self.now().cloned().filter(|_| self.sounding() && !self.over && self.pending.is_none());
+        let goes = k.playing && !g.away && (self.pending.as_ref().is_some_and(|p| !p.hold) || g.moment.is_some_and(|m| m.playing || m.loads));
         if self.pending.take().is_some() {
             self.cmds.push(Cmd::Cancel);
         }
@@ -614,7 +825,11 @@ impl App {
             self.queue.restore(added, context, Some(t.clone()));
             // The song that was interrupted comes right after this one.
             if let Some(o) = own.filter(|o| !k.ended && *o != t) {
-                self.queue.add(&o, true);
+                let uid = self.queue.put(&o, true);
+                // One that was all but over starts again.
+                if k.at > 0.0 && (o.secs == 0 || k.at < o.secs as f64 - 5.0) {
+                    self.together.left.push((uid, o, k.at));
+                }
             }
         } else {
             (self.loaded, self.paused, self.ended, self.at) = (false, true, k.ended, k.at);
@@ -622,23 +837,31 @@ impl App {
             self.cmds.push(Cmd::Pause(true));
             if let Some(o) = own {
                 self.cmds.push(Cmd::Cover(o.clone()));
-                if k.playing && waits {
+                if goes {
                     self.launch(None, o, k.at, false);
                 }
             }
         }
+        let here: Vec<u64> = self.queue.added.iter().map(|e| e.uid).collect();
+        self.together.left.retain(|l| here.contains(&l.0));
         self.fix(0);
         self.fix(1);
+        self.means_to_play()
     }
 }
 
 /// What a room would say, for the tests of the screen.
 #[cfg(test)]
+fn net(kind: home::Kind) -> home::Net {
+    home::Card::of(home::Home { ip: [127, 0, 0, 1].into(), bits: 8, scope: 0 }, kind).net
+}
+
+#[cfg(test)]
 pub fn made_up(a: &mut App, n: u32, o: Order) {
     let song = |i: usize| Song { at: if i % 3 == 0 { At::Elsewhere } else { At::YouTube }, id: if i % 3 == 0 { String::new() } else { format!("{i:011}") }, title: format!("Room {i} 夜"), artist: "A".into(), secs: 200 };
     let turn = a.t as u64 / 3000;
     match o {
-        Order::Open { public: false, .. } if turn % 2 == 0 => a.hear(Event::Together(n, News::Public)),
+        Order::Open { yes: None, .. } if turn % 2 == 0 => a.hear(Event::Together(n, News::Ask(vec![net(home::Kind::Public), net(home::Kind::Made)]))),
         Order::Open { .. } => {
             a.hear(Event::Together(n, News::Open("ACDE-FGHJ-KMNP-QRTW".into(), vec!["192.168.1.20:47853".into()])));
             a.hear(Event::Together(n, News::People(vec!["".into(), "Bo".into()], 0)));
@@ -647,7 +870,7 @@ pub fn made_up(a: &mut App, n: u32, o: Order) {
         Order::Join { .. } => {
             a.hear(Event::Together(n, News::People(vec!["Ana".into(), "".into()], 1)));
             a.hear(Event::Together(n, News::In));
-            a.hear(Event::Together(n, News::Now(Moment { turn, song: Some(song(turn as usize)), at: 5.0, when: Instant::now(), playing: turn % 4 > 0, next: (0..9).map(song).collect() })));
+            a.hear(Event::Together(n, News::Now(Moment { turn, song: Some(song(turn as usize)), at: 5.0, when: Instant::now(), playing: turn % 4 > 0, loads: turn % 8 == 0, next: (0..9).map(song).collect() })));
         }
         Order::Find(s) => {
             let t = Song { at: At::YouTube, id: format!("{:011}", s.title.len()), ..s.clone() }.track().filter(|_| turn % 3 > 0);
@@ -705,17 +928,17 @@ mod tests {
             assert_eq!(self.typing, Typing::Line(Ask::RoomCode));
             self.paste("acde fghj kmnp qrtw");
             self.key(Key::Enter);
-            assert!(matches!(orders(self).last(), Some(Order::Join { to: To::Network, public: false, .. })));
+            assert!(matches!(orders(self).last(), Some(Order::Join { to: To::Network, yes: None, .. })));
         }
     }
 
     fn moment(turn: u64, i: usize, at: f64, next: &[usize]) -> Moment {
-        Moment { turn, song: Song::of(&t(i)), at, when: Instant::now(), playing: true, next: next.iter().filter_map(|i| Song::of(&t(*i))).collect() }
+        Moment { turn, song: Song::of(&t(i)), at, when: Instant::now(), playing: true, loads: false, next: next.iter().filter_map(|i| Song::of(&t(*i))).collect() }
     }
 
     fn step(a: &mut App, ms: f64) {
         a.advance(ms, &[0.0; BANDS]);
-        a.together_step(Instant::now());
+        a.together_step(Instant::now(), None);
     }
 
     fn starts(a: &App) -> Vec<(usize, i64)> {
@@ -750,8 +973,103 @@ mod tests {
         assert!(a.sounding() && a.now() == Some(&t(70)), "the music goes on alone");
         assert_eq!(added(&a), [2, 50]);
         assert_eq!(a.queue.upcoming().map(|u| u.1.id.parse::<usize>().unwrap()).collect::<Vec<_>>(), (3..10).collect::<Vec<_>>());
+        // The own song was left at 33 seconds, and goes on there.
         a.key(Key::Char('n'));
-        assert_eq!(starts(&a), [(2, 0)]);
+        assert_eq!(starts(&a), [(2, 33)]);
+        // Only this once, and only this one.
+        a.hear(Event::Started(t(2)));
+        a.cmds.clear();
+        a.key(Key::Char('n'));
+        assert_eq!(starts(&a), [(50, 0)]);
+    }
+
+    #[test]
+    fn a_long_mix_goes_on_where_it_was_left() {
+        let mut a = app();
+        a.at = 4200.0;
+        a.queue.now.as_mut().unwrap().track.secs = 9000;
+        join(&mut a);
+        news(&mut a, News::Now(moment(1, 70, 60.0, &[])));
+        step(&mut a, 800.0);
+        a.hear(Event::Started(t(70)));
+        // A second room in between changes nothing about it.
+        a.together_job(Near::Leave);
+        join(&mut a);
+        news(&mut a, News::Now(moment(1, 80, 0.0, &[])));
+        step(&mut a, 2000.0);
+        a.hear(Event::Started(t(80)));
+        a.together_job(Near::Leave);
+        a.cmds.clear();
+        // The song of the second room ends here, then what played when it was joined, then the mix.
+        a.hear(Event::Ended);
+        a.hear(Event::Started(t(70)));
+        a.hear(Event::Ended);
+        assert_eq!(starts(&a).last(), Some(&(2, 4200)), "{:?}", starts(&a));
+    }
+
+    #[test]
+    fn there_is_no_silence_after_a_room() {
+        // The connection is lost when the room's song is over here, or while the next one loads over there.
+        for loads in [false, true] {
+            let mut a = guest();
+            a.hear(Event::Ended);
+            if loads {
+                news(&mut a, News::Now(Moment { playing: false, loads: true, ..moment(1, 70, 199.0, &[]) }));
+            }
+            step(&mut a, 30.0);
+            news(&mut a, News::Over("The connection to the room is lost.".into()));
+            assert_eq!(starts(&a), [(2, 33)], "loads {loads}");
+            assert!(a.msg.ends_with("goes on alone."));
+        }
+        // Nothing goes on when nothing played before, or after a pause here.
+        let mut a = guest();
+        a.key(Key::Char(' '));
+        step(&mut a, 30.0);
+        news(&mut a, News::Over("The connection to the room is lost.".into()));
+        assert!(starts(&a).is_empty() && !a.msg.contains("alone"), "{}", a.msg);
+    }
+
+    #[test]
+    fn a_lost_room_can_be_joined_again() {
+        let has = |a: &App, s: &str| a.together_rows().iter().any(|r| matches!(r, Row::Do(Job::Together(Near::Again), t, _) if t.contains(s)));
+        let mut a = guest();
+        news(&mut a, News::Over("The connection to the room is lost.".into()));
+        assert!(has(&a, "Join again"));
+        a.cmds.clear();
+        a.together_job(Near::Again);
+        assert!(matches!(&orders(&mut a)[..], [Order::Join { to: To::Network, yes: None, .. }]));
+        news(&mut a, News::Over(net::WRONG.into()));
+        assert!(has(&a, "code again"));
+        a.together_job(Near::Again);
+        assert_eq!(a.typing, Typing::Line(Ask::RoomCode));
+    }
+
+    #[test]
+    fn what_was_sent_to_the_room_cannot_be_undone_here() {
+        let mut a = guest();
+        a.add(&t(99), true);
+        step(&mut a, 30.0);
+        news(&mut a, News::Now(moment(1, 70, 61.0, &[71, 72, 99])));
+        step(&mut a, 30.0);
+        a.key(Key::Char('u'));
+        assert_eq!((a.msg.as_str(), added(&a)), ("There is nothing to undo.", vec![71, 72, 99]));
+        // The own steps are back with the own queue.
+        a.together_job(Near::Leave);
+        assert_eq!(added(&a), [2, 50]);
+    }
+
+    #[test]
+    fn a_paused_room_stays_paused() {
+        let mut a = guest();
+        news(&mut a, News::Now(Moment { playing: false, ..moment(1, 70, 61.0, &[]) }));
+        step(&mut a, 30.0);
+        a.cmds.clear();
+        a.key(Key::Char(' '));
+        assert!(a.msg == "The room is paused." && !a.together.away, "{}", a.msg);
+        // And it goes on with the room.
+        news(&mut a, News::Now(moment(1, 70, 61.0, &[])));
+        step(&mut a, 30.0);
+        assert!(!a.paused);
     }
 
     #[test]
@@ -838,7 +1156,7 @@ mod tests {
         let mut a = guest();
         for (off, jumps) in [(0.2, 0), (-0.25, 0), (2.0, 1)] {
             a.cmds.clear();
-            a.together.keeper.again();
+            a.together.keeper = Keeper::default();
             news(&mut a, News::Now(moment(1, 70, 60.0, &[71, 72])));
             a.at = 60.0 - off;
             (0..20).for_each(|_| {
@@ -892,6 +1210,171 @@ mod tests {
             step(&mut a, 30.0);
         }
         assert!(starts(&a).len() <= 5, "{}", starts(&a).len());
+        // Slower, but for minutes: at most 15 a minute, and it is said.
+        let mut a = guest();
+        let (mut when, mut said) = (Vec::new(), 0);
+        for i in 0..240 {
+            news(&mut a, News::Now(moment(10 + i, 100 + i as usize, 0.0, &[])));
+            a.cmds.clear();
+            step(&mut a, 1000.0);
+            when.extend(starts(&a).iter().map(|_| a.t));
+            said += (a.msg.contains("settles") && a.msg_at == a.t) as usize;
+            assert!(i != 40 || a.paused);
+        }
+        assert!((1..=4).contains(&said), "said once each time, not {said} times");
+        for w in &when {
+            assert!(when.iter().filter(|x| (*w..*w + 60_000.0).contains(*x)).count() <= STARTS, "{when:?}");
+        }
+        // Once the room holds still it is followed again.
+        a.cmds.clear();
+        (0..70).for_each(|_| step(&mut a, 1000.0));
+        assert_eq!(starts(&a)[0].0, 339);
+    }
+
+    #[test]
+    fn a_room_causes_few_searches() {
+        let mut a = guest();
+        let (mut n, mut said) = (0, false);
+        for i in 0..60 {
+            let file = |i: usize| Song { at: At::Elsewhere, id: String::new(), ..Song::of(&t(i)).unwrap() };
+            news(&mut a, News::Now(Moment { song: Some(file(500 + i)), next: vec![file(600 + i)], ..moment(10 + i as u64, 1, 0.0, &[]) }));
+            step(&mut a, 980.0);
+            for o in orders(&mut a) {
+                if let Order::Find(s) = o {
+                    n += 1;
+                    news(&mut a, News::Found(s, None));
+                }
+            }
+            said |= a.msg.contains("wait for a minute");
+        }
+        assert!(n == LOOKS && said, "{n} searches, said {said}");
+    }
+
+    /// The room here, open, and what was told is taken.
+    fn host() -> App {
+        let mut a = app();
+        a.together_job(Near::Open);
+        news(&mut a, News::Open("X".into(), vec![]));
+        a.advance(600.0, &[0.0; BANDS]);
+        a.cmds.clear();
+        a
+    }
+
+    fn told(a: &mut App, ms: f64, place: f64) -> Option<Moment> {
+        a.advance(ms, &[0.0; BANDS]);
+        a.together_step(Instant::now(), Some(place));
+        orders(a).into_iter().filter_map(|o| if let Order::Now(m) = o { Some(m) } else { None }).last()
+    }
+
+    #[test]
+    fn the_room_hears_where_the_song_really_is() {
+        let mut a = host();
+        told(&mut a, 30.0, 33.0);
+        let m = told(&mut a, 30.0, 33.03).unwrap();
+        assert!(m.playing && !m.loads && m.at == 33.03);
+        // The next song is chosen and loads for five seconds: the one before goes on.
+        a.key(Key::Char('n'));
+        assert!(a.pending.is_some());
+        let mut last = m;
+        for i in 1..50 {
+            if let Some(m) = told(&mut a, 100.0, 33.03 + i as f64 * 0.1) {
+                assert!(m.playing && m.turn == last.turn, "{m:?}");
+                last = m;
+            }
+        }
+        assert!(last.at > 36.5, "{}", last.at);
+        // At its end there is silence, which isn't a pause.
+        let all: Vec<_> = (0..8).filter_map(|_| told(&mut a, 100.0, 37.93)).collect();
+        assert!(all.last().is_some_and(|m| !m.playing && m.loads), "{all:?}");
+        // A jump is told at once, as loading until it is heard.
+        a.hear(Event::Started(t(50)));
+        told(&mut a, 100.0, 0.0);
+        assert!(told(&mut a, 30.0, 0.03).unwrap().playing);
+        a.seek(100.0);
+        assert!(told(&mut a, 0.0, 100.0).is_some_and(|m| m.loads && m.at == 100.0));
+        assert!(told(&mut a, 30.0, 100.03).is_some_and(|m| m.playing));
+        // So is a pause, in the same moment.
+        a.key(Key::Char(' '));
+        assert!(told(&mut a, 0.0, 100.03).is_some_and(|m| !m.playing && !m.loads));
+        // The speakers are late: what is told is what is heard.
+        a.set.room_late = 200;
+        a.key(Key::Char(' '));
+        told(&mut a, 30.0, 100.06);
+        assert!((told(&mut a, 1100.0, 101.16).unwrap().at - 100.96).abs() < 1e-9);
+        // However fast it changes, a guest isn't flooded.
+        let n = (0..100).filter(|i| told(&mut a, 10.0, *i as f64 * 1.7).is_some()).count();
+        assert!(n <= TELLS, "{n}");
+    }
+
+    #[test]
+    fn news_are_followed_in_the_same_moment() {
+        let mut a = guest();
+        a.cmds.clear();
+        news(&mut a, News::Now(Moment { playing: false, ..moment(1, 70, 61.0, &[71, 72]) }));
+        a.together_step(Instant::now(), None);
+        assert!(a.cmds.contains(&Cmd::Pause(true)));
+    }
+
+    #[test]
+    fn the_copy_that_plays_is_told() {
+        let mut a = host();
+        let s = Track { service: Service::Spotify, id: "spotify:track:3nqQXoyQOWXiESFLlDF1hG".into(), ..t(9) };
+        a.launch(None, s.clone(), 0.0, false);
+        a.queue.now.as_mut().unwrap().track = s.clone();
+        a.hear(Event::Started(s));
+        assert_eq!(told(&mut a, 30.0, 1.0).unwrap().song.unwrap().at, At::Spotify);
+        a.borrow(true);
+        a.room_copy(Some(("abcdefghi_-".into(), 207)));
+        let s = told(&mut a, 30.0, 1.03).unwrap().song.unwrap();
+        assert_eq!((s.at, s.id.as_str(), s.secs, s.title.as_str()), (At::YouTube, "abcdefghi_-", 207, "Song 9"));
+    }
+
+    #[test]
+    fn what_others_add_leaves_the_own_undo_alone() {
+        let mut a = host();
+        a.add(&t(51), false);
+        for i in 0..200 {
+            news(&mut a, News::Added("Bo".into(), Song::of(&t(100 + i)).unwrap()));
+        }
+        assert_eq!(added(&a).len(), 202);
+        a.key(Key::Char('u'));
+        assert!(a.msg.contains("Took Song 51"), "{}", a.msg);
+        assert_eq!(added(&a).len(), 201);
+    }
+
+    #[test]
+    fn the_sound_can_be_set_by_ear() {
+        let mut a = guest();
+        let far = |a: &mut App, ms: f64| {
+            let p = a.together.moment.as_ref().unwrap().place(Instant::now());
+            a.advance(ms, &[0.0; BANDS]);
+            a.together_step(Instant::now(), Some(p));
+        };
+        news(&mut a, News::Now(moment(1, 70, 60.0, &[71, 72])));
+        (0..3).for_each(|_| { std::thread::sleep(Duration::from_millis(40)); far(&mut a, 40.0) });
+        assert!(!a.cmds.iter().any(|c| matches!(c, Cmd::Seek(_))));
+        a.together_job(Near::Earlier);
+        far(&mut a, 2000.0);
+        assert_eq!(a.set.room_late, 20);
+        assert!(a.cmds.contains(&Cmd::Save) && a.cmds.iter().any(|c| matches!(c, Cmd::Seek(_))), "it is heard at once");
+        (0..200).for_each(|_| a.together_job(Near::Later));
+        assert_eq!(a.set.room_late, -MOST);
+    }
+
+    #[test]
+    fn an_open_room_is_always_to_be_seen() {
+        for (w, h) in [(120, 30), (80, 24)] {
+            let mut a = host();
+            a.resize(w, h);
+            let sees = |a: &App| crate::ui::draw::draw(a, false).row(0).contains("Room open");
+            assert!(sees(&a));
+            a.key(Key::Char('/'));
+            a.paste(&"a long search ".repeat(20));
+            assert!(sees(&a), "{w}");
+            a.key(Key::Esc);
+            a.together_job(Near::Leave);
+            assert!(!sees(&a));
+        }
     }
 
     #[test]
@@ -899,7 +1382,7 @@ mod tests {
         let mut a = app();
         a.key(Key::Char('C'));
         a.together_job(Near::Open);
-        assert!(matches!(&orders(&mut a)[..], [Order::Radio, Order::Open { bluetooth: false, public: false, name }] if name.is_empty()), "no name of its own accord");
+        assert!(matches!(&orders(&mut a)[..], [Order::Radio, Order::Open { bluetooth: false, yes: None, name }] if name.is_empty()), "no name of its own accord");
         news(&mut a, News::Open("X".into(), vec![]));
         step(&mut a, 30.0);
         let o = orders(&mut a);
@@ -936,11 +1419,13 @@ mod tests {
     fn a_public_network_is_asked_about() {
         let mut a = app();
         a.together_job(Near::Open);
-        news(&mut a, News::Public);
-        assert!(a.together_rows().iter().any(|r| matches!(r, Row::Do(Job::Together(Near::Anyway), ..))));
+        let nets = [net(home::Kind::Public), net(home::Kind::Made)];
+        news(&mut a, News::Ask(nets.to_vec()));
+        assert_eq!(a.together_rows().iter().filter(|r| matches!(r, Row::Do(Job::Together(Near::Anyway(_)), ..))).count(), 2);
+        assert!(a.together_rows().iter().any(|r| matches!(r, Row::Warn(t) if t.starts_with("Net: ") && t.contains("VPN"))));
         a.cmds.clear();
-        a.together_job(Near::Anyway);
-        assert!(matches!(&orders(&mut a)[..], [Order::Open { public: true, .. }]));
+        a.together_job(Near::Anyway(1));
+        assert!(matches!(&orders(&mut a)[..], [Order::Open { yes: Some(n), .. }] if *n == nets[1]), "the yes is for this one");
         a.together_job(Near::Leave);
         assert!(a.together.public.is_none() && a.together.part == Part::Alone);
         a.together_answer(Ask::RoomAddress, "8.8.8.8".into());

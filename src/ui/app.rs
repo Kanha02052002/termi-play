@@ -934,7 +934,7 @@ impl App {
     }
 
     pub fn session(&self) -> Session {
-        if let Some(s) = self.own_session() {
+        if let Some(s) = self.room_session() {
             return s;
         }
         Session { added: self.queue.added.clone(), context: self.queue.context.clone(), now: self.now().cloned(), at: self.at, shuffle: self.queue.shuffle, repeat: self.queue.repeat, looped: true }
@@ -1758,6 +1758,7 @@ impl App {
             self.start_all = None;
         }
         self.whole = None;
+        let at = self.room_left_at(pick.as_ref(), at);
         self.pending = Some(Pending { track: track.clone(), pick, at, hold: false, since: self.t, auto });
         self.cmds.push(Cmd::Start(track, at));
     }
@@ -3819,7 +3820,7 @@ impl App {
             Some(Lyrics::Timed(v)) if self.sounding() => v.iter().find(|l| l.at as f64 > self.at).map_or(1000.0, |l| (l.at as f64 - self.at) * 1000.0 + 5.0),
             _ => 1000.0,
         };
-        note.min(ask).min(line).min(if rest > 0.0 { rest } else { 1000.0 }).clamp(10.0, 1000.0)
+        note.min(ask).min(line).min(if rest > 0.0 { rest } else { 1000.0 }).min(self.room_due()).clamp(10.0, 1000.0)
     }
 
     pub fn colours(&self) -> super::theme::Theme {
