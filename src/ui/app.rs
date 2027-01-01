@@ -3,6 +3,7 @@
 use super::paint::{cut, width};
 use super::theme::{self, THEMES};
 use super::vis::{self, BANDS};
+mod mend;
 mod pages;
 use crate::explore;
 use crate::history::{self, History};
@@ -140,6 +141,11 @@ pub enum Cmd {
     StopDownload(u64),
     /// Find these Spotify songs on YouTube, to save them.
     Versions(Vec<Track>, String),
+    /// Find the songs of this playlist that no longer play.
+    /// The number comes back with the answer. With an earlier result, go on from there.
+    Repair(u64, Playlist, Option<crate::repair::Found>),
+    /// Find the best copy of this song.
+    Best(Track),
     /// Look through the music folders.
     Scan,
     /// Files and folders dropped on the window.
@@ -186,6 +192,9 @@ pub enum Event {
     Download(u64, save::State),
     /// YouTube's versions of Spotify songs, for which list, and how many weren't found.
     Versions(Vec<Track>, String, usize),
+    Repaired(u64, crate::repair::Found),
+    /// Copies of this song, best first.
+    Best(Track, Result<crate::repair::Copies, String>),
     /// Songs found so far in the music folders, then all of them.
     Scanned(usize),
     Music(Vec<local::Song>),
@@ -283,6 +292,10 @@ pub enum Mode {
     /// What to do with the open playlist.
     Manage,
     Link(Service),
+    /// Songs of a playlist that no longer play, with what can take their place.
+    Broken,
+    /// The copies of a song, best first.
+    Best,
 }
 
 /// What the line at the top asks for when it isn't a search.
@@ -389,6 +402,13 @@ pub enum Job {
     Carry(Service),
     Upload(Service),
     DeleteList,
+    Repair,
+    ShowBroken,
+    GoOn,
+    SwapAll,
+    SwapOne(usize),
+    KeepAll,
+    UseCopy(usize),
     StopWork,
     LinkPage(Service),
     LinkId(Service),
@@ -497,6 +517,8 @@ enum Step {
     Equalizer(Equalizer),
     List(usize, Playlist),
     Song(u64, usize, Track),
+    /// Songs that gave way to other copies.
+    Swap(mend::Home, Vec<crate::repair::Change>),
 }
 
 /// The list that is copied, where to, and the songs that go in with it.
@@ -598,6 +620,7 @@ pub struct App {
     copying: Vec<Copying>,
     /// What the work on a playlist is doing.
     pub work: Option<String>,
+    mend: mend::Mend,
     pub linked: [bool; 2],
     client: String,
     /// The sound that is being placed on the map, and whether the arrow keys move it.
@@ -623,6 +646,8 @@ pub struct App {
     pub accounts: [Account; 2],
     /// Width of a cell in dots.
     pub dots: usize,
+    /// How loud the playing song is at each place.
+    pub energy: crate::energy::Steps,
     pub memory: u32,
 
     pub msg: String,
@@ -781,6 +806,7 @@ impl App {
             muted: false,
             accounts: [Account::Out, Account::Out],
             dots: 10,
+            energy: [0; crate::energy::STEPS],
             memory: 0,
             msg: String::new(),
             bad: false,
@@ -856,6 +882,7 @@ impl App {
             copy_to: None,
             copying: Vec::new(),
             work: None,
+            mend: mend::Mend::default(),
             linked: [false; 2],
             client: String::new(),
             spot: 0,
@@ -1076,6 +1103,8 @@ impl App {
                 Mode::Reuse => self.reuse_rows(),
                 Mode::Manage => self.manage_rows(),
                 Mode::Link(s) => self.link_rows(s),
+                Mode::Broken => self.broken_rows(),
+                Mode::Best => self.best_rows(),
             }),
         }
     }
@@ -1476,7 +1505,8 @@ impl App {
             Row::Do(Job::NewList, "New playlist".into(), None),
             Row::Do(Job::ImportList, "Import a playlist".into(), None),
         ]);
-        if self.own_open().is_some() {
+        if let Some(p) = self.own_open() {
+            o.append(&mut self.repair_rows(p.id));
             o.extend([Row::Do(Job::Rename, "Rename this playlist".into(), None), Row::Do(Job::DeleteList, "Delete this playlist".into(), None)]);
         }
         o
@@ -1882,6 +1912,7 @@ impl App {
                 self.own_changed();
                 self.say(format!("Took {} out again.", count(songs.len(), "song")));
             }
+            Some(Step::Swap(h, done)) => self.swap_back(h, done),
             Some(Step::Song(id, at, t)) => match self.own.all.iter_mut().find(|p| p.id == id) {
                 Some(p) => {
                     if !p.tracks.contains(&t) {
@@ -2597,7 +2628,9 @@ impl App {
                 let p = self.as_playlist();
                 self.cmds.push(Cmd::Upload(p, s));
             }
+            Job::Repair | Job::ShowBroken | Job::GoOn | Job::SwapAll | Job::SwapOne(_) | Job::KeepAll | Job::UseCopy(_) => self.mend_job(j),
             Job::StopWork => {
+                self.forget_check();
                 self.work = None;
                 self.cmds.push(Cmd::StopWork);
                 self.fix(1);
@@ -2924,6 +2957,7 @@ impl App {
             Key::Char('R') => self.renew(),
             Key::Char('{') => self.fold(0),
             Key::Char('}') => self.fold(2),
+            Key::Enter if p == 1 && self.settling() => {}
             Key::Enter => self.activate(p),
             Key::Esc => self.back(),
             Key::Char(c @ '1'..='3') => {
@@ -2970,6 +3004,7 @@ impl App {
             Key::Char('E') => self.overlay(Mode::Equalizer),
             Key::Char('S') => self.overlay(Mode::Surround),
             Key::Char('O') => self.overlay(Mode::Manage),
+            Key::Char('B') => self.find_best(),
             Key::Char('o') => match self.song() {
                 Some((t, _)) => {
                     self.adding = vec![t];
@@ -3059,6 +3094,7 @@ impl App {
                     self.drop_item(i);
                 }
             }
+            Key::Char('x') | Key::Delete if self.leave_out() => {}
             Key::Char('x') | Key::Delete => match self.song() {
                 Some((t, From::Recent(_) | From::Most(_))) => {
                     self.history.forget(&t);
@@ -3165,6 +3201,8 @@ impl App {
             }
             Act::Volume => self.volume((along * MAX_VOLUME as f32 / 5.0).round() as i32 * 5),
             Act::Move(d) => self.swap(d),
+            // The second click of two, on a row that wasn't there for the first.
+            Act::Pick(1, _) | Act::Start(1, _) | Act::Button(1, _) if self.settling() => {}
             Act::Pick(p, i) | Act::Start(p, i) | Act::Button(p, i) => {
                 self.go(p);
                 if self.sel[p] != i {
@@ -3466,11 +3504,15 @@ impl App {
                     self.cover = (id, self.cover.0, self.t);
                 }
             }
+            // Progress of work that was stopped meanwhile.
+            Event::Work(Some(_)) if self.work.is_none() => {}
             Event::Work(w) => self.held(1, |a| a.work = w),
             Event::NewList(name, tracks, missing) => {
                 self.work = None;
                 self.make(&name, &tracks, missing);
             }
+            Event::Repaired(n, b) => self.broken_news(n, b),
+            Event::Best(t, r) => self.best_news(t, r),
             Event::LinkEnded(s) => {
                 self.linked[slot(s)] = false;
                 self.fix(1);
@@ -3791,7 +3833,8 @@ const HELP_B: &[(&str, &str)] = &[
     ("PLAYLISTS", ""),
     ("P", "play a playlist from the start"),
     ("o", "put the song into a playlist"),
-    ("O", "copy, export, rename, delete"),
+    ("O", "copy, export, repair, delete"),
+    ("B", "the best version of a song"),
     ("M", "a mix from a YouTube song"),
     ("d", "save the song to this PC"),
     ("", ""),

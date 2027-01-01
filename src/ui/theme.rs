@@ -91,6 +91,15 @@ impl Theme {
         let i = (p as usize).min(4);
         self.mix(HUES[i], HUES[i + 1], p - i as f32)
     }
+    /// The colour of the progress line at a place this loud (see energy::LEVELS), for a played place its hue. Loud places stand out more; quiet ones can still be seen.
+    pub fn loud(&self, played: Option<Color>, level: u8) -> Color {
+        let k = level as f32 / crate::energy::LEVELS as f32;
+        match played {
+            _ if level == 0 => played.unwrap_or(self.get(Track)),
+            Some(hue) => blend(self.get(Bg), hue, 0.85 + 0.15 * k),
+            None => blend(self.get(Track), self.get(Dim), k),
+        }
+    }
     pub fn between(&self, to: &Theme, k: f32) -> Theme {
         if self.own || to.own {
             return to.clone();
@@ -209,6 +218,12 @@ mod tests {
                     assert!(c >= 4.5, "{} {r:?} on {g:?}: {c:.2}", t.name);
                 }
                 assert!(contrast(t.get(Track), t.get(g)) >= 3.0, "{} track", t.name);
+                for level in 0..=crate::energy::LEVELS {
+                    for c in [None].into_iter().chain((0..=10).map(|i| Some(t.rainbow(i as f32 / 10.0).fg))) {
+                        let c = contrast(t.loud(c, level), t.get(g));
+                        assert!(c >= 3.0, "{} line, level {level}, on {g:?}: {c:.2}", t.name);
+                    }
+                }
             }
             assert!(contrast(t.get(SelFg), t.get(Sel)) >= 4.5, "{} selection", t.name);
         }
