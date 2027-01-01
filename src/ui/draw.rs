@@ -6,7 +6,7 @@ use crate::lyrics::Lyrics;
 use crate::save::State;
 use super::paint::{Screen, cut, width};
 use super::pic::{Icon, Pic};
-use super::theme::{Color, HUES, Pen, Role::*, THEMES, Theme};
+use super::theme::{Color, HUES, Pen, Role::*, Theme};
 use super::vis::{self, Scene};
 use crate::dsp::{BandWidth, MAX_VOLUME};
 use crate::model::{Service, Track, clock};
@@ -29,6 +29,7 @@ pub fn draw(a: &App, pics: bool) -> Screen {
     let s = Screen::new(a.w, a.h, th.pen(Fg), pics && !th.own);
     let mut d = Draw { a, s, th };
     if a.small() { d.tiny() } else { d.all() }
+    super::ambient::shine(a, &mut d.s, &d.th);
     d.s
 }
 
@@ -558,7 +559,7 @@ impl Draw<'_> {
                 self.s.text(at, y, end.saturating_sub(at), t, ink(Accent));
             }
             Row::Theme(n) => {
-                let t = &THEMES[*n];
+                let t = &a.look(*n);
                 self.s.text(from, y, 18, t.name, ink(Fg));
                 let dots = if w >= 60 { 14 } else { 0 };
                 self.s.text(from + 19, y, room.saturating_sub(20 + dots), t.note, ink(Dim));
