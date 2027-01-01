@@ -214,6 +214,7 @@ fn run() -> Result<(), String> {
     app.restore(store::load::<Session>("session.json"));
     if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
         app.theme = ui::theme::find("Terminal");
+        app.ambient.never = true;
     }
 
     // Windows Terminal always understands these codes; the older console window has to be told.

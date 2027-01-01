@@ -3,7 +3,7 @@
 use super::app::{App, Event};
 use super::paint::{Glyph, Screen};
 use super::pic::{Pic, Small};
-use super::theme::{Color, Pen, Rgb, Role::*, THEMES, Theme, blend};
+use super::theme::{Pen, Rgb, Role::*, THEMES, Theme, blend};
 use crate::dsp::Parts;
 use crate::model::{Service, Track};
 use std::f32::consts::{PI, TAU};
@@ -20,6 +20,11 @@ const LATE: f64 = 2500.0;
 /// Steps of brightness, and the shortest time between two, for full and calm effects.
 const BREATHS: u8 = 4;
 const APART: [f64; 2] = [450.0, 1200.0];
+/// Any change of brightness, of the wide light or of the pulse: the shortest time to the one before, and to the third before it.
+/// So there are never more than three in a second, and with calm effects one.
+const QUICK: [(f64, f64); 2] = [(300.0, 1000.0), (1000.0, 3000.0)];
+/// The outer columns on each side that pulse with the kick drum. They are few, so a pulse is little to send.
+const EDGE: usize = 2;
 
 // ---- colours as the eye sees them: lightness, colourfulness, hue ----
 
@@ -208,32 +213,54 @@ pub struct Ambient {
     /// The song whose cover this is, and until when one is waited for.
     song: Option<Arc<str>>,
     wait: Option<f64>,
-    /// Step of brightness, when it was taken, and the loudness it follows.
+    /// No colours at all are wanted in this window.
+    pub never: bool,
+    /// Step of brightness of the wide light, when it was taken, and the loudness it follows.
     breath: u8,
     stepped: f64,
     loud: f32,
-    /// How much bass this part of the song has.
-    usual: f32,
+    /// The pulse at the edge: 0 none, 1 for a soft kick, 2 for a strong one. Then the kick drum as it was, and when it was hit.
+    pulse: u8,
+    kick: f32,
+    beaten: f64,
+    /// The last three changes of brightness, newest first.
+    last: [f64; 3],
 }
 
 impl Default for Ambient {
     fn default() -> Ambient {
         let none = Look { theme: THEMES[*COVER].clone(), sides: None };
-        Ambient { from: none.clone(), to: none, since: -9999.0, song: None, wait: None, breath: 0, stepped: -9999.0, loud: 0.0, usual: 0.0 }
+        Ambient { from: none.clone(), to: none, since: -9999.0, song: None, wait: None, never: false, breath: 0, stepped: -9999.0, loud: 0.0, pulse: 0, kick: 0.0, beaten: -9999.0, last: [-9999.0; 3] }
     }
 }
 
 impl Ambient {
-    /// A little later. One step at a time, and never two close together, so it can't flicker.
+    /// A little later. The wide light follows the loudness, one step at a time; the edge lights up with the kick drum and goes out again.
+    /// Where the drum is faster than the eye may be asked to follow, every second or third hit counts.
     fn breathe(&mut self, p: Parts, ms: f64, t: f64, calm: bool, rest: bool) {
         let (ms, slow) = (ms.min(400.0) as f32, if calm { 2.5 } else { 1.0 });
-        self.usual += (p.low - self.usual) * (1.0 - (-ms / 4000.0).exp());
-        let goal = if rest { 0.0 } else { 0.5 * p.level.min(1.0) + 0.5 * (0.5 + (p.low - self.usual) * 2.0).clamp(0.0, 1.0) };
+        let goal = if rest { 0.0 } else { p.level.min(1.0) };
         self.loud += (goal - self.loud) * (1.0 - (-ms / (slow * if goal > self.loud { 150.0 } else { 600.0 })).exp());
-        let d = self.loud * BREATHS as f32 - self.breath as f32;
-        if d.abs() > 0.65 && t - self.stepped >= APART[calm as usize] {
+        let hit = !rest && p.kick > self.kick + 0.04;
+        self.kick = p.kick;
+        if hit {
+            self.beaten = t;
+        }
+        let (one, three) = QUICK[calm as usize];
+        if t - self.last[0] < one || t - self.last[2] < three {
+            return;
+        }
+        let pulse = if self.pulse == 0 && hit { 1 + (p.kick > 0.4) as u8 } else { 0 };
+        let (beat, d) = (pulse != self.pulse, self.loud * BREATHS as f32 - self.breath as f32);
+        // Together with a pulse, or when the drum is silent, so that it never takes the place of a beat.
+        let wide = d.abs() > 0.65 && t - self.stepped >= APART[calm as usize] && (beat || t - self.beaten > 1500.0);
+        if wide {
             self.breath = self.breath.saturating_add_signed(d.signum() as i8).min(BREATHS);
             self.stepped = t;
+        }
+        if beat || wide {
+            self.pulse = pulse;
+            self.last = [t, self.last[0], self.last[1]];
         }
     }
 }
@@ -260,12 +287,12 @@ impl App {
 
     /// The light is on the screen.
     pub fn glowing(&self) -> bool {
-        self.set.effects != "off" && self.ambient_set() != "off" && !THEMES[self.theme].own && !self.small()
+        self.set.effects != "off" && self.ambient_set() != "off" && !self.ambient.never && !THEMES[self.theme].own && !self.small()
     }
 
     /// The colours of the cover are seen somewhere.
     pub fn wants_tones(&self) -> bool {
-        self.theme == *COVER || self.ambient_set() != "off"
+        !self.ambient.never && !THEMES[self.theme].own && (self.theme == *COVER || self.ambient_set() != "off")
     }
 
     /// The colours are on their way from one song to the next.
@@ -275,7 +302,7 @@ impl App {
 
     /// Something of the light still changes, although nothing else moves.
     pub fn breathing(&self) -> bool {
-        self.glowing() && (self.sounding() || self.ambient.breath > 0)
+        self.glowing() && (self.sounding() || self.ambient.breath > 0 || self.ambient.pulse > 0)
     }
 
     fn tint(&self) -> f32 {
@@ -336,7 +363,7 @@ impl App {
             let (t, calm, rest) = (self.t, self.set.effects == "calm", !self.sounding());
             self.ambient.breathe(parts, ms, t, calm, rest);
         } else {
-            (self.ambient.breath, self.ambient.loud) = (0, 0.0);
+            (self.ambient.breath, self.ambient.pulse, self.ambient.loud) = (0, 0, 0.0);
         }
     }
 
@@ -389,14 +416,19 @@ pub fn shine(a: &App, s: &mut Screen, th: &Theme) {
     let across: [Rgb; ACROSS] = std::array::from_fn(|i| mix(sides[0], sides[1], i as f32 / (ACROSS - 1) as f32));
     let breath = |b: u8| 0.45 + 0.55 * b as f32 / BREATHS as f32;
     let (now, middle) = (breath(a.ambient.breath), breath(BREATHS / 2));
+    let beat_of = |n: u8| n as f32 * if a.set.effects == "calm" { 0.1 } else { 0.2 };
+    let (pulse, strongest) = (beat_of(a.ambient.pulse), beat_of(2));
+    let sel = th.get(Sel);
     let (w, h) = (s.w, s.h);
-    let mut last: Option<(Pen, u32, usize, Pen)> = None;
+    let mut last: Option<((Pen, u32, u32, usize), Pen)> = None;
     for y in 0..h {
         let row = &mut s.cells[y * w..(y + 1) * w];
+        let left = s.left.iter().filter(|l| l.y == y).collect::<Vec<_>>();
         let mut x = 0;
         while x < w {
             // A picture, and a run of letters that join, keep one colour over all their cells.
             let pen = row[x].pen;
+            let from = x;
             let mut n = 1;
             let mut beat = now;
             match &row[x].glyph {
@@ -414,18 +446,43 @@ pub fn shine(a: &App, s: &mut Screen, th: &Theme) {
                 }
                 Glyph::Ch(_) => {}
             }
-            if let Some(g) = pen.bg.filter(|g| grounds.contains(g)) {
+            // The ground itself, a row the selection has just left, or the bar of the selected one.
+            let trail = left.iter().find(|l| (l.x..l.x + l.w).contains(&x) && pen.bg == Some(l.bg));
+            if let Some(g) = pen.bg.filter(|g| trail.is_some() || pen.bg == sel || grounds.contains(g)) {
                 let middle = (x + n / 2).min(w - 1);
                 let (moves, stays) = falls(middle, y, w, h, full);
-                let k = ((moves * beat).max(stays) * most * 256.0).round();
+                let edge = if middle.min(w - 1 - middle) < EDGE { pulse } else { 0.0 };
+                let k = (((moves * beat).max(stays) + edge) * most * 256.0).round();
                 let at = middle * ACROSS / w;
-                if k > 0.0 {
-                    let new = match last {
-                        Some((p, kk, c, new)) if (p, kk, c) == (pen, k as u32, at) => new,
-                        _ => lit(pen, g, mix(g, across[at], k / 256.0)),
+                // The bar of the selected row is made for the brightest light it can meet, so it doesn't change with every beat.
+                let out = if x < w - x - n { x } else { x + n - 1 };
+                let (moves, stays) = falls(out, y, w, h, full);
+                let top = ((moves.max(stays) + if out.min(w - 1 - out) < EDGE { strongest } else { 0.0 }) * most * 256.0).round();
+                if k > 0.0 || top > 0.0 {
+                    let key = (pen, k as u32, top as u32, at);
+                    let mut new = match last {
+                        Some((was, new)) if was == key => new,
+                        _ => {
+                            let light = |c: Rgb| mix(c, across[at], k / 256.0);
+                            let bar = |c: Rgb| stand(c, bg, &grounds.map(|g| mix(g, across[at], top / 256.0)));
+                            lit(pen, g, match (trail, sel) {
+                                // From the bar to the ground, both as they are in this light, so neither end jumps.
+                                (Some(l), Some(sel)) => mix(light(l.ground), bar(sel), l.k),
+                                (_, Some(sel)) if sel == g => bar(g),
+                                _ => light(g),
+                            })
+                        }
                     };
-                    last = Some((pen, k as u32, at, new));
+                    last = Some((key, new));
+                    // An empty cell shows no colour of text, so none is sent.
+                    if row[from].glyph == Glyph::Ch(' ') {
+                        (new.fg, new.bold) = (None, false);
+                    }
                     row[x..x + n].iter_mut().for_each(|c| c.pen = new);
+                    // The part that isn't played, and the volume that isn't on, have a colour of their own.
+                    if let (Glyph::Pic(Pic::Line(_, rest, _) | Pic::Wedge(_, _, _, rest), ..), Some(new)) = (&mut row[from].glyph, new.bg) {
+                        *rest = ink(*rest, g, new);
+                    }
                 }
             }
             x += n;
@@ -433,17 +490,26 @@ pub fn shine(a: &App, s: &mut Screen, th: &Theme) {
     }
 }
 
-/// The same pen on a lit ground. Its text is as readable as before, or at least 4.5 where it was more.
+/// The bar of the selected row, moved away from its ground until it stands out from everything around it.
+fn stand(bar: Rgb, ground: Rgb, around: &[Rgb]) -> Rgb {
+    let end = if contrast(ground, [0; 3]) < contrast(bar, [0; 3]) { [255; 3] } else { [0; 3] };
+    (0..=40).map(|i| mix(bar, end, i as f32 / 40.0)).find(|c| around.iter().all(|g| contrast(*c, *g) >= 1.5)).unwrap_or(end)
+}
+
+/// The same pen on a lit ground.
 fn lit(p: Pen, old: Rgb, new: Rgb) -> Pen {
-    let p = p.on(Some(new));
-    let Some(f) = p.fg else { return p };
+    let fg = p.fg.map(|f| ink(f, old, new));
+    p.on(Some(new)).fg(fg)
+}
+
+/// A colour that was seen on the old ground, for the new one: as easy to see as before, or at least 4.5 where it was more.
+fn ink(f: Rgb, old: Rgb, new: Rgb) -> Rgb {
     let was = contrast(f, old);
     // Text that is just fading in is all but its ground, and goes with it.
     let with = ((3.0 - was) / 2.0).clamp(0.0, 1.0);
     let f: Rgb = std::array::from_fn(|i| (f[i] as f32 + (new[i] as f32 - old[i] as f32) * with).round().clamp(0.0, 255.0) as u8);
-    let end: Color = Some(if contrast([255; 3], new) > contrast([0; 3], new) { [255; 3] } else { [0; 3] });
-    let fg = (0..=16).filter_map(|i| blend(Some(f), end, i as f32 / 16.0)).find(|c| contrast(*c, new) >= was.min(4.5)).or(end);
-    p.fg(fg)
+    let end = if contrast([255; 3], new) > contrast([0; 3], new) { [255; 3] } else { [0; 3] };
+    (0..=16).map(|i| mix(f, end, i as f32 / 16.0)).find(|c| contrast(*c, new) >= was.min(4.5)).unwrap_or(end)
 }
 
 #[cfg(test)]

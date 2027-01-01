@@ -5,7 +5,7 @@ use crate::ui::app::{Cmd, Key, Page, SetRow};
 use crate::ui::draw::draw;
 use crate::ui::paint::Painter;
 use crate::ui::pic::Pictures;
-use crate::ui::theme::{HUES, Role};
+use crate::ui::theme::{Color, HUES, Role};
 use crate::ui::vis::BANDS;
 
 const SIDE: usize = 64;
@@ -90,6 +90,12 @@ fn readable(th: &Theme, what: &str) {
             assert!(c >= 4.5, "{what}: {r:?} {:?} on {g:?}: {c:.2}", of(*r));
         }
         assert!(contrast(of(Track), g) >= 3.0, "{what}: track");
+        for level in 0..=crate::energy::LEVELS {
+            for hue in [None].into_iter().chain((0..=10).map(|i| Some(th.rainbow(i as f32 / 10.0).fg))) {
+                let c = contrast(th.loud(hue, level).unwrap(), g);
+                assert!(c >= 3.0, "{what}: line at level {level} on {g:?}: {c:.2}");
+            }
+        }
     }
     assert!(contrast(of(SelFg), of(Sel)) >= 4.5, "{what}: selection");
     assert!(!th.light());
@@ -187,6 +193,15 @@ fn late_missing_and_old_covers() {
     assert!(a.colours() == a.ambient.to.theme);
 }
 
+/// A sign without the colours it carries itself.
+fn bare(g: &Glyph) -> Glyph {
+    let mut g = g.clone();
+    if let Glyph::Pic(Pic::Line(_, rest, _) | Pic::Wedge(_, _, _, rest), ..) = &mut g {
+        *rest = [0; 3];
+    }
+    g
+}
+
 #[test]
 fn every_way_of_lighting_keeps_text_and_places() {
     let covers = [red_and_blue(), plain([255; 3]), plain([0; 3]), plain([255, 240, 0]), plain([0, 0, 255])];
@@ -199,13 +214,18 @@ fn every_way_of_lighting_keeps_text_and_places() {
                     pass(&mut a, 700.0);
                     for breath in [0, BREATHS] {
                         for how in ["soft", "full"] {
-                            (a.ambient.breath, a.set.ambient) = (breath, how.into());
+                            (a.ambient.breath, a.ambient.pulse, a.set.ambient) = (breath, breath / 2, how.into());
                             let new = draw(&a, pics);
                             a.set.ambient = "off".into();
                             let old = draw(&a, pics);
                             let mut changed = 0;
                             for (i, (p, q)) in old.cells.iter().zip(&new.cells).enumerate() {
-                                assert!(p.glyph == q.glyph && (p.pen.bold, p.pen.reverse) == (q.pen.bold, q.pen.reverse));
+                                if p.glyph == Glyph::Ch(' ') {
+                                    assert!(p.glyph == q.glyph);
+                                    changed += (p.pen.bg != q.pen.bg) as usize;
+                                    continue;
+                                }
+                                assert!(bare(&p.glyph) == bare(&q.glyph) && (p.pen.bold, p.pen.reverse) == (q.pen.bold, q.pen.reverse));
                                 let (Some(f), Some(b), Some(g), Some(d)) = (p.pen.fg, p.pen.bg, q.pen.fg, q.pen.bg) else { panic!() };
                                 changed += (b != d) as usize;
                                 let (was, is) = (contrast(f, b), contrast(g, d));
@@ -233,14 +253,14 @@ fn the_light_comes_with_the_theme_and_rests_when_it_should() {
     assert!(a.ambient.breath > 0 && a.breathing());
     a.key(Key::Char(' '));
     pass(&mut a, 6000.0);
-    assert_eq!((a.ambient.breath, a.breathing(), a.sounding()), (0, false, false));
+    assert_eq!((a.ambient.breath, a.ambient.pulse, a.breathing(), a.sounding()), (0, 0, false, false));
     let rate = a.rate();
     a.set.ambient = "off".into();
     assert_eq!(rate, a.rate(), "moving {} loud {}", a.tinting(), a.loud());
     // Without the visualizer on the screen it still moves, but seldom.
     let mut a = app("Cover", "soft", 70, 24);
     pass(&mut a, 7000.0);
-    assert_eq!(a.rate(), 10);
+    assert_eq!(a.rate(), 15);
     // Settings from before have none, and the row goes round.
     assert_eq!(serde_json::from_str::<Settings>("{\"theme\":\"Mist\"}").unwrap().ambient, "");
     let mut a = app("Festival", "", 160, 42);
@@ -254,47 +274,268 @@ fn the_light_comes_with_the_theme_and_rests_when_it_should() {
 }
 
 #[test]
-fn it_never_flickers() {
-    for (effects, most) in [("full", 3), ("calm", 1)] {
-        let mut a = app("Cover", "full", 160, 42);
-        a.set.effects = effects.into();
-        let (mut steps, mut was, mut seen) = (Vec::new(), 0u8, std::collections::HashSet::new());
-        for _ in 0..1800 {
-            pass(&mut a, 33.0);
-            if a.ambient.breath != was {
-                assert_eq!(a.ambient.breath.abs_diff(was), 1);
-                steps.push(a.t);
-                was = a.ambient.breath;
+fn the_wide_light_follows_the_loudness_and_the_edge_the_drum() {
+    let mut m = Ambient::default();
+    let mut t = 0.0;
+    let mut go = |m: &mut Ambient, ms: f64, level: f32, every: f64| {
+        let (end, mut lit) = (t + ms, 0);
+        while t < end {
+            t += 33.0;
+            let kick = if every > 0.0 { (-(t % every) / 170.0).exp() as f32 * 0.8 } else { 0.0 };
+            m.breathe(Parts { level, kick, ..Parts::default() }, 33.0, t, false, false);
+            lit += (m.pulse > 0) as u32;
+        }
+        (m.breath, lit)
+    };
+    let usual = go(&mut m, 20_000.0, 0.5, 0.0);
+    assert_eq!(usual.1, 0);
+    let (loud, with) = (go(&mut m, 4000.0, 1.0, 500.0), go(&mut m, 4000.0, 0.1, 500.0));
+    assert!(loud.0 > usual.0 && with.0 < usual.0 && loud.1 > 10 && with.1 > 10, "{usual:?} {loud:?} {with:?}");
+}
+
+/// Music through the program's own analysis: a kick drum so many times a minute over an even sound, and every `part` ms louder or quieter.
+struct Band {
+    beats: crate::dsp::Beats,
+    every: f64,
+    part: f64,
+}
+
+impl Band {
+    fn new(a: &App, tempo: f64, part: f64) -> Band {
+        let mut beats = crate::dsp::Beats::new();
+        beats.song(&a.now().unwrap().id, false);
+        Band { beats, every: 60_000.0 / tempo, part }
+    }
+    fn play(&mut self, a: &mut App, ms: f64) {
+        let loud = if self.part > 0.0 && (a.t / self.part) as u32 % 2 == 0 { 0.8 } else { 1.0 };
+        let hit = (1.0 - (a.t % self.every) / 180.0).max(0.0) as f32;
+        let want: [f32; BANDS] = std::array::from_fn(|b| loud * if (1..13).contains(&b) { 0.4 + 0.5 * hit } else { 0.5 });
+        let (parts, hit) = self.beats.step(&want, ms as f32);
+        a.beat(parts, hit, ms);
+        a.advance(ms, &want);
+        a.at += if a.sounding() { ms / 1000.0 } else { 0.0 };
+    }
+}
+
+/// When the light on the screen changed in a minute of this rhythm, and the brightness seen at the edge.
+fn changes(how: &str, effects: &str, tempo: f64, part: f64, ms: f64) -> Vec<f64> {
+    let mut a = app("Cover", how, 84, 24);
+    a.set.effects = effects.into();
+    a.hear(news(&song(0, true), &red_and_blue()));
+    let mut m = Band::new(&a, tempo, part);
+    let end = a.t + 80_000.0;
+    let (mut o, mut was) = (Vec::new(), None);
+    while a.t < end {
+        m.play(&mut a, ms);
+        let s = draw(&a, true);
+        // The outer columns, the wide light beside them, and the other side.
+        let now = [0, 2, 83].map(|x| s.cells[14 * 84 + x].pen.bg);
+        if was.is_some_and(|w| w != now) && a.t > end - 60_000.0 {
+            o.push(a.t);
+        }
+        was = Some(now);
+    }
+    o
+}
+
+#[test]
+fn every_beat_can_be_seen_and_none_flickers() {
+    let mut bad = Vec::new();
+    for tempo in [70.0, 120.0, 128.0, 174.0] {
+        for (effects, least, most) in [("full", 60, 3), ("calm", 20, 1), ("off", 0, 0)] {
+            for (part, ms) in [(0.0, 100.0 / 3.0), (8000.0, 100.0 / 3.0), (0.0, 200.0 / 3.0)] {
+                let o = changes("soft", effects, tempo, part, ms);
+                let fast = o.iter().map(|s| o.iter().filter(|x| (0.0..999.0).contains(&(**x - s))).count()).max().unwrap_or(0);
+                println!("{tempo} a minute, {effects}, parts of {part} ms, a picture every {ms:.0} ms: {} steps a minute, at most {fast} a second", o.len());
+                if o.len() < least || fast > most {
+                    bad.push((tempo, effects, part, ms as u32, o.len(), fast));
+                }
             }
-            seen.insert(was);
         }
-        assert!(seen.len() >= 3, "{effects}: it breathes: {seen:?}");
-        for s in &steps {
-            assert!(steps.iter().filter(|x| (0.0..1000.0).contains(&(**x - s))).count() <= most, "{effects}");
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// The screen without the light and with it, at its brightest.
+fn both(a: &mut App, how: &str) -> [Screen; 2] {
+    let was = a.set.ambient.clone();
+    let o = ["off", how].map(|k| {
+        a.set.ambient = k.into();
+        draw(a, true)
+    });
+    a.set.ambient = was;
+    o
+}
+
+/// What the light does to everything that is read: signs, the rest of the progress line and of the volume, and the bar of the selected row.
+fn check(a: &mut App, how: &str, what: &str) -> Vec<String> {
+    brightest(a);
+    let [old, new] = both(a, how);
+    let th = a.colours();
+    let (sel, grounds) = (th.get(Sel), [Bg, Pane].map(|r| th.get(r)));
+    let (w, mut bad) = (old.w, Vec::new());
+    let mut lit = false;
+    for (i, (p, q)) in old.cells.iter().zip(&new.cells).enumerate() {
+        let (b, d) = (p.pen.bg.unwrap(), q.pen.bg.unwrap());
+        lit |= b != d;
+        let mut read = |name: &str, f: Rgb, g: Rgb, least: f32| {
+            let (was, is) = (contrast(f, b), contrast(g, d));
+            if is < was.min(least) - 0.02 {
+                bad.push(format!("{what} {how}: {name} at {},{}: {was:.2} to {is:.2}", i % w, i / w));
+            }
+        };
+        if p.glyph != Glyph::Ch(' ') {
+            read("text", p.pen.fg.unwrap(), q.pen.fg.unwrap(), 4.5);
         }
-        println!("{effects}: {} steps in a minute", steps.len());
+        match (&p.glyph, &q.glyph) {
+            (Glyph::Pic(Pic::Line(n, f, l), ..), Glyph::Pic(Pic::Line(m, g, k), ..)) => {
+                assert!((n, l) == (m, k));
+                read("rest of the line", *f, *g, 4.5);
+            }
+            (Glyph::Pic(Pic::Wedge(a, b, c, f), ..), Glyph::Pic(Pic::Wedge(d, e, h, g), ..)) => {
+                assert!((a, b, c) == (d, e, h));
+                read("rest of the volume", *f, *g, 4.5);
+            }
+            // The settings show the word itself.
+            (a, b) => assert!(a == b || what.ends_with("settings")),
+        }
+        if p.pen.bg == sel {
+            for j in [i.wrapping_sub(w), i + w].into_iter().filter(|j| old.cells.get(*j).is_some_and(|c| grounds.contains(&c.pen.bg))) {
+                let c = contrast(d, new.cells[j].pen.bg.unwrap());
+                if c < 1.49 {
+                    bad.push(format!("{what} {how}: bar at {},{}: {c:.2}", i % w, i / w));
+                }
+            }
+        }
+    }
+    assert!(lit, "{what}: no light");
+    bad
+}
+
+fn brightest(a: &mut App) {
+    (a.ambient.breath, a.ambient.pulse) = (BREATHS, 2);
+}
+
+fn told(bad: Vec<String>) {
+    assert!(bad.is_empty(), "{} places, such as {:#?}", bad.len(), bad.iter().step_by(bad.len().div_ceil(8)).collect::<Vec<_>>());
+}
+
+#[test]
+fn the_rest_of_the_lines_can_be_seen_in_the_light() {
+    let mut bad = Vec::new();
+    for theme in ["Cover", "Festival", "Paper", "Nord"] {
+        for (w, h) in [(80, 24), (160, 42)] {
+            for c in [red_and_blue(), plain([240, 210, 40]), plain([128; 3])] {
+                let mut a = app(theme, "full", w, h);
+                a.hear(news(&song(0, true), &c));
+                pass(&mut a, 700.0);
+                a.energy = std::array::from_fn(|i| [0, 1, 9, 26][i % 4]);
+                for how in ["soft", "full"] {
+                    bad.extend(check(&mut a, how, &format!("{theme} {w}x{h}")).into_iter().filter(|b| b.contains("rest")));
+                }
+            }
+        }
+    }
+    told(bad);
+}
+
+#[test]
+fn the_selected_row_stands_out_in_the_light() {
+    let mut bad = Vec::new();
+    for th in THEMES.iter().filter(|t| !t.own) {
+        for c in [red_and_blue(), plain([240, 210, 40]), plain([128; 3])] {
+            let mut a = app(th.name, "full", 160, 42);
+            a.hear(news(&song(0, true), &c));
+            a.key(Key::Char('1'));
+            pass(&mut a, 700.0);
+            let sel = a.colours().get(Sel);
+            let bar = draw(&{ a.set.ambient = "off".into(); a }, true).cells.iter().filter(|c| c.pen.bg == sel).count();
+            assert!(bar >= 30, "{}: no bar", th.name);
+            let mut a = app(th.name, "full", 160, 42);
+            a.hear(news(&song(0, true), &c));
+            a.key(Key::Char('1'));
+            pass(&mut a, 700.0);
+            for how in ["soft", "full"] {
+                bad.extend(check(&mut a, how, th.name));
+            }
+        }
+    }
+    told(bad);
+}
+
+#[test]
+fn a_row_the_selection_left_goes_over_into_the_light() {
+    for theme in ["Cover", "Paper"] {
+        let mut a = app(theme, "full", 160, 42);
+        a.hear(news(&song(0, true), &red_and_blue()));
+        a.key(Key::Char('1'));
+        pass(&mut a, 2000.0);
+        brightest(&mut a);
+        let sel = a.sel[0];
+        let bar = a.colours().get(Sel);
+        a.set.ambient = "off".into();
+        let y = (2..42).find(|y| draw(&a, true).cells[y * 160].pen.bg == bar).expect("the bar");
+        a.set.ambient = "full".into();
+        a.key(Key::Down);
+        assert_ne!(a.sel[0], sel);
+        let at = |a: &App| [0, 4, 9].map(|x| draw(a, true).cells[y * 160 + x].pen.bg.unwrap());
+        let mut was = at(&a);
+        let first = was;
+        for _ in 0..40 {
+            a.t += 10.0;
+            let now = at(&a);
+            for (p, q) in was.iter().zip(now) {
+                let far = p.iter().zip(q).map(|(a, b)| a.abs_diff(b) as u32).max().unwrap();
+                assert!(far <= 14, "{theme}: {p:?} to {q:?} after {} ms", a.t);
+            }
+            was = now;
+        }
+        assert!(first != was && contrast(was[0], a.colours().get(Pane).unwrap()) > 1.1, "{theme}: {first:?} to {was:?}");
     }
 }
 
 #[test]
-fn it_follows_the_bass_and_the_loudness() {
-    let end = |level: f32, low: f32| {
-        let mut m = Ambient::default();
-        let mut t = 0.0;
-        let mut go = |ms: f64, level: f32, low: f32| {
-            let end = t + ms;
-            while t < end {
-                t += 33.0;
-                m.breathe(Parts { level, low, ..Parts::default() }, 33.0, t, false, false);
+fn every_page_is_as_readable_in_the_light() {
+    let mut bad = Vec::new();
+    for theme in ["Cover", "Festival", "White"] {
+        for (w, h) in [(80, 24), (84, 24), (160, 42)] {
+            for what in ["list", "settings", "warning", "lyrics", "full screen", "folded", "themes", "search"] {
+                let mut a = app(theme, "full", w, h);
+                a.hear(news(&song(0, true), &red_and_blue()));
+                match what {
+                    "settings" => a.show_page(Page::Settings),
+                    "warning" => a.hear(Event::Say("This song can't be played.".into(), true)),
+                    "lyrics" => {
+                        a.hear(Event::Lyrics(song(0, true), Ok(crate::lyrics::Lyrics::Timed((0..40).map(|i| crate::lyrics::Line { at: i as f32, text: format!("Words of line {i}") }).collect()))));
+                        a.key(Key::Char('L'));
+                    }
+                    "full screen" => a.key(Key::Char('z')),
+                    "folded" => a.set.folded = [true; 2],
+                    "themes" => a.key(Key::Char('t')),
+                    "search" => a.key(Key::Char('/')),
+                    _ => {}
+                }
+                pass(&mut a, 1000.0);
+                for how in ["soft", "full"] {
+                    bad.extend(check(&mut a, how, &format!("{theme} {w}x{h} {what}")));
+                }
             }
-            m.breath
-        };
-        go(20_000.0, 0.6, 0.4);
-        go(2500.0, level, low)
-    };
-    let usual = end(0.6, 0.4);
-    assert!(end(0.6, 0.8) > usual && end(0.6, 0.05) < usual, "bass");
-    assert!(end(1.0, 0.4) > usual && end(0.1, 0.4) < usual, "loudness");
+        }
+    }
+    told(bad);
+}
+
+#[test]
+fn no_cover_is_fetched_for_colours_nobody_sees() {
+    for how in ["soft", "full"] {
+        let mut a = app("Terminal", how, 120, 30);
+        assert!(!a.wants_tones());
+        a.key(Key::Char('t'));
+        a.key(Key::Esc);
+        a.next_ambient(1);
+        assert!(!a.cmds.iter().any(|c| matches!(c, Cmd::Cover(_))));
+        assert!(app("Nord", how, 120, 30).wants_tones());
+    }
 }
 
 /// Bytes a second that go to the terminal, and milliseconds to draw a picture.
@@ -328,7 +569,7 @@ fn the_terminal_gets_little_more() {
         println!("{w}x{h}: off {:.1} kB/s {:.2} ms, soft {:.1} kB/s {:.2} ms, full {:.1} kB/s {:.2} ms", off.0, off.1, soft.0, soft.1, full.0, full.1);
         let bare = ["off", "soft", "full"].map(|k| sent(w, h, k, true).0);
         println!("   without the visualizer: {bare:.1?} kB/s");
-        assert!(soft.0 < off.0 * 1.35 + 5.0 && full.0 < off.0 * 2.0 + 10.0, "{w}x{h}: {off:?} {soft:?} {full:?}");
+        assert!(soft.0 < off.0 + 20.0 && full.0 < off.0 + 20.0, "{w}x{h}: {off:?} {soft:?} {full:?}");
     }
 }
 
@@ -374,11 +615,66 @@ fn shots() {
                         }
                     }
                 }
-                Glyph::Pic(Pic::Line(k, rest), ..) => o += &format!("<rect x='{x}' y='{}' width='8.3' height='{}' fill='{}'/>", y + if *k > 0 { 6 } else { 8 }, if *k > 0 { 4 } else { 1 }, css(if *k > 0 { cell.pen.fg } else { Some(*rest) })),
+                Glyph::Pic(Pic::Line(k, rest, _), ..) => o += &format!("<rect x='{x}' y='{}' width='8.3' height='{}' fill='{}'/>", y + if *k > 0 { 6 } else { 8 }, if *k > 0 { 4 } else { 1 }, css(if *k > 0 { cell.pen.fg } else { Some(*rest) })),
                 Glyph::Pic(_, pw, ..) => o += &format!("<rect x='{}' y='{}' width='{}' height='9' rx='3' fill='{}'/>", x + 2, y + 4, *pw as usize * 8 - 4, css(cell.pen.fg)),
                 _ => {}
             }
         }
         std::fs::write(format!("{}/ambient-{n}-{name}.html", std::env::var("SHOTS").unwrap()), o + "</svg>").unwrap();
+    }
+}
+
+/// Bytes of one change of cover, 600 ms long, for a theme and a light.
+#[test]
+fn a_change_of_cover_costs_little() {
+    let one = |theme: &str, how: &str, (w, h): (usize, usize)| {
+        let mut a = app(theme, how, w, h);
+        let (mut p, mut pics) = (Painter::default(), Pictures::new((10, 20)));
+        a.hear(news(&song(0, true), &red_and_blue()));
+        a.hear(Event::Cover(song(0, true), pics.add(red_and_blue())));
+        pass(&mut a, 3000.0);
+        p.paint(&draw(&a, true), &mut pics);
+        let other = cover(|x, y| mix([20, 150, 70], [240, 210, 40], (x + y) / 2.0));
+        let mut all = [0, 0];
+        for part in 0..2 {
+            if part == 1 {
+                a.hear(news(&song(0, true), &other));
+                a.hear(Event::Cover(song(0, true), pics.add(other.clone())));
+            }
+            for _ in 0..19 {
+                pass(&mut a, 33.0);
+                all[part] += p.paint(&draw(&a, true), &mut pics).len();
+            }
+        }
+        all.map(|b| b as f64 / 1000.0)
+    };
+    for size in [(84, 24), (160, 42)] {
+        for (theme, how) in [("Festival", "off"), ("Festival", "soft"), ("Cover", "off"), ("Cover", "soft"), ("Cover", "full")] {
+            let [before, change] = one(theme, how, size);
+            println!("{size:?} {theme}, light {how}: {change:.0} kB in 600 ms, {before:.0} kB in the 600 ms before");
+            assert!(change < 1500.0);
+        }
+    }
+}
+
+/// What a steady rhythm adds to the traffic, in kB/s.
+#[test]
+fn a_rhythm_costs_little() {
+    for tempo in [70.0, 120.0, 128.0, 174.0] {
+        let [off, soft, full] = ["off", "soft", "full"].map(|how| {
+            let mut a = app("Cover", how, 160, 42);
+            let (mut p, mut pics) = (Painter::default(), Pictures::new((10, 20)));
+            a.hear(news(&song(0, true), &red_and_blue()));
+            a.hear(Event::Cover(song(0, true), pics.add(red_and_blue())));
+            let (mut m, mut bytes) = (Band::new(&a, tempo, 8000.0), 0);
+            for i in 0..1200 {
+                m.play(&mut a, 100.0 / 3.0);
+                let n = p.paint(&draw(&a, true), &mut pics).len();
+                bytes += if i >= 300 { n } else { 0 };
+            }
+            bytes as f64 / 30.0 / 1000.0
+        });
+        println!("{tempo} a minute at 160x42: off {off:.1} kB/s, soft +{:.1}, full +{:.1}", soft - off, full - off);
+        assert!(soft - off < 20.0 && full - off < 20.0, "{tempo}: {off:.1} {soft:.1} {full:.1}");
     }
 }

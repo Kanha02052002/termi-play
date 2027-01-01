@@ -3586,7 +3586,7 @@ impl App {
         // The progress line moves one dot at a time.
         let secs = self.now().map_or(0, |t| t.secs).max(1);
         let line = if self.sounding() { ((self.w * self.dots) as u32).div_ceil(secs).clamp(1, 30) } else { 0 };
-        let line = if self.breathing() { line.max(10) } else { line };
+        let line = if self.breathing() { line.max(15) } else { line };
         if self.pending.is_some() || self.waiting() { line.max(12) } else { line }
     }
 
