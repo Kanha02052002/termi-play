@@ -764,15 +764,20 @@ impl App {
         });
         let inside = y >= 2 && y < 2 + self.body();
         let over = match pane.filter(|_| inside) {
-            Some(0) if matches!(on.and_then(|o| self.rows(0).into_iter().nth(o.1).filter(|_| o.0 == 0)), Some(Row::Shelf(_) | Row::Fold(_))) => match self.rows(0).get(on.map_or(0, |o| o.1)) {
-                Some(Row::Shelf(n)) => match self.shelves[*n].id {
-                    ListId::Own(id) => Some(Target::Own(id)),
-                    _ => None,
-                },
-                _ => None,
-            },
             Some(0) => {
                 let rows = self.rows(0);
+                // Among the playlists only an own one takes it.
+                let tree = rows.iter().position(|r| matches!(r, Row::Fold(0))).map_or(rows.len(), |f| f - 1);
+                if let Some(at) = on.filter(|o| o.0 == 0 && o.1 >= tree) {
+                    let own = match rows.get(at.1) {
+                        Some(Row::Shelf(n)) => if let ListId::Own(id) = self.shelves[*n].id { Some(Target::Own(id)) } else { None },
+                        _ => None,
+                    };
+                    if let Some(c) = &mut self.carry {
+                        (c.x, c.y, c.moved, c.over) = (x, y, true, own);
+                    }
+                    return;
+                }
                 let songs = rows.iter().position(|r| matches!(r, Row::Song(_, From::Added(_)))).unwrap_or(0);
                 let end = self.queue.added.len();
                 Some(Target::Queue(on.filter(|o| o.0 == 0).map_or(end, |o| o.1.saturating_sub(songs).min(end))))

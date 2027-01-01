@@ -58,11 +58,21 @@ With "Smooth change" on "beat": the next song starts on a beat of the playing on
 One minute, each ear, 8 pitches, quiet tones that the user starts; makes a gentle equalizer for left and right (at most +9 dB, headroom kept). Says that this isn't a medical test, and to lower the volume first. Kept beside the equalizer and can be switched off.
 
 ### Task 11: Listen together — `src/together.rs`
-Two TermiPlays play the same songs at the same time, each from its own accounts. One opens a room and gets a code; the other types it. Off until asked; on the home network, or over an address the user gives. No server of ours. Encrypted and proven by the code (the user's approval of the design is needed first, because it opens a port). Security review before merging.
+People near each other hear the same songs at the same time, each TermiPlay from its own accounts. Approved by the user on 2027-01-02: "like local lan or people on same network", "or bluetooth".
+
+*What it does:* one person opens a room and gets a code; up to seven others type it. Everybody follows the room's song, place, pause and next songs, and may add songs to its queue. The room shows who is in it. Leaving, closing the room or losing the connection lets everybody's music go on alone. Only messages are sent, never sound: song, place, state, and a name each person chooses (empty at first, never the Windows name or an account). A song somebody can't play (Spotify without Premium, a file of another PC) is looked for on YouTube, otherwise that person is told and waits for the next. Clocks are compared by several round trips; the aim is under 50 ms apart on a network, corrected by tiny changes of speed, not by jumps.
+
+*Two ways to connect, the same messages over both:*
+- **Network:** found by itself on the same network, or by typing the address shown in the room. Listens only while a room is open, and only on addresses of the home network (private and link-local, IPv4 and IPv6); callers from any other address are dropped. No router is asked to open a port, no server of ours, nothing over the internet. Windows' own firewall question is explained beforehand; no firewall rule is ever made or changed by us. On networks that Windows calls public it says so and asks first.
+- **Bluetooth:** RFCOMM through Winsock (`AF_BTH`), between PCs that are paired in Windows, with Bluetooth's own authentication and encryption required. Nothing is paired or made visible by us. Without a Bluetooth radio the choice isn't offered. Built second, after the network works, in the same file or `src/together/bluetooth.rs`.
+
+*Safety:* the code has at least 60 random bits and is good only for that room. It proves both sides and encrypts everything by a known, published handshake from a maintained library (one new dependency is allowed); no cryptography of our own. Until a caller has proven the code it gets no answer that tells anything, a short time limit, and wrong tries are slowed down. Every message has a size limit and is treated as hostile: it can name a song, never a file, an address or a command; text is cleaned before it is drawn. No codes, names, songs or addresses in logs. A separate security review before merging.
+
+*Tests:* two rooms in one process over the loopback; wrong code, changed bytes, repeated messages, huge and broken messages, a caller from a public address, leaving in the middle, clocks that differ. Bluetooth can't be tested with one PC: the messages are tested over the network, and the user is told that the Bluetooth link itself needs a try with a second PC.
 
 ## Rulings
 
 - Parallel implementers, against the skill's rule: the user asked for it. Cost: merge work for the controller.
 - At most four at once with three compile jobs each: the PC has 12 threads and about 7 GB free.
 - "Ambient lighting" is light on the screen, not lamps in the room. Cost if wrong: an extra task for lamps.
-- Task 11 waits for a yes to opening a port.
+- Task 11: the user said yes on 2027-01-02, for the same network and Bluetooth. Read as a way to connect people, not as sending sound to Bluetooth speakers, which already work through Windows. Cost if wrong: small, the network part stays.
