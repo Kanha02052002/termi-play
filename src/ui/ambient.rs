@@ -6,6 +6,7 @@ use super::pic::{Pic, Small};
 use super::theme::{Pen, Rgb, Role::*, THEMES, Theme, blend};
 use crate::dsp::Parts;
 use crate::model::{Service, Track};
+use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
 use std::sync::{Arc, LazyLock};
 
@@ -14,7 +15,7 @@ pub static COVER: LazyLock<usize> = LazyLock::new(|| super::theme::find("Cover")
 
 /// How long the colours of one song take to become those of the next, and in how many steps.
 const FADE: f64 = 600.0;
-const STEPS: f32 = 10.0;
+const STEPS: f32 = 6.0;
 /// A cover that takes longer than this is done without, until it comes.
 const LATE: f64 = 2500.0;
 /// Steps of brightness, and the shortest time between two, for full and calm effects.
@@ -23,6 +24,8 @@ const APART: [f64; 2] = [450.0, 1200.0];
 /// Any change of brightness, of the wide light or of the pulse: the shortest time to the one before, and to the third before it.
 /// So there are never more than three in a second, and with calm effects one.
 const QUICK: [(f64, f64); 2] = [(300.0, 1000.0), (1000.0, 3000.0)];
+/// The shortest time from one pulse to the next that leaves room for this.
+const PULSE: [f64; 2] = [720.0, 2160.0];
 /// The outer columns on each side that pulse with the kick drum. They are few, so a pulse is little to send.
 const EDGE: usize = 2;
 
@@ -223,6 +226,10 @@ pub struct Ambient {
     pulse: u8,
     kick: f32,
     beaten: f64,
+    /// When the edge last lit up, the times between the hits of the last seconds, and how many of them belong to one pulse.
+    pulsed: f64,
+    gaps: VecDeque<f64>,
+    each: f64,
     /// The last three changes of brightness, newest first.
     last: [f64; 3],
 }
@@ -230,27 +237,24 @@ pub struct Ambient {
 impl Default for Ambient {
     fn default() -> Ambient {
         let none = Look { theme: THEMES[*COVER].clone(), sides: None };
-        Ambient { from: none.clone(), to: none, since: -9999.0, song: None, wait: None, never: false, breath: 0, stepped: -9999.0, loud: 0.0, pulse: 0, kick: 0.0, beaten: -9999.0, last: [-9999.0; 3] }
+        Ambient { from: none.clone(), to: none, since: -9999.0, song: None, wait: None, never: false, breath: 0, stepped: -9999.0, loud: 0.0, pulse: 0, kick: 0.0, beaten: -9999.0, pulsed: -9999.0, gaps: VecDeque::new(), each: 0.0, last: [-9999.0; 3] }
     }
 }
 
 impl Ambient {
     /// A little later. The wide light follows the loudness, one step at a time; the edge lights up with the kick drum and goes out again.
-    /// Where the drum is faster than the eye may be asked to follow, every second or third hit counts.
     fn breathe(&mut self, p: Parts, ms: f64, t: f64, calm: bool, rest: bool) {
         let (ms, slow) = (ms.min(400.0) as f32, if calm { 2.5 } else { 1.0 });
         let goal = if rest { 0.0 } else { p.level.min(1.0) };
         self.loud += (goal - self.loud) * (1.0 - (-ms / (slow * if goal > self.loud { 150.0 } else { 600.0 })).exp());
         let hit = !rest && p.kick > self.kick + 0.04;
         self.kick = p.kick;
-        if hit {
-            self.beaten = t;
-        }
+        let due = hit && self.counts(t, PULSE[calm as usize]);
         let (one, three) = QUICK[calm as usize];
         if t - self.last[0] < one || t - self.last[2] < three {
             return;
         }
-        let pulse = if self.pulse == 0 && hit { 1 + (p.kick > 0.4) as u8 } else { 0 };
+        let pulse = if self.pulse == 0 && due { 1 + (p.kick > 0.4) as u8 } else { 0 };
         let (beat, d) = (pulse != self.pulse, self.loud * BREATHS as f32 - self.breath as f32);
         // Together with a pulse, or when the drum is silent, so that it never takes the place of a beat.
         let wide = d.abs() > 0.65 && t - self.stepped >= APART[calm as usize] && (beat || t - self.beaten > 1500.0);
@@ -259,9 +263,45 @@ impl Ambient {
             self.stepped = t;
         }
         if beat || wide {
+            if pulse > 0 {
+                self.pulsed = t;
+            }
             self.pulse = pulse;
             self.last = [t, self.last[0], self.last[1]];
         }
+    }
+}
+
+impl Ambient {
+    /// A hit of the drum: does the edge light up with it? Where hits come faster than `least` ms, always the same number of them belongs to one pulse,
+    /// so the light keeps time. Hits are only seen when a picture is made, so the time between them is an average of some seconds.
+    fn counts(&mut self, t: f64, least: f64) -> bool {
+        let gap = t - self.beaten;
+        // Two strokes of one beat.
+        if gap < 230.0 {
+            return false;
+        }
+        self.beaten = t;
+        if gap > 3000.0 {
+            self.gaps.clear();
+        } else if gap <= 1500.0 {
+            self.gaps.push_back(gap);
+            while self.gaps.iter().skip(1).sum::<f64>() >= 6000.0 {
+                self.gaps.pop_front();
+            }
+        }
+        let mut all = self.gaps.iter().copied().collect::<Vec<_>>();
+        all.sort_by(f64::total_cmp);
+        let Some(usual) = all.get(all.len() / 2).copied() else { return true };
+        // A hit that wasn't heard, or one too many, is no other tempo.
+        all.retain(|g| (g - usual).abs() <= usual * 0.3);
+        let heard = all.iter().sum::<f64>();
+        let beat = heard / all.len() as f64;
+        // Once it is known for three seconds it stays, until it is clearly wrong: changing it would break the time.
+        if heard < 3000.0 || self.each * beat < least * 0.97 || (self.each - 1.0) * beat > least * 1.11 {
+            self.each = (least * 1.035 / beat).ceil();
+        }
+        t - self.pulsed >= (self.each - 0.4) * beat
     }
 }
 

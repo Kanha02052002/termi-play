@@ -597,7 +597,7 @@ impl Main {
                     pace.step("terminal");
                     self.hits = Some(s);
                 }
-                win::fine(fps >= 15);
+                win::fine(fps > 15);
                 due = if fps > 0 {
                     next_frame(due, now, Duration::from_micros(1_000_000 / fps as u64))
                 } else {
