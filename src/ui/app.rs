@@ -4,6 +4,7 @@ use super::paint::{cut, width};
 use super::theme::{self, THEMES};
 use super::vis::{self, BANDS};
 mod pages;
+mod describe;
 use crate::explore;
 use crate::history::{self, History};
 use crate::link;
@@ -146,6 +147,10 @@ pub enum Cmd {
     Dropped(Vec<PathBuf>),
     SaveHistory,
     SaveDownloads,
+    /// Choose from these songs of the user by a description.
+    Describe(String, Vec<Track>),
+    /// Listen to the songs on this PC that aren't known yet.
+    Learn,
 }
 
 #[derive(Clone, Debug)]
@@ -191,6 +196,7 @@ pub enum Event {
     Music(Vec<local::Song>),
     /// Songs from outside, with a name for them, and whether they should play at once.
     Bring(String, Vec<Track>, bool),
+    Described(Box<crate::mood::words::Answer>),
 }
 
 /// The pages of the middle pane.
@@ -280,6 +286,8 @@ pub enum Mode {
     /// What to do with the open playlist.
     Manage,
     Link(Service),
+    /// Choose songs by a description.
+    Describe,
 }
 
 /// What the line at the top asks for when it isn't a search.
@@ -294,6 +302,7 @@ pub enum Ask {
     SaveName,
     ClientId(Service),
     ClientSecret,
+    Describe,
 }
 
 impl Ask {
@@ -309,6 +318,7 @@ impl Ask {
             Ask::SaveName => "File name, made of {artist} {title} {list}, then enter",
             Ask::ClientId(_) => "Paste the Client ID, then enter",
             Ask::ClientSecret => "Paste the client secret, then enter",
+            Ask::Describe => "For example: calm, no singing, 2 hours",
         }
     }
 }
@@ -406,6 +416,17 @@ pub enum Job {
     KeepList,
     StopSaving,
     ClearDone,
+    Described(Wanted),
+}
+
+/// What to do with a description.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Wanted {
+    New,
+    Change,
+    Example(usize),
+    Play,
+    Add,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -419,6 +440,8 @@ pub enum From {
     Most(usize),
     /// A song from Explore: shelf and place in it.
     Shelf(usize, usize),
+    /// A song that a description found.
+    Described(usize),
 }
 
 pub enum Row<'a> {
@@ -673,6 +696,9 @@ pub struct App {
     /// Seconds since 1970, told by the main loop.
     pub clock: u64,
     pub cmds: Vec<Cmd>,
+    /// Tempo, energy and singing of the songs that were heard.
+    pub tastes: crate::mood::Moods,
+    pub described: describe::Described,
 
     // ---- motion ----
     pub t: f64,
@@ -814,6 +840,8 @@ impl App {
             carry: None,
             clock: 0,
             cmds: Vec::new(),
+            tastes: Default::default(),
+            described: Default::default(),
             t: 0.0,
             vt: 0.0,
             theme,
@@ -1070,6 +1098,7 @@ impl App {
                 Mode::Reuse => self.reuse_rows(),
                 Mode::Manage => self.manage_rows(),
                 Mode::Link(s) => self.link_rows(s),
+                Mode::Describe => self.describe_rows(),
             }),
         }
     }
@@ -2316,7 +2345,7 @@ impl App {
                     From::Added(u) => self.queue.pick_added(u),
                     From::Upcoming(i) => self.queue.pick_upcoming(i),
                     From::Return => self.queue.next(&|_| false),
-                    From::Recent(_) | From::Most(_) | From::Shelf(..) => self.page_list(f).and_then(|(l, i)| self.queue.pick_in_list(&l, i)),
+                    From::Recent(_) | From::Most(_) | From::Shelf(..) | From::Described(_) => self.page_list(f).and_then(|(l, i)| self.queue.pick_in_list(&l, i)),
                 };
                 if let Some(pick) = pick {
                     self.play(pick);
@@ -2507,6 +2536,7 @@ impl App {
                 let id = std::mem::take(&mut self.client);
                 self.start_link(Service::YouTube, link::App { id, secret: text });
             }
+            Ask::Describe => self.described_as(text),
         }
     }
 
@@ -2970,6 +3000,7 @@ impl App {
                 }
                 None => self.say("Select a song first."),
             },
+            Key::Char('W') => self.describe(),
             Key::Char('M') => match self.song().map(|s| s.0).or_else(|| self.now().cloned()) {
                 Some(t) if t.service == Service::YouTube => self.open_link(ListId::YouTube(format!("RD{}", t.id))),
                 Some(_) => self.say("Mixes are made from YouTube songs. Choose one of those."),
@@ -3753,6 +3784,7 @@ const HELP_A: &[(&str, &str)] = &[
     ("1  2  3", "queue, browse, lyrics"),
     ("[  ]  H", "page before, next page, Home"),
     ("R", "refresh this page"),
+    ("W", "describe what you want to hear"),
     ("{  }", "fold the left or right side"),
     ("tab, arrows", "move between panes and rows"),
     ("page up, down", "move a page"),

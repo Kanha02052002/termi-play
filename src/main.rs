@@ -11,6 +11,7 @@ mod local;
 mod lyrics;
 mod media;
 mod model;
+mod mood;
 mod net;
 mod playlist;
 mod queue;
@@ -263,6 +264,8 @@ fn run() -> Result<(), String> {
         stopped: Arc::default(),
         scan: Arc::default(),
     };
+    mood::all().load();
+    main.app.tastes = mood::all().clone();
     if !youtube::has_tool() {
         main.app.warn(youtube::MISSING);
     }
@@ -287,6 +290,7 @@ fn run() -> Result<(), String> {
     main.hello();
     main.forever(rx);
     main.save_session(true);
+    mood::all().save();
     Ok(())
 }
 
@@ -412,6 +416,7 @@ impl Main {
             self.spotify_in();
         }
         self.files();
+        self.learn();
         self.app.show_page(ui::app::Page::Home);
         if !self.app.set.folders.is_empty() {
             self.scan();
@@ -657,6 +662,7 @@ impl Main {
                 News::Started(t) => {
                     self.app.hear(Event::Started(t));
                     self.app.borrow(self.engine.borrowed());
+                    self.aside(|_| mood::all().save());
                     continue;
                 }
                 News::Failed(t, e, gone) => Event::Failed(t, e, gone),
@@ -869,12 +875,24 @@ impl Main {
                     store::save("downloads.json", &self.app.downloads)
                 });
                 self.files();
+                self.learn();
                 match saved {
                     Ok(()) => self.got = self.app.downloads.clone(),
                     Err(e) => self.app.warn(e),
                 }
             }
+            Cmd::Describe(line, songs) => {
+                let seed = self.app.clock;
+                self.aside(move |tx| _ = tx.send(Msg::App(Event::Described(Box::new(mood::words::answer(&line, &songs, mood::of, seed))))));
+            }
+            Cmd::Learn => self.learn(),
         }
+    }
+
+    /// Listen to the songs on this PC while there is nothing better to do.
+    fn learn(&self) {
+        let songs = self.app.downloads.iter().cloned().chain(self.app.music.iter().map(|s| (ui::app::track_of(s), s.path.clone())));
+        self.app.tastes.read_all(songs);
     }
 
     /// Tell the player which songs it finds on this PC.

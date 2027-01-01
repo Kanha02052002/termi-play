@@ -76,6 +76,10 @@ fn answer(a: &mut App) {
             }
             Cmd::Versions(v, list) => a.hear(Event::Versions((0..v.len()).map(|i| t(Service::YouTube, 70 + i)).collect(), list, 1)),
             Cmd::Scan => a.hear(Event::Music(vec![])),
+            Cmd::Describe(l, songs) => {
+                let known = a.tastes.clone();
+                a.hear(Event::Described(Box::new(crate::mood::words::answer(&l, &songs, |t| known.of(t), 1))));
+            }
             Cmd::Load(id) => a.hear(Event::Loaded(id, Ok(List { from: String::new(), name: "Mix".into(), tracks: (60..80).map(|i| t(Service::YouTube, i)).collect() }))),
             _ => {}
         }
@@ -127,7 +131,7 @@ fn nothing_breaks_or_moves_over_many_actions() {
 }
 
 fn many_actions(pics: bool, w: usize, h: usize) {
-    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGP/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}R";
+    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGP/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}RW";
     let mut a = app();
     let id = a.own.create("Road trip 夜");
     (0..9).for_each(|i| assert!(a.own.add(id, &t(if i % 2 == 0 { Service::Spotify } else { Service::YouTube }, i))));

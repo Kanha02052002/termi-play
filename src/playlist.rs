@@ -819,7 +819,7 @@ fn seconds(s: &str, ms: bool) -> u32 {
 // ---- finding the same song on the other service ----
 
 /// Lower case, without punctuation and the accents of Latin letters, with single spaces. In other alphabets the marks make other words, so they stay.
-fn plain(s: &str) -> String {
+pub(crate) fn plain(s: &str) -> String {
     fold(s, true)
 }
 
@@ -864,7 +864,7 @@ fn fold(s: &str, accents: bool) -> String {
 }
 
 /// The artists in a name, each without spaces, so that "QueenVEVO", "Queen - Topic" and "Queen" are the same.
-fn names(artist: &str) -> Vec<String> {
+pub(crate) fn names(artist: &str) -> Vec<String> {
     let mut all = Vec::new();
     let mut add = |words: &[&str]| {
         let words = if words.len() > 1 && words[0] == "the" { &words[1..] } else { words };

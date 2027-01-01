@@ -180,6 +180,10 @@ impl Engine {
         if self.job.as_ref().is_some_and(|j| j.track == t) {
             return;
         }
+        // A song on this PC is known before it plays.
+        if let Some(f) = crate::mood::file_of(&t, &self.files) {
+            self.out.moods().read_soon(&t, f);
+        }
         self.drop_job();
         self.ready = None;
         self.jobs += 1;
@@ -261,6 +265,7 @@ impl Engine {
         }
         self.wanted = None;
         self.turn = self.change(at);
+        self.out.moods().begin(self.turn, &t, at, t.service != Service::Spotify);
         self.told = false;
         self.out.set_paused(false);
         let (tx, rx) = channel();
@@ -288,6 +293,7 @@ impl Engine {
         } else {
             self.change(at)
         };
+        self.out.moods().begin(self.turn, &t, at, true);
         self.told = false;
         self.out.set_paused(false);
         if let Some(s) = &self.spotify {
@@ -303,6 +309,7 @@ impl Engine {
         }
         let Some((t, p)) = &self.now else { return };
         self.turn = self.out.start(at);
+        self.out.moods().begin(self.turn, t, at, !self.borrowed());
         self.told = false;
         match p {
             Player::YouTube(tx, _) => {

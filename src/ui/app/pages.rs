@@ -164,7 +164,7 @@ impl App {
             o.extend(self.most.iter().take(FEW).enumerate().map(|(i, t)| Row::Song(t, From::Most(i))));
             o.push(Row::Blank);
         }
-        o.extend([head("MORE"), go(Page::Pc, "This PC: downloads and your own music"), go(Page::Settings, "Settings")]);
+        o.extend([head("MORE"), Row::Do(Job::Press('W'), "Describe what you want to hear".into(), None), go(Page::Pc, "This PC: downloads and your own music"), go(Page::Settings, "Settings")]);
         o
     }
 
@@ -675,6 +675,7 @@ impl App {
                 self.say("Stopped saving.");
             }
             Job::ClearDone => self.items.retain(|i| busy(&i.state)),
+            Job::Described(w) => self.described_job(w),
             _ => {}
         }
     }
@@ -737,6 +738,7 @@ impl App {
                 let at = songs(i.min(shelf.items.len())).count();
                 Some((list("explore", &shelf.name, songs(shelf.items.len()).collect()), at))
             }
+            From::Described(i) => Some((self.described.list.clone(), i)),
             _ => None,
         }
     }
@@ -828,7 +830,7 @@ impl App {
     }
 
     /// Songs that came from outside: dropped files, or an order from another terminal.
-    fn bring(&mut self, name: String, tracks: Vec<Track>, play: bool) {
+    pub(super) fn bring(&mut self, name: String, tracks: Vec<Track>, play: bool) {
         let n = tracks.len();
         let Some(first) = tracks.first().cloned() else { return self.say("There is no music in it.") };
         if play {
@@ -898,6 +900,9 @@ impl App {
             Event::Moods(v) => self.held(1, |a| a.moods = v),
             // Answers about a song that is no longer playing come too late.
             Event::Lyrics(t, r) => {
+                if let Ok(l) = &r {
+                    self.tastes.sung(&t, l);
+                }
                 if self.now() == Some(&t) && self.set.lyrics {
                     self.no_answer = r.is_err();
                     self.lyrics = Some(r.unwrap_or(Lyrics::None));
@@ -966,11 +971,13 @@ impl App {
                 }
                 (self.music, self.scanning) = (v, None);
                 self.refresh(ListId::Local);
+                self.cmds.push(Cmd::Learn);
                 if self.mode == Mode::Page(Page::Pc) {
                     self.say(format!("{} in your folders.", count(n, "song")));
                 }
             }
             Event::Bring(name, tracks, play) => self.bring(name, tracks, play),
+            Event::Described(a) => self.answer_described(*a),
             _ => {}
         }
     }
