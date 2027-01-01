@@ -51,7 +51,7 @@ fn answer(a: &mut App) {
             }
             Cmd::Explore(None) => {
                 a.hear(Event::Explore(None, Ok(fresh())));
-                a.hear(Event::Moods((0..30).map(|i| (format!("k{i}"), format!("Mood {i}"))).collect()));
+                a.hear(Event::Moods((0..30).map(|i| crate::explore::Mood { name: format!("Mood {i}"), key: format!("k{i}") }).collect()));
             }
             Cmd::Front(s, _) => a.hear(Event::Front(s, Ok(fresh()))),
             Cmd::Explore(Some(k)) => a.hear(Event::Explore(Some(k), Ok(fresh()))),
@@ -508,6 +508,7 @@ fn choose(a: &mut App, text: &str) {
     a.click(Act::Focus(1), 0.0);
     let at = a.rows(1).iter().position(|r| match r {
         Row::Do(_, t, _) => t.starts_with(text),
+        Row::Theme(i) => super::theme::THEMES[*i].name == text,
         Row::Sur(SurRow::Kind(k)) => crate::spatial::KINDS[*k].1 == text,
         Row::Sur(r) => format!("{r:?}") == text,
         _ => false,
@@ -1249,4 +1250,65 @@ fn a_page_is_refreshed_without_going_blank() {
     a.show_page(Page::Spotify);
     a.key(Key::Char('R'));
     assert!(!a.cmds.iter().any(|c| matches!(c, Cmd::Front(..))) && !a.rows(1).is_empty());
+}
+
+#[test]
+fn a_page_is_there_at_once() {
+    let mut a = app();
+    a.resize(160, 42);
+    answer(&mut a);
+    (0..40).for_each(|_| pass(&mut a, 30.0));
+    a.show_page(Page::Home);
+    answer(&mut a);
+    let pens = |a: &App| draw(a, true).cells.iter().map(|c| c.pen).collect::<Vec<_>>();
+    let first = pens(&a);
+    (0..5).for_each(|_| pass(&mut a, 30.0));
+    let full = pens(&a);
+    // Every row is half there in the first picture and whole after a few.
+    let at = |y: usize| y * 160 + 40..y * 160 + 110;
+    let far = |p: &super::theme::Pen| p.fg.unwrap().iter().zip(p.bg.unwrap()).map(|(a, b)| a.abs_diff(b) as i32).sum::<i32>();
+    for y in 2..30 {
+        for i in at(y) {
+            assert!(far(&first[i]) * 2 + 8 >= far(&full[i]), "row {y}");
+        }
+    }
+    (0..40).for_each(|_| pass(&mut a, 30.0));
+    assert!((2..30).all(|y| at(y).all(|i| far(&pens(&a)[i]) <= far(&full[i]) + 3)));
+}
+
+#[test]
+fn every_theme_can_be_chosen() {
+    let mut a = app();
+    a.resize(120, 30);
+    a.key(Key::Char('t'));
+    let all: Vec<usize> = a.rows(1).iter().filter_map(|r| if let Row::Theme(i) = r { Some(*i) } else { None }).collect();
+    assert_eq!(all.len(), super::theme::THEMES.len());
+    assert!(matches!(a.rows(1)[a.sel[1]], Row::Theme(i) if i == a.theme));
+    for i in all {
+        let name = super::theme::THEMES[i].name;
+        choose(&mut a, name);
+        a.key(Key::Enter);
+        assert_eq!(a.set.theme, name);
+        sound(&draw(&a, true));
+        a.key(Key::Char('t'));
+    }
+}
+
+#[test]
+fn the_time_lines_up_with_the_buttons() {
+    for (w, h) in [(120, 30), (160, 42), (209, 52)] {
+        for (at, secs) in [(29.0, 317), (611.0, 7300)] {
+            let mut a = app();
+            a.resize(w, h);
+            a.key(Key::Enter);
+            answer(&mut a);
+            a.queue.now.as_mut().unwrap().track.secs = secs;
+            a.at = at;
+            let s = draw(&a, true);
+            let of = |c: char| s.hits.iter().filter(|h| h.act == Act::Key(Key::Char(c)) && h.y > 20).map(|h| (h.x, h.x + h.w, h.y)).next().unwrap();
+            let ((left, _, y), (_, right, _)) = (of('p'), of('n'));
+            let row: Vec<char> = (left..right).map(|x| if let Glyph::Ch(c) = s.cells[(y + 1) * w + x].glyph { c } else { '?' }).collect();
+            assert!(row[0].is_ascii_digit() && row[row.len() - 1].is_ascii_digit(), "{row:?}");
+        }
+    }
 }

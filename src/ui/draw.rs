@@ -93,7 +93,8 @@ impl Draw<'_> {
                 self.pane(p, x, y + 1, w, left - 1, bg);
                 if p == 1 {
                     for r in 0..body {
-                        self.s.fade(x, top + r, w, a.ease(a.view + 9.0 * r.min(40) as f64, 260.0));
+                        // All rows together and quickly, already half there: a page must never be waited for.
+                        self.s.fade(x, top + r, w, 0.5 + 0.5 * a.ease(a.view, 120.0));
                     }
                 }
                 x += w;
@@ -332,7 +333,7 @@ impl Draw<'_> {
         self.s.hit(e - 5, top, 11, Act::Key(Key::Esc));
         self.scene(0, top + 1, a.w, h - 1, th.get(Bg));
         for y in top + 1..top + h {
-            self.s.fade(0, y, a.w, a.ease(a.view, 260.0).min(a.ease(a.vis_at, 350.0)));
+            self.s.fade(0, y, a.w, (0.5 + 0.5 * a.ease(a.view, 120.0)).min(a.ease(a.vis_at, 350.0)));
             self.s.hit(0, y, a.w, Act::Key(Key::Char('V')));
         }
     }
@@ -530,9 +531,9 @@ impl Draw<'_> {
             }
             Row::Theme(n) => {
                 let t = &THEMES[*n];
-                self.s.text(from, y, 15, t.name, ink(Fg));
+                self.s.text(from, y, 18, t.name, ink(Fg));
                 let dots = if w >= 60 { 14 } else { 0 };
-                self.s.text(from + 16, y, room.saturating_sub(17 + dots), t.note, ink(Dim));
+                self.s.text(from + 19, y, room.saturating_sub(20 + dots), t.note, ink(Dim));
                 if let Some(h) = t.hues().filter(|_| dots > 0) {
                     h.iter().enumerate().for_each(|(k, c)| self.s.fill(end - 12 + k * 2, y, 2, '█', th.pen(Fg).on(bg).fg(*c)));
                 }
@@ -905,7 +906,7 @@ impl Draw<'_> {
             self.upcoming(cw + 4, top + 2, w);
             let n = self.buttons(0, top, true) - 1;
             self.buttons(mid + (MID - n) / 2, top, false);
-            self.time(mid + (MID - 13) / 2, top + 1, secs);
+            self.time(mid + (MID - n) / 2, top + 1, n, secs);
             self.modes(mid, top + 2, MID, 4);
             self.sound(side, top, a.w - 2);
         } else {
@@ -940,11 +941,17 @@ impl Draw<'_> {
     }
 
     /// Minutes only, in a space that fits the longest mixes, so nothing beside it ever moves.
-    fn time(&mut self, x: usize, y: usize, secs: u32) {
+    /// With a width, the time played is at its left edge and the length at its right edge.
+    fn time(&mut self, x: usize, y: usize, w: usize, secs: u32) {
         let time = |s: u32| format!("{}:{:02}", s / 60, s % 60);
         let total = time(secs);
-        let t = format!("{:>n$} / {total}", time(self.a.at as u32), n = total.len());
-        let x = if self.a.trio() { x + 13usize.saturating_sub(t.len()) / 2 } else { x };
+        let at = time(self.a.at as u32);
+        if at.len() + total.len() < w {
+            self.s.text(x, y, w, &at, self.th.pen(Fg).bold());
+            self.s.right(x + w, y, &total, self.th.pen(Dim));
+            return;
+        }
+        let t = format!("{at:>n$} / {total}", n = total.len());
         self.s.text(x, y, (self.a.w - 1).saturating_sub(x), &t, self.th.pen(Fg));
     }
 
@@ -1031,7 +1038,7 @@ impl Draw<'_> {
         let w = a.w - 1;
         let gap = if w >= 150 { 4 } else { 2 };
         let mut x = self.buttons(x, y, false) + gap - 1;
-        self.time(x, y, secs);
+        self.time(x, y, 0, secs);
         x = self.modes(x + 13 + gap, y, w.saturating_sub(x + 13 + gap), gap);
 
         // Volume: with a slider when there is room for it.

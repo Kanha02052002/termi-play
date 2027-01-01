@@ -15,6 +15,13 @@ pub struct Shelf {
     pub items: Vec<Item>,
 }
 
+/// A mood or genre: what people read, and the key that `mood` takes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mood {
+    pub name: String,
+    pub key: String,
+}
+
 pub enum Item {
     Song(Track),
     /// An album or playlist; the id opens with `youtube::playlist`.
@@ -65,8 +72,8 @@ pub fn home(login: Option<&youtube::Cookies>) -> Result<Vec<Shelf>, String> {
     first(found, None)
 }
 
-/// Moods and genres: the name, and the key that `mood` takes.
-pub fn moods() -> Result<Vec<(String, String)>, String> {
+/// Moods and genres.
+pub fn moods() -> Result<Vec<Mood>, String> {
     mood_names(&browse(json!({"browseId": MOODS_PAGE}))?)
 }
 
@@ -149,13 +156,13 @@ fn artist(line: &str) -> &str {
     }).unwrap_or("")
 }
 
-fn mood_names(page: &Value) -> Result<Vec<(String, String)>, String> {
+fn mood_names(page: &Value) -> Result<Vec<Mood>, String> {
     let mut seen = HashSet::new();
-    let found: Vec<(String, String)> = youtube::all(page, "musicNavigationButtonRenderer").into_iter().filter_map(|b| {
+    let found: Vec<Mood> = youtube::all(page, "musicNavigationButtonRenderer").into_iter().filter_map(|b| {
         let go = &b["clickCommand"]["browseEndpoint"];
         let key = go["params"].as_str().filter(|_| go["browseId"].as_str().and_then(|i| i.strip_prefix(MOODS_PAGE)) == Some("_category"))?;
         let name = youtube::text(&b["buttonText"]);
-        (!name.is_empty() && seen.insert(key)).then(|| (name, key.to_string()))
+        (!name.is_empty() && seen.insert(key)).then(|| Mood { name, key: key.into() })
     }).collect();
     if found.is_empty() { Err("YouTube didn't list any moods.".into()) } else { Ok(found) }
 }
@@ -258,7 +265,7 @@ mod tests {
     fn reads_moods_once_each() {
         let elsewhere = r#"{"musicNavigationButtonRenderer":{"buttonText":{"runs":[{"text":"Charts"}]},"clickCommand":{"browseEndpoint":{"browseId":"FEmusic_charts"}}}}"#;
         let found = mood_names(&json!([json_of(MOOD), json_of(elsewhere), json_of(MOOD)])).unwrap();
-        assert_eq!(found, [("Chill".to_string(), "ggMPOg1uX1JOQWZFeDByc2Jm".to_string())]);
+        assert_eq!(found, [Mood { name: "Chill".into(), key: "ggMPOg1uX1JOQWZFeDByc2Jm".into() }]);
     }
 
     fn track(service: Service, id: &str) -> Track {
@@ -308,7 +315,7 @@ mod tests {
     fn live_moods() {
         let all = moods().unwrap();
         println!("{} moods", all.len());
-        let key = &all.iter().find(|(n, _)| n == "Chill").unwrap_or(&all[0]).1;
+        let key = &all.iter().find(|m| m.name == "Chill").unwrap_or(&all[0]).key;
         let found = mood(key).unwrap();
         print(&found);
         opens(&found);

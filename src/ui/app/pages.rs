@@ -192,7 +192,7 @@ impl App {
         let mut o = Vec::new();
         let what = match &self.mood {
             Some((i, v)) => {
-                let name = self.moods.get(*i).map_or("", |m| &m.1);
+                let name = self.moods.get(*i).map_or("", |m| &m.name);
                 o.extend([Row::Head(name.to_uppercase(), String::new()), Row::Do(Job::AllExplore, "Back to Explore".into(), None), Row::Blank]);
                 v
             }
@@ -211,7 +211,7 @@ impl App {
         }
         if self.mood.is_none() && !self.moods.is_empty() {
             o.push(Row::Head("MOODS AND GENRES".into(), String::new()));
-            o.extend(self.moods.iter().enumerate().map(|(i, m)| Row::Do(Job::Mood(i), m.1.clone(), None)));
+            o.extend(self.moods.iter().enumerate().map(|(i, m)| Row::Do(Job::Mood(i), m.name.clone(), None)));
         }
         o
     }
@@ -592,7 +592,7 @@ impl App {
             Job::Go(p) => self.show_page(p),
             Job::Press(c) => self.key(Key::Char(c)),
             Job::Mood(i) => {
-                if let Some(key) = self.moods.get(i).map(|m| m.0.clone()) {
+                if let Some(key) = self.moods.get(i).map(|m| m.key.clone()) {
                     self.mood = Some((i, None));
                     self.cmds.push(Cmd::Explore(Some(key)));
                     self.turn();
@@ -613,7 +613,7 @@ impl App {
             Job::Again => match self.mood.as_mut() {
                 Some((i, v)) => {
                     *v = None;
-                    let key = self.moods.get(*i).map(|m| m.0.clone());
+                    let key = self.moods.get(*i).map(|m| m.key.clone());
                     self.cmds.push(Cmd::Explore(key));
                 }
                 None => {
@@ -868,7 +868,7 @@ impl App {
             }
             Event::Explore(None, r) => self.held(1, |a| (a.explore, a.exploring) = (Some(r), false)),
             Event::Explore(Some(key), r) => {
-                let now = self.mood.as_ref().and_then(|m| self.moods.get(m.0)).is_some_and(|m| m.0 == key);
+                let now = self.mood.as_ref().and_then(|m| self.moods.get(m.0)).is_some_and(|m| m.key == key);
                 if let (true, Some(m)) = (now, self.mood.as_mut()) {
                     m.1 = Some(r);
                     self.fix(1);

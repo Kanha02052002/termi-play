@@ -179,7 +179,7 @@ pub enum Event {
     Explore(Option<String>, Result<Vec<explore::Shelf>, String>),
     /// A service's own home page.
     Front(Service, Result<Vec<explore::Shelf>, String>),
-    Moods(Vec<(String, String)>),
+    Moods(Vec<explore::Mood>),
     Lyrics(Track, Result<Lyrics, String>),
     Parts(Track, Vec<Part>),
     Similar(Track, Result<Vec<Track>, String>),
@@ -595,7 +595,7 @@ pub struct App {
     /// Being asked for now.
     pub homing: [bool; 2],
     pub exploring: bool,
-    moods: Vec<(String, String)>,
+    moods: Vec<explore::Mood>,
     /// The open mood, and its lists when they are here.
     mood: Option<(usize, Option<Result<Vec<explore::Shelf>, String>>)>,
     pub history: History,
@@ -996,7 +996,15 @@ impl App {
                 Mode::List => self.list_rows(),
                 Mode::Search => self.search_rows(),
                 Mode::Help => self.help_rows(),
-                Mode::Themes => (0..THEMES.len()).map(Row::Theme).chain([Row::Blank, Row::Do(Job::Density, format!("Song rows: {}", if self.set.roomy { "roomy" } else { "compact" }), None)]).collect(),
+                Mode::Themes => {
+                    let mut o = vec![Row::Do(Job::Density, format!("Song rows: {}", if self.set.roomy { "roomy" } else { "compact" }), None)];
+                    for (name, of) in [("TERMIPLAY", 0), ("DARK, FROM OMARCHY", 1), ("LIGHT, FROM OMARCHY", 2)] {
+                        o.extend([Row::Blank, Row::Head(name.into(), String::new())]);
+                        let kind = |i: usize| if i < theme::OURS { 0 } else if THEMES[i].light() { 2 } else { 1 };
+                        o.extend((0..THEMES.len()).filter(|i| kind(*i) == of).map(Row::Theme));
+                    }
+                    o
+                }
                 Mode::Visualizers => (0..vis::NAMES.len()).map(Row::Vis).collect(),
                 Mode::Accounts => self.account_rows(),
                 Mode::Equalizer => self.eq_rows(),
@@ -1770,7 +1778,10 @@ impl App {
         self.go(1);
         self.top();
         match m {
-            Mode::Themes => self.sel[1] = self.theme,
+            Mode::Themes => {
+                let at = self.rows(1).iter().position(|r| matches!(r, Row::Theme(i) if *i == self.theme));
+                self.sel[1] = at.unwrap_or(0);
+            }
             Mode::Visualizers => self.sel[1] = self.vis,
             _ => {}
         }
@@ -3149,7 +3160,7 @@ impl App {
         self.fade.is_some_and(|f| soon(f.1, 400.0))
             || soon(self.changed, 700.0)
             || self.flash.is_some_and(|f| soon(f.1, 900.0))
-            || soon(self.view, 260.0 + 9.0 * self.body().min(40) as f64)
+            || soon(self.view, 120.0)
             || self.trails.iter().any(|r| soon(r.2, 280.0))
             || soon(self.line_at, 300.0)
             || soon(self.vis_at, 350.0)
