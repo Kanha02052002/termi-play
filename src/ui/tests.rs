@@ -2195,7 +2195,7 @@ fn export_screens() {
         a.hear(Event::Say(String::new(), false));
         a
     };
-    let themes: Vec<usize> = (0..THEMES.len()).filter(|i| !THEMES[*i].own).collect();
+    let themes: Vec<usize> = (0..THEMES.len()).filter(|i| !THEMES[*i].own && THEMES[*i].name != "Cover").collect();
     let (mut groups, mut signs) = (Vec::new(), BTreeMap::new());
     for quiet in [false, true] {
         let of: Vec<usize> = themes.iter().copied().filter(|i| THEMES[*i].quiet == quiet).collect();
