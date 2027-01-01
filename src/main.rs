@@ -2,6 +2,7 @@
 mod audio;
 mod browser;
 mod dsp;
+mod energy;
 mod engine;
 mod explore;
 mod history;
@@ -258,11 +259,13 @@ fn run() -> Result<(), String> {
         panel: None,
         hits: None,
         saved: Instant::now(),
+        measured: Instant::now(),
         saver: None,
         words: None,
         stopped: Arc::default(),
         scan: Arc::default(),
     };
+    main.engine.out.energy().load();
     if !youtube::has_tool() {
         main.app.warn(youtube::MISSING);
     }
@@ -287,6 +290,7 @@ fn run() -> Result<(), String> {
     main.hello();
     main.forever(rx);
     main.save_session(true);
+    main.engine.out.energy().save();
     Ok(())
 }
 
@@ -348,6 +352,8 @@ struct Main {
     drag: Option<(Act, usize, usize)>,
     hits: Option<ui::paint::Screen>,
     saved: Instant,
+    /// When the loudness of songs was last saved.
+    measured: Instant,
     /// Saves songs; there is none until the first one is wanted.
     saver: Option<Arc<save::Saver>>,
     /// Songs whose lyrics are looked up before they are saved.
@@ -536,6 +542,10 @@ impl Main {
             }
             if self.saved.elapsed() > Duration::from_secs(15) {
                 self.save_session(false);
+                // Closing the window ends the program at once, so what was learned mustn't wait for the next song.
+                if self.measured.elapsed() > Duration::from_secs(60) {
+                    self.save_energy();
+                }
             }
             pace.step("saving");
 
@@ -564,6 +574,7 @@ impl Main {
                 drawn = now;
                 if w >= 4 && h >= 4 {
                     self.app.resize(w, h);
+                    self.app.energy = self.engine.out.energy().steps(self.app.now());
                     let s = ui::draw::draw(&self.app, self.pics);
                     pace.step("drawing");
                     let mut bytes = painter.paint(&s, &mut self.pictures).to_string();
@@ -657,6 +668,7 @@ impl Main {
                 News::Started(t) => {
                     self.app.hear(Event::Started(t));
                     self.app.borrow(self.engine.borrowed());
+                    self.save_energy();
                     continue;
                 }
                 News::Failed(t, e, gone) => Event::Failed(t, e, gone),
@@ -1163,6 +1175,12 @@ impl Main {
             if last { write() } else { self.writer = Some(std::thread::spawn(write)) }
         }
         self.save_settings();
+    }
+
+    fn save_energy(&mut self) {
+        self.measured = Instant::now();
+        let e = self.engine.out.energy();
+        self.aside(move |_| e.save());
     }
 
     fn save_settings(&mut self) {
