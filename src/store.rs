@@ -32,6 +32,8 @@ pub struct Settings {
     pub roomy: bool,
     /// The left and right side, folded away.
     pub folded: [bool; 2],
+    /// The groups of playlists on the left that are folded in: made here, Spotify, YouTube.
+    pub closed: [bool; 3],
     pub volume: u16,
     /// False in settings from before the volume got its present curve, where 200 was far quieter.
     #[serde(default)]
@@ -43,6 +45,8 @@ pub struct Settings {
     pub saving: crate::save::Saving,
     /// Seconds over which one song fades into the next; 0 for none.
     pub fade: u8,
+    /// Seconds over which a song fades out when another one is chosen; 0 for none.
+    pub switch: u8,
     /// Similar songs follow when the queue ends.
     pub endless: bool,
     /// Leave out the talking in music videos.
@@ -54,7 +58,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), youtube: None, saving: Default::default(), fade: 0, endless: true, skip: true, lyrics: true, folders: Vec::new() }
+        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new() }
     }
 }
 
@@ -75,6 +79,8 @@ pub struct Session {
     pub at: f64,
     pub shuffle: bool,
     pub repeat: Repeat,
+    /// False in a session from before lists started again by themselves.
+    pub looped: bool,
 }
 
 /// A file was damaged and has been put aside.

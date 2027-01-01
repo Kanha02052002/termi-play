@@ -223,6 +223,7 @@ pub const PAGES: [(Page, &str, &str); 8] = [(Page::Home, "Home", "Home"), (Page:
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum SetRow {
     Fade,
+    Switch,
     Endless,
     Skip,
     Lyrics,
@@ -274,6 +275,8 @@ pub enum Mode {
     Surround,
     /// Which playlist the chosen song goes into.
     AddTo,
+    /// Which playlist to copy songs from.
+    Reuse,
     /// What to do with the open playlist.
     Manage,
     Link(Service),
@@ -366,6 +369,18 @@ pub enum Job {
     NewList,
     ImportList,
     Into(u64),
+    /// A new playlist with the songs of Up next.
+    FromQueue,
+    /// Choose a playlist to copy from: into this playlist, or into a new one.
+    ReuseFor(Option<u64>),
+    /// Copy from this shelf.
+    Reuse(usize),
+    /// The accounts, from the group of a service.
+    SignIn(usize),
+    /// Copy the open list.
+    CopyList,
+    /// Put every song of the open list into another playlist.
+    PutAll,
     Rename,
     Export(Format),
     Carry(Service),
@@ -414,6 +429,8 @@ pub enum Row<'a> {
     Warn(String),
     Song(&'a Track, From),
     Shelf(usize),
+    /// A group of playlists that folds: made here, Spotify, YouTube.
+    Fold(usize),
     Do(Job, String, Option<Service>),
     Theme(usize),
     Vis(usize),
@@ -432,7 +449,7 @@ pub enum Row<'a> {
 
 impl Row<'_> {
     pub fn can(&self) -> bool {
-        matches!(self, Row::Song(..) | Row::Shelf(_) | Row::Do(..) | Row::Theme(_) | Row::Vis(_) | Row::Eq(_) | Row::Sur(_) | Row::Find | Row::Open(..) | Row::Set(_) | Row::Save(_))
+        matches!(self, Row::Song(..) | Row::Shelf(_) | Row::Fold(_) | Row::Do(..) | Row::Theme(_) | Row::Vis(_) | Row::Eq(_) | Row::Sur(_) | Row::Find | Row::Open(..) | Row::Set(_) | Row::Save(_))
     }
 }
 
@@ -443,6 +460,7 @@ pub enum Same {
     Job(Job),
     Other(usize),
     Shelf(String),
+    Fold(usize),
 }
 
 pub struct Pending {
@@ -471,9 +489,19 @@ struct Under {
 
 enum Step {
     Queue,
+    /// Songs that were put into this playlist together.
+    Put(u64, Vec<Track>),
     Equalizer(Equalizer),
     List(usize, Playlist),
     Song(u64, usize, Track),
+}
+
+/// The list that is copied, where to, and the songs that go in with it.
+struct Copying {
+    id: ListId,
+    name: String,
+    to: Option<u64>,
+    more: Vec<Track>,
 }
 
 pub struct Shelf {
@@ -482,6 +510,13 @@ pub struct Shelf {
     pub service: Option<Service>,
     /// Opened from Explore, and not kept in the library.
     pub guest: bool,
+}
+
+impl Shelf {
+    /// A playlist whose songs can be copied into another one.
+    fn reusable(&self) -> bool {
+        !self.guest && !matches!(self.id, ListId::Downloads | ListId::Local)
+    }
 }
 
 #[derive(Default)]
@@ -549,7 +584,15 @@ pub struct App {
     /// Playlists made here.
     pub own: Playlists,
     /// The song that is about to go into a playlist.
-    adding: Option<Track>,
+    adding: Vec<Track>,
+    /// This list plays from its first song when it has loaded.
+    start_all: Option<ListId>,
+    /// The list whose first song is about to play. When that one doesn't work, the next is tried.
+    whole: Option<Arc<List>>,
+    /// The playlist that songs are copied into; None makes a new one.
+    copy_to: Option<u64>,
+    /// A list of a service that is on its way to be copied.
+    copying: Vec<Copying>,
     /// What the work on a playlist is doing.
     pub work: Option<String>,
     pub linked: [bool; 2],
@@ -799,7 +842,11 @@ impl App {
             wave: [0.0; crate::dsp::WAVE],
             travel: 0.0,
             own: Playlists::default(),
-            adding: None,
+            adding: Vec::new(),
+            start_all: None,
+            whole: None,
+            copy_to: None,
+            copying: Vec::new(),
             work: None,
             linked: [false; 2],
             client: String::new(),
@@ -823,8 +870,14 @@ impl App {
     /// Put back what was playing when the program closed. Nothing plays until you ask.
     pub fn restore(&mut self, s: Session) {
         self.queue.shuffle = s.shuffle;
-        self.queue.repeat = s.repeat;
-        self.queue.restore(s.added, s.context, s.now);
+        // A playlist starts again after its last song, until somebody chooses otherwise.
+        self.queue.repeat = if !s.looped && s.repeat == Repeat::Off { Repeat::List } else { s.repeat };
+        // Similar songs used to say nothing about where they are from. They go on with others instead of starting again.
+        let mut context = s.context;
+        if let Some(c) = context.as_mut().filter(|c| !s.looped && c.list.from.is_empty()) {
+            Arc::make_mut(&mut c.list).from = crate::queue::SIMILAR.into();
+        }
+        self.queue.restore(s.added, context, s.now);
         if let Some(t) = self.now().cloned() {
             // A song that was all but over starts again.
             self.at = if t.secs > 0 && s.at > t.secs as f64 - 5.0 { 0.0 } else { s.at.max(0.0) };
@@ -838,7 +891,7 @@ impl App {
     }
 
     pub fn session(&self) -> Session {
-        Session { added: self.queue.added.clone(), context: self.queue.context.clone(), now: self.now().cloned(), at: self.at, shuffle: self.queue.shuffle, repeat: self.queue.repeat }
+        Session { added: self.queue.added.clone(), context: self.queue.context.clone(), now: self.now().cloned(), at: self.at, shuffle: self.queue.shuffle, repeat: self.queue.repeat, looped: true }
     }
 
     pub fn now(&self) -> Option<&Track> {
@@ -894,7 +947,8 @@ impl App {
         if self.w < 84 {
             return self.say("The sides can be folded in a wider window.");
         }
-        self.set.folded[p / 2] = !self.set.folded[p / 2];
+        // The middle gets another width, and its long notes other rows.
+        self.held(1, |a| a.set.folded[p / 2] = !a.set.folded[p / 2]);
         if self.shut(self.focus) {
             self.go(1);
         }
@@ -1011,6 +1065,7 @@ impl App {
                 Mode::Equalizer => self.eq_rows(),
                 Mode::Surround => self.surround_rows(),
                 Mode::AddTo => self.add_rows(),
+                Mode::Reuse => self.reuse_rows(),
                 Mode::Manage => self.manage_rows(),
                 Mode::Link(s) => self.link_rows(s),
             }),
@@ -1032,9 +1087,12 @@ impl App {
     }
 
     fn library_rows(&self) -> Vec<Row<'_>> {
-        let mut o = vec![Row::Head("ON THIS PC".into(), String::new()), Row::Shelf(0)];
+        let mut o = vec![Row::Head("CREATE".into(), String::new()), Row::Do(Job::NewList, "New playlist".into(), None)];
+        o.extend([Row::Do(Job::ReuseFor(None), "From a playlist I already have".into(), None), Row::Do(Job::FromQueue, "From the songs in Up next".into(), None)]);
+        o.extend([Row::Do(Job::ImportList, "Import a playlist from a file".into(), None), Row::Blank]);
+        o.extend([Row::Head("ON THIS PC".into(), String::new()), Row::Shelf(0)]);
         o.extend(self.shelves.iter().enumerate().filter(|(_, f)| matches!(f.id, ListId::Own(_))).map(|(i, _)| Row::Shelf(i)));
-        o.extend([Row::Do(Job::NewList, "New playlist".into(), None), Row::Do(Job::ImportList, "Import a playlist".into(), None), Row::Blank]);
+        o.push(Row::Blank);
         for s in [Service::Spotify, Service::YouTube] {
             o.push(Row::Service(s, s.name().to_uppercase()));
             let n = o.len();
@@ -1061,7 +1119,16 @@ impl App {
             return vec![Row::Blank, Row::Note("Loading songs...".into())];
         }
         if self.list.tracks.is_empty() && matches!(self.shelves[self.open].id, ListId::Own(_)) {
-            return ["", "This playlist is empty.", "", "Press o on any song, from Spotify or YouTube, to put it in here.", "Press O to rename, import, export or delete playlists."].iter().map(|s| Row::Note(s.to_string())).collect();
+            let own = self.own_open().map(|p| p.id);
+            return vec![
+                Row::Blank,
+                Row::Note("This playlist is empty. Fill it with songs from Spotify, YouTube and this PC.".into()),
+                Row::Blank,
+                Row::Do(Job::Press('/'), "Search for songs".into(), None),
+                Row::Do(Job::ReuseFor(own), "Copy the songs of another playlist".into(), None),
+                Row::Blank,
+                Row::Note("On any song, press o to put it in here. Press O to rename or delete this playlist.".into()),
+            ];
         }
         if self.list.tracks.is_empty() && self.shelves[self.open].id == ListId::Downloads {
             return ["", "Nothing is saved yet.", "", "Press d on any YouTube song to save it to this PC.", "Press O on a playlist to save all of it."].iter().map(|s| Row::Note(s.to_string())).collect();
@@ -1127,7 +1194,84 @@ impl App {
         o
     }
 
+    /// The queue, and under it the playlists. They begin at the same line while the queue is short.
     fn queue_rows(&self) -> Vec<Row<'_>> {
+        const AT: usize = 13;
+        let mut o = self.next_rows();
+        let mut tree = self.tree_rows();
+        let (used, more) = (self.offsets(&o).1, self.offsets(&tree).1);
+        let gap = AT.saturating_sub(used).min(self.lines(0).saturating_sub(used + more)).max(1);
+        o.extend((0..gap).map(|_| Row::Blank));
+        o.append(&mut tree);
+        o
+    }
+
+    /// The playlists of a group: made here, Spotify, YouTube.
+    pub fn group(&self, g: usize) -> impl Iterator<Item = usize> + '_ {
+        let of = [None, Some(Service::Spotify), Some(Service::YouTube)][g];
+        // A list from a link that is still loading has no name yet.
+        let ready = |f: &Shelf| !f.guest && !(f.name == "New playlist" && Some(&f.id) == self.loading.as_ref());
+        self.shelves.iter().enumerate().filter(move |(_, f)| f.service == of && ready(f)).map(|(i, _)| i)
+    }
+
+    fn tree_rows(&self) -> Vec<Row<'_>> {
+        let mut o = vec![Row::Head("PLAYLISTS".into(), String::new())];
+        for g in 0..3 {
+            o.push(Row::Fold(g));
+            if self.set.closed[g] {
+                continue;
+            }
+            o.extend(self.group(g).map(Row::Shelf));
+            match g {
+                0 => o.push(Row::Do(Job::NewList, "New playlist".into(), None)),
+                _ => match self.accounts[g - 1] {
+                    Account::In(_) => {}
+                    Account::Busy => o.push(Row::Note("  Signing in...".into())),
+                    _ => o.push(Row::Do(Job::SignIn(g), "Sign in to see yours".into(), None)),
+                },
+            }
+        }
+        o
+    }
+
+    fn toggle_group(&mut self, g: usize) {
+        self.held(0, |a| a.set.closed[g] = !a.set.closed[g]);
+        self.cmds.push(Cmd::Save);
+    }
+
+    /// Open a playlist and play it from its first song, as soon as its songs are here.
+    fn play_shelf(&mut self, i: usize) {
+        self.open_list(i);
+        self.go(1);
+        self.play_open();
+    }
+
+    /// The open list from its first song. One that is still on its way plays when it is here.
+    fn play_open(&mut self) {
+        if self.load_error.is_some() {
+            self.open_list(self.open);
+        }
+        if let Some(id) = self.loading.clone() {
+            self.start_all = Some(id);
+            return self.say("It plays as soon as its songs are here.");
+        }
+        self.misses = 0;
+        self.play_all(self.list.clone());
+    }
+
+    /// Play a list from the first song that works.
+    fn play_all(&mut self, list: Arc<List>) {
+        match list.tracks.iter().position(|t| !self.is_failed(t)).and_then(|i| self.queue.pick_in_list(&list, i)) {
+            Some(p) => {
+                self.launch(Some(p.clone()), p.track, 0.0, false);
+                self.whole = Some(list);
+            }
+            None if list.tracks.is_empty() => self.say("This playlist has no songs yet."),
+            None => self.warn("None of these songs can be played."),
+        }
+    }
+
+    fn next_rows(&self) -> Vec<Row<'_>> {
         const FEW: usize = 5;
         let mut o = Vec::new();
         let back: Vec<_> = self.queue.returning().take(3).collect();
@@ -1143,10 +1287,12 @@ impl App {
         o.extend(self.queue.added.iter().map(|e| Row::Song(&e.track, From::Added(e.uid))));
         o.push(Row::Blank);
         let Some(c) = &self.queue.context else { return o };
-        o.push(Row::Head(format!("THEN FROM {}", c.list.name.to_uppercase()), String::new()));
+        let loops = self.queue.loops();
+        let room = self.width_of(0).saturating_sub(if loops { 13 } else { 4 });
+        o.push(Row::Head(cut(&format!("THEN FROM {}", c.list.name.to_uppercase()), room), if loops { "repeats".into() } else { String::new() }));
         let left = c.order.len() - (c.pos + 1).min(c.order.len());
         if left == 0 {
-            o.push(Row::Note(if self.queue.repeat == Repeat::List { "  Starts again from the top." } else { if self.similar_follow() { "  Similar songs follow." } else { "  Nothing. This is the last song." } }.into()));
+            o.push(Row::Note(if loops { "  Starts again from the top." } else { if self.similar_follow() { "  Similar songs follow." } else { "  Nothing. This is the last song." } }.into()));
         }
         o.extend(self.queue.upcoming().take(if self.all { usize::MAX } else { FEW }).map(|(i, t)| Row::Song(t, From::Upcoming(i))));
         if left > FEW {
@@ -1187,12 +1333,94 @@ impl App {
 
     fn add_rows(&self) -> Vec<Row<'_>> {
         let mut o = vec![Row::Blank];
-        if let Some(t) = &self.adding {
-            o.extend([Row::Note(format!("Put {} into:", cut(&t.title, 50))), Row::Blank]);
+        if let Some(t) = self.adding.first() {
+            let what = if self.adding.len() == 1 { cut(&t.title, 50) } else { count(self.adding.len(), "song") };
+            o.extend([Row::Note(format!("Put {what} into:")), Row::Blank]);
         }
-        o.extend(self.own.all.iter().rev().map(|p| Row::Do(Job::Into(p.id), format!("{}   {}", p.name, count(p.tracks.len(), "song")), None)));
+        let open = self.own_open().map(|p| p.id).filter(|_| self.adding.len() > 1);
+        o.extend(self.own.all.iter().rev().filter(|p| Some(p.id) != open).map(|p| Row::Do(Job::Into(p.id), format!("{}   {}", p.name, count(p.tracks.len(), "song")), None)));
         o.push(Row::Do(Job::NewList, "New playlist".into(), None));
+        if self.adding.len() == 1 {
+            let mut theirs = self.account_lists();
+            if !theirs.is_empty() {
+                o.extend([Row::Blank, Row::Head("START FROM ONE IN YOUR ACCOUNTS".into(), String::new()), Row::Note("You get your own copy, with this song in it.".into())]);
+                o.append(&mut theirs);
+            }
+        }
         o
+    }
+
+    fn account_lists(&self) -> Vec<Row<'_>> {
+        self.shelves.iter().enumerate().filter(|(_, f)| f.service.is_some() && f.reusable()).map(|(i, f)| Row::Do(Job::Reuse(i), f.name.clone(), f.service)).collect()
+    }
+
+    /// Every playlist whose songs can be copied.
+    fn reuse_rows(&self) -> Vec<Row<'_>> {
+        let to = self.copy_to.and_then(|id| self.own.get(id));
+        let mut o = vec![Row::Blank, Row::Note(match to {
+            Some(p) => format!("Copy the songs into {} from:", cut(&p.name, 40)),
+            None => "Choose one. You get a copy to change as you like; the first one stays as it is.".into(),
+        }), Row::Blank, Row::Head("ON THIS PC".into(), String::new())];
+        let n = o.len();
+        for (i, f) in self.shelves.iter().enumerate().filter(|(_, f)| f.service.is_none() && f.reusable() && to.is_none_or(|p| f.id != ListId::Own(p.id))) {
+            let songs = match f.id {
+                ListId::Own(id) => self.own.get(id).map_or(0, |p| p.tracks.len()),
+                _ => self.library.saved.len(),
+            };
+            if songs > 0 {
+                o.push(Row::Do(Job::Reuse(i), format!("{}   {}", f.name, count(songs, "song")), None));
+            }
+        }
+        if o.len() == n {
+            o.push(Row::Note("  None with songs in it yet.".into()));
+        }
+        let mut theirs = self.account_lists();
+        o.extend([Row::Blank, Row::Head("IN YOUR ACCOUNTS".into(), String::new())]);
+        if theirs.is_empty() {
+            o.push(Row::Note("  Press i to sign in to YouTube or Spotify, and your playlists there are here too.".into()));
+        }
+        o.append(&mut theirs);
+        o
+    }
+
+    /// The song that plays and everything after it.
+    fn in_queue(&self) -> Vec<Track> {
+        let q = &self.queue;
+        q.playing().into_iter().chain(q.added.iter().map(|e| &e.track)).chain(q.upcoming().map(|u| u.1)).take(crate::playlist::MAX_SONGS).cloned().collect()
+    }
+
+    /// Copy the songs of a playlist into one made here.
+    fn reuse(&mut self, i: usize) {
+        let Some((id, name)) = self.shelves.get(i).map(|f| (f.id.clone(), f.name.clone())) else { return };
+        let (to, more) = (if self.mode == Mode::Reuse { self.copy_to } else { None }, std::mem::take(&mut self.adding));
+        self.close_overlay();
+        let c = Copying { id: id.clone(), name, to, more };
+        if let Some(tracks) = self.kept_list(&id) {
+            return self.copied(c, tracks);
+        }
+        self.say(format!("Getting the songs of {}...", cut(&c.name, 40)));
+        self.copying.push(c);
+        self.cmds.push(Cmd::Load(id));
+    }
+
+    fn copied(&mut self, c: Copying, mut tracks: Vec<Track>) {
+        tracks.extend(c.more);
+        match c.to {
+            Some(id) => self.put_into(id, tracks),
+            None => self.make(&c.name, &tracks, 0),
+        }
+    }
+
+    /// A new playlist with these songs. It opens, unless somebody is typing.
+    fn make(&mut self, name: &str, tracks: &[Track], missing: usize) {
+        let id = self.own.create(name);
+        self.own.add_all(id, tracks);
+        let (name, n) = self.own.get(id).map(|p| (cut(&p.name, 40), p.tracks.len())).unwrap_or_default();
+        self.own_changed();
+        if self.typing == Typing::No {
+            self.open_own(id);
+        }
+        self.say(if missing == 0 { format!("{} in {name}.", count(n, "song")) } else { format!("{} in {name}. {} could not be found.", count(n, "song"), count(missing, "song")) });
     }
 
     /// The playlist made here that is open.
@@ -1213,6 +1441,9 @@ impl App {
         let mut o = vec![Row::Blank, Row::Note(format!("{}: {} from Spotify, {} from YouTube, {} on this PC", cut(&self.list.name, 40), n(Service::Spotify), n(Service::YouTube), n(Service::Local)))];
         if self.shelves[self.open].guest {
             o.extend([Row::Blank, Row::Do(Job::KeepList, "Keep it in my playlists".into(), None)]);
+        }
+        if !self.list.tracks.is_empty() {
+            o.extend([Row::Blank, Row::Head("USE IT AGAIN".into(), String::new()), Row::Do(Job::CopyList, "Make my own copy, to change as I like".into(), None), Row::Do(Job::PutAll, "Put all its songs into another playlist".into(), None)]);
         }
         if let Some(w) = &self.work {
             o.extend([Row::Warn(w.clone()), Row::Do(Job::StopWork, "Stop this".into(), None)]);
@@ -1274,7 +1505,7 @@ impl App {
         } else {
             o.push(Row::Do(Job::SpotifyIn, "Sign in to Spotify".into(), None));
         }
-        o.extend([Row::Note(if matches!(self.accounts[0], Account::Busy) { "Finish in the browser page that opened. If it shows your account, just press Agree." } else { "Signing in needs Premium and opens your browser once." }.into()), Row::Note("Without Premium, Spotify songs play from YouTube: paste a link, or import a playlist.".into()), Row::Blank, Row::Account(Some(Service::YouTube), "YouTube".into(), state(Service::YouTube))]);
+        o.extend([Row::Note(if matches!(self.accounts[0], Account::Busy) { "Finish in the browser page that opened. If it shows your account, just press Agree." } else { "Signing in needs Premium: Spotify plays its own sound in other programs only with that." }.into()), Row::Note("Without it, your Spotify songs play from YouTube: paste a link, or import your playlists from a file.".into()), Row::Blank, Row::Account(Some(Service::YouTube), "YouTube".into(), state(Service::YouTube))]);
         if let Account::Failed(e) = &self.accounts[1] {
             o.push(Row::Warn(e.clone()));
         }
@@ -1425,6 +1656,7 @@ impl App {
             Row::Song(t, f) => Same::Song(t.service, t.id.clone(), match f { From::Recent(_) => 1, From::Most(_) => 2, From::Shelf(..) => 3, _ => 0 }),
             Row::Do(j, ..) => Same::Job(*j),
             Row::Shelf(n) => Same::Shelf(self.shelves[*n].id.key()),
+            Row::Fold(g) => Same::Fold(*g),
             _ => Same::Other(i),
         }
     }
@@ -1461,8 +1693,22 @@ impl App {
     }
 
     fn launch(&mut self, pick: Option<Pick>, track: Track, at: f64, auto: bool) {
+        // Somebody chose another song while one is heard: that one fades out.
+        if !auto {
+            self.fade_over();
+            self.start_all = None;
+        }
+        self.whole = None;
         self.pending = Some(Pending { track: track.clone(), pick, at, hold: false, since: self.t, auto });
         self.cmds.push(Cmd::Start(track, at));
+    }
+
+    /// The song that is heard fades out when the next one starts.
+    fn fade_over(&mut self) {
+        if let (true, false, false, Some(now)) = (self.loaded, self.paused, self.over, self.now()) {
+            let left = if now.secs > 0 { (now.secs as f64 - self.at).max(0.0) } else { f64::MAX };
+            self.cmds.push(Cmd::Fade((self.set.switch as f64).min(left) as f32));
+        }
     }
 
     pub(super) fn play(&mut self, pick: Pick) {
@@ -1549,6 +1795,8 @@ impl App {
         if let Some(p) = &mut self.pending {
             p.hold = !p.hold;
             let (hold, t) = (p.hold, cut(&p.track.title, 30));
+            // A song that starts paused leaves nothing behind that would be heard later.
+            if hold { self.cmds.push(Cmd::Fade(0.0)) } else { self.fade_over() }
             return self.say(if hold { format!("{t} will start paused.") } else { format!("{t} will play when it is ready.") });
         }
         let Some(now) = self.now().cloned() else { return self.say("Choose a song first. Press / to search.") };
@@ -1620,6 +1868,11 @@ impl App {
                 self.own.restore(at, p);
                 self.own_changed();
                 self.say("The playlist is back.");
+            }
+            Some(Step::Put(id, songs)) => {
+                self.own.take_out(id, &songs);
+                self.own_changed();
+                self.say(format!("Took {} out again.", count(songs.len(), "song")));
             }
             Some(Step::Song(id, at, t)) => match self.own.all.iter_mut().find(|p| p.id == id) {
                 Some(p) => {
@@ -1736,7 +1989,7 @@ impl App {
         }
         // A side that is folded away opens when it is wanted.
         if self.shut(p) {
-            self.set.folded[p / 2] = false;
+            self.held(1, |a| a.set.folded[p / 2] = false);
             self.cmds.push(Cmd::Save);
         }
         self.focus = p;
@@ -1799,7 +2052,7 @@ impl App {
 
     fn close_overlay(&mut self) {
         if self.mode == Mode::AddTo {
-            self.adding = None;
+            self.adding.clear();
         }
         self.untry();
         self.turn();
@@ -1904,6 +2157,7 @@ impl App {
         self.place = None;
         self.open = i;
         self.load_error = None;
+        self.start_all = None;
         let (id, name) = (self.shelves[i].id.clone(), self.shelves[i].name.clone());
         let kept = self.kept_list(&id);
         let playing = self.queue.context.as_ref().map(|c| c.list.clone()).filter(|l| l.from == id.key() && !l.tracks.is_empty() && id != ListId::Saved);
@@ -1944,7 +2198,7 @@ impl App {
 
     /// Rebuild the library: saved songs, then each service's playlists.
     fn shelve(&mut self, s: Service, lists: Vec<(ListId, String)>) {
-        self.held(1, |a| a.shelve_now(s, lists));
+        self.held(0, |a| a.held(1, |a| a.shelve_now(s, lists)));
     }
 
     fn shelve_now(&mut self, s: Service, lists: Vec<(ListId, String)>) {
@@ -1984,6 +2238,7 @@ impl App {
         });
         self.text.clear();
         self.open_list(i);
+        self.fix(0);
     }
 
     fn find_playing(&mut self) {
@@ -2024,6 +2279,7 @@ impl App {
         enum Do {
             Song(Track, From),
             Shelf(usize),
+            Fold(usize),
             Job(Job),
             Theme(usize),
             Vis(usize),
@@ -2038,6 +2294,7 @@ impl App {
         let what = match self.rows(p).get(self.sel[p]) {
             Some(Row::Song(t, f)) => Do::Song((*t).clone(), *f),
             Some(Row::Shelf(i)) => Do::Shelf(*i),
+            Some(Row::Fold(g)) => Do::Fold(*g),
             Some(Row::Do(j, ..)) => Do::Job(*j),
             Some(Row::Theme(i)) => Do::Theme(*i),
             Some(Row::Vis(i)) => Do::Vis(*i),
@@ -2067,6 +2324,7 @@ impl App {
                 self.open_list(i);
                 self.go(1);
             }
+            Do::Fold(g) => self.toggle_group(g),
             Do::Theme(i) => {
                 self.set.theme = THEMES[i].name.into();
                 self.close_overlay();
@@ -2154,6 +2412,10 @@ impl App {
 
     /// Take the playlists made here into the library again after a change.
     pub fn show_own(&mut self) {
+        self.held(0, |a| a.show_own_now());
+    }
+
+    fn show_own_now(&mut self) {
         let open = self.shelves.get(self.open).map(|f| f.id.clone());
         self.shelves.retain(|f| !matches!(f.id, ListId::Own(_)));
         let own: Vec<Shelf> = self.own.all.iter().map(|p| Shelf { id: ListId::Own(p.id), name: p.name.clone(), service: None, guest: false }).collect();
@@ -2185,11 +2447,21 @@ impl App {
         }
     }
 
-    fn put_into(&mut self, id: u64, t: Track) {
+    fn put_into(&mut self, id: u64, tracks: Vec<Track>) {
         let Some(name) = self.own.get(id).map(|p| p.name.clone()) else { return };
-        let new = self.own.add(id, &t);
+        let all = tracks.len();
+        let new = self.own.add_all(id, &tracks);
         self.own_changed();
-        self.say(if new { format!("Put {} into {name}.", cut(&t.title, 40)) } else { format!("{} is already in {name}.", cut(&t.title, 40)) });
+        let (n, title) = (new.len(), tracks.first().map(|t| cut(&t.title, 40)).unwrap_or_default());
+        self.say(match (all, n) {
+            (1, 1) => format!("Put {title} into {name}."),
+            (1, _) => format!("{title} is already in {name}."),
+            (_, 0) => format!("All of them are already in {name}."),
+            _ => format!("Put {} into {name}. Press u to undo.", count(n, "song")),
+        });
+        if n > 0 {
+            self.undo.push(Step::Put(id, new));
+        }
     }
 
     /// The line at the top was filled in.
@@ -2204,13 +2476,14 @@ impl App {
             }
             Ask::NewList => {
                 let id = self.own.create(&text);
-                if let Some(t) = self.adding.take() {
+                let songs = std::mem::take(&mut self.adding);
+                if !songs.is_empty() {
                     self.close_overlay();
-                    self.put_into(id, t);
+                    self.put_into(id, songs);
                 } else {
                     self.own_changed();
                     self.open_own(id);
-                    self.say("The playlist is ready. Press o on any song to put it in.");
+                    self.say("The playlist is ready. Now fill it with songs.");
                 }
             }
             Ask::Rename => {
@@ -2241,15 +2514,45 @@ impl App {
     }
 
     fn job(&mut self, j: Job) {
+        self.held(0, |a| a.job_now(j));
+    }
+
+    fn job_now(&mut self, j: Job) {
         match j {
             Job::NewList => self.ask(Ask::NewList),
             Job::ImportList => self.ask(Ask::Import),
             Job::Into(id) => {
-                let t = self.adding.take();
+                let songs = std::mem::take(&mut self.adding);
                 self.close_overlay();
-                if let Some(t) = t {
-                    self.put_into(id, t);
+                if !songs.is_empty() {
+                    self.put_into(id, songs);
                 }
+            }
+            Job::FromQueue => {
+                let songs = self.in_queue();
+                if songs.is_empty() {
+                    return self.say("Up next is empty. Play or add a song first.");
+                }
+                let name = self.queue.context.as_ref().map_or("Up next".into(), |c| c.list.name.clone());
+                self.make(&name, &songs, 0);
+            }
+            Job::ReuseFor(to) => {
+                self.copy_to = to;
+                self.overlay(Mode::Reuse);
+            }
+            Job::Reuse(i) => self.reuse(i),
+            Job::SignIn(_) if self.mode == Mode::Accounts => self.go(1),
+            Job::SignIn(_) => self.overlay(Mode::Accounts),
+            Job::CopyList => {
+                let p = self.as_playlist();
+                self.close_overlay();
+                self.make(&p.name, &p.tracks, 0);
+            }
+            Job::PutAll => {
+                let songs = self.list.tracks.clone();
+                self.close_all();
+                self.adding = songs;
+                self.overlay(Mode::AddTo);
             }
             Job::Rename => {
                 let name = self.own_open().map(|p| p.name.clone()).unwrap_or_default();
@@ -2580,7 +2883,19 @@ impl App {
             Some(Row::Eq(r)) if in_eq => Some(*r),
             _ => None,
         };
+        // On the left, the arrows fold a group of playlists in and out.
+        if let (0, Key::Left | Key::Right, Some(&Row::Fold(g))) = (p, k, self.rows(0).get(self.sel[0])) {
+            if self.set.closed[g] == (k == Key::Right) {
+                return self.toggle_group(g);
+            }
+        }
         match k {
+            Key::Ctrl('e') => self.open_search(),
+            Key::Char('P') => match self.rows(p).get(self.sel[p]) {
+                Some(&Row::Shelf(n)) => self.play_shelf(n),
+                _ if self.mode == Mode::List => self.play_open(),
+                _ => self.say("Select a playlist first."),
+            },
             Key::Up | Key::Char('k') => self.step(p, -1),
             Key::Down | Key::Char('j') => self.step(p, 1),
             Key::Left | Key::Char('h') => match eq_row() {
@@ -2648,7 +2963,7 @@ impl App {
             Key::Char('O') => self.overlay(Mode::Manage),
             Key::Char('o') => match self.song() {
                 Some((t, _)) => {
-                    self.adding = Some(t);
+                    self.adding = vec![t];
                     self.overlay(Mode::AddTo);
                 }
                 None => self.say("Select a song first."),
@@ -2862,7 +3177,10 @@ impl App {
                         Some((t, _)) => self.add(&t, false),
                         None => {}
                     },
-                    Act::Start(..) => self.activate(p),
+                    Act::Start(..) => match self.rows(p).get(i) {
+                        Some(&Row::Shelf(n)) if p == 0 => self.play_shelf(n),
+                        _ => self.activate(p),
+                    },
                     _ => {
                         let one = !matches!(self.rows(p).get(i), Some(Row::Song(..) | Row::Eq(_) | Row::Save(_) | Row::Sur(SurRow::Map | SurRow::Spot | SurRow::Motion | SurRow::Amount | SurRow::Turn | SurRow::Distance | SurRow::Echo | SurRow::Tone | SurRow::Bass)));
                         if one || (again && self.song().is_some()) {
@@ -2924,6 +3242,10 @@ impl App {
     // ---- news from the rest of the program ----
 
     pub fn hear(&mut self, e: Event) {
+        self.held(0, |a| a.hear_now(e));
+    }
+
+    fn hear_now(&mut self, e: Event) {
         match e {
             Event::Started(t) => {
                 let Some(p) = self.pending.take_if(|p| p.track == t) else { return };
@@ -2973,6 +3295,10 @@ impl App {
                 };
                 self.misses += 1;
                 let title = cut(&t.title, 30);
+                if let Some(l) = self.whole.take().filter(|_| gone && self.misses < 4) {
+                    self.play_all(l);
+                    return self.warn(format!("Skipped {title}. {why}"));
+                }
                 // Carry on past a broken song, but not for ever.
                 if p.auto && gone && self.misses < 4 {
                     self.advance_song(true);
@@ -3051,6 +3377,15 @@ impl App {
                 }
             }
             Event::Loaded(id, r) => {
+                let (mine, others) = std::mem::take(&mut self.copying).into_iter().partition(|c| c.id == id);
+                self.copying = others;
+                for c in Vec::from(mine) {
+                    match &r {
+                        Ok(l) if l.tracks.is_empty() => self.say(format!("{} has no songs.", cut(&c.name, 40))),
+                        Ok(l) => self.copied(c, l.tracks.clone()),
+                        Err(e) => self.warn(e.clone()),
+                    }
+                }
                 if self.loading.as_ref() != Some(&id) {
                     return;
                 }
@@ -3085,7 +3420,11 @@ impl App {
                     self.top();
                     self.turn();
                 }
+                self.fix(0);
                 self.fix(1);
+                if self.start_all.take_if(|s| *s == id).is_some() && self.load_error.is_none() {
+                    self.play_open();
+                }
             }
             Event::Shelves(s, r) => match r {
                 Ok(l) => self.shelve(s, l),
@@ -3120,17 +3459,7 @@ impl App {
             Event::Work(w) => self.held(1, |a| a.work = w),
             Event::NewList(name, tracks, missing) => {
                 self.work = None;
-                let n = tracks.len();
-                let id = self.own.create(&name);
-                tracks.iter().for_each(|t| {
-                    self.own.add(id, t);
-                });
-                self.own_changed();
-                // Never take the line away from somebody who is typing.
-                if self.typing == Typing::No {
-                    self.open_own(id);
-                }
-                self.say(if missing == 0 { format!("{} in {}.", count(n, "song"), cut(&name, 40)) } else { format!("{} in {}. {} could not be found.", count(n, "song"), cut(&name, 40), count(missing, "song")) });
+                self.make(&name, &tracks, missing);
             }
             Event::LinkEnded(s) => {
                 self.linked[slot(s)] = false;
@@ -3404,7 +3733,7 @@ impl App {
 
     pub fn resize(&mut self, w: usize, h: usize) {
         if (w, h) != (self.w, self.h) {
-            (self.w, self.h) = (w, h);
+            self.held(0, |a| (a.w, a.h) = (w, h));
             if !self.small() {
                 (0..3).for_each(|p| self.fix(p));
                 (0..3).for_each(|p| self.glide[p] = self.off[p] as f32);
@@ -3415,7 +3744,7 @@ impl App {
 
 const HELP_A: &[(&str, &str)] = &[
     ("FIND", ""),
-    ("/", "search everything"),
+    ("/  ctrl+E", "search everything"),
     ("ctrl+V", "paste a song or playlist link"),
     ("enter", "play the selected song"),
     ("w", "go to the playing song"),
@@ -3446,8 +3775,9 @@ const HELP_B: &[(&str, &str)] = &[
     ("f", "keep in Saved songs, or let go"),
     ("", ""),
     ("PLAYLISTS", ""),
+    ("P", "play a playlist from the start"),
     ("o", "put the song into a playlist"),
-    ("O", "export, carry over, rename, delete"),
+    ("O", "copy, export, rename, delete"),
     ("M", "a mix from a YouTube song"),
     ("d", "save the song to this PC"),
     ("", ""),

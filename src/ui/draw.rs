@@ -220,6 +220,7 @@ impl Draw<'_> {
             Mode::Equalizer => "Equalizer",
             Mode::Surround => "Surround sound",
             Mode::AddTo => "Add to a playlist",
+            Mode::Reuse => "Copy a playlist",
             Mode::Manage => "This playlist",
             Mode::Link(_) => "Link an account",
             Mode::Visualizers => "Visualizers",
@@ -450,13 +451,19 @@ impl Draw<'_> {
         if !map && (sel || tint || trail > 0.0) {
             self.s.fill(x, y, w, ' ', ink(Fg));
         }
-        if sel {
-            if self.s.pics {
+        // A playlist on the left has its own play sign, always there for the mouse.
+        let plays = p == 0 && matches!(r, Row::Shelf(_));
+        if plays {
+            self.icon(x + 4, y, Icon::Play, "\u{25b6}", ink(if sel { Fg } else { Dim }));
+            self.s.hit(x + 3, y, 4, Act::Start(p, i));
+        } else if sel {
+            if self.s.pics && !matches!(r, Row::Fold(_)) {
                 self.s.pic(x + 1, y, 2, 1, Pic::Icon(Icon::Play), ink(Fg));
             }
             self.s.hit(x, y, 4, Act::Start(p, i));
         }
-        let from = x + 4;
+        // On the left, playlists stand a step in under their group.
+        let from = x + if p == 0 && matches!(r, Row::Shelf(_) | Row::Do(super::app::Job::NewList | super::app::Job::SignIn(_), ..)) { 7 } else { 4 };
         let end = x + w - 1;
         let room = end.saturating_sub(from);
         match r {
@@ -517,6 +524,29 @@ impl Draw<'_> {
                 self.s.text(from, y, room.saturating_sub(3), &f.name, if open && !sel { ink(Fg).bold() } else { ink(if open { Fg } else { Dim }) });
                 if playing {
                     self.icon(end - 2, y, Icon::Note, "on", ink(H3));
+                }
+            }
+            Row::Fold(g) => {
+                let open = !a.set.closed[*g];
+                if self.s.pics {
+                    self.s.pic(x + 1, y, 2, 1, Pic::Icon(if open { Icon::Down } else { Icon::Right }), ink(Accent));
+                } else {
+                    self.s.text(x + 1, y, 1, if open { "▾" } else { "▸" }, ink(Accent));
+                }
+                let name = match [None, Some(Service::Spotify), Some(Service::YouTube)][*g] {
+                    Some(s) => {
+                        self.logo(from, y, s, bg);
+                        s.name()
+                    }
+                    None => {
+                        self.icon(from, y, Icon::Note, "", ink(Accent));
+                        "On this PC"
+                    }
+                };
+                self.s.text(from + 3, y, room.saturating_sub(8), name, ink(Fg).bold());
+                let n = a.group(*g).count();
+                if n > 0 {
+                    self.s.right(end, y, &n.to_string(), ink(Dim));
                 }
             }
             Row::Do(_, t, s) => {
@@ -1147,6 +1177,8 @@ impl Draw<'_> {
             vec![("enter", "play", Some(Enter), true), ("up/down", "choose", None, true), ("ctrl+U", "clear", Some(Ctrl('u')), !a.text.is_empty()), esc]
         } else {
             match (a.focus, a.mode) {
+                (0, _) if matches!(r, Some(Row::Shelf(_))) => vec![("enter", "open", Some(Enter), true), ("P", "play all", Some(Char('P')), true), tab],
+                (0, _) if matches!(r, Some(Row::Fold(_))) => vec![("enter", "fold or unfold", Some(Enter), true), tab],
                 (0, _) => vec![("enter", "play", Some(Enter), song), ("x", "remove", Some(Char('x')), mine), ("J/K or drag", "move", None, mine && a.queue.added.len() > 1), tab],
                 (2, _) => vec![("up/down", "scroll", None, true), ("L", "larger", Some(Char('L')), true), ("click a line", "go there", None, a.lit().is_some()), tab],
                 (_, Mode::Lyrics) => vec![("up/down", "scroll", None, true), ("click a line", "go there", None, a.lit().is_some()), esc],
@@ -1162,9 +1194,9 @@ impl Draw<'_> {
                 (_, Mode::Help) => vec![("up/down", "scroll", None, true), esc],
                 (_, Mode::Equalizer) => vec![("left/right", "change", None, true), ("enter", "back to normal", Some(Enter), true), ("up/down", "next line", None, true), esc],
                 (_, Mode::Surround) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("drag", "place a sound", None, true), esc],
-                (_, Mode::AddTo | Mode::Manage | Mode::Link(_)) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
+                (_, Mode::AddTo | Mode::Reuse | Mode::Manage | Mode::Link(_)) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
                 (_, Mode::Accounts) => vec![("enter", "choose", Some(Enter), true), esc],
-                (_, m) => vec![("enter", "play", Some(Enter), song), ("a", "add", Some(Char('a')), song), ("A", "play next", Some(Char('A')), song), ("f", "keep", Some(Char('f')), song), ("d", "save", Some(Char('d')), song), ("o", "to playlist", Some(Char('o')), song), ("O", "manage", Some(Char('O')), m == Mode::List), if m == Mode::Search { esc } else { tab }],
+                (_, m) => vec![("enter", "play", Some(Enter), song), ("a", "add", Some(Char('a')), song), ("A", "play next", Some(Char('A')), song), ("f", "keep", Some(Char('f')), song), ("d", "save", Some(Char('d')), song), ("o", "to playlist", Some(Char('o')), song), ("O", "copy, export", Some(Char('O')), m == Mode::List), if m == Mode::Search { esc } else { tab }],
             }
         };
         let end = if a.typing == Typing::No {

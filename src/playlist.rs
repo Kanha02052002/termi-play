@@ -81,6 +81,22 @@ impl Playlists {
         true
     }
 
+    /// The same for many songs at once. Returns those that weren't in it yet.
+    pub fn add_all(&mut self, id: u64, songs: &[Track]) -> Vec<Track> {
+        let Some(p) = self.get_mut(id) else { return Vec::new() };
+        let mut has: std::collections::HashSet<(&str, std::sync::Arc<str>)> = p.tracks.iter().map(|t| (t.service.name(), t.id.clone())).collect();
+        let new: Vec<Track> = songs.iter().filter(|t| has.insert((t.service.name(), t.id.clone()))).cloned().collect();
+        p.tracks.extend(new.iter().cloned());
+        new
+    }
+
+    /// Take these songs out again, for undo.
+    pub fn take_out(&mut self, id: u64, songs: &[Track]) {
+        if let Some(p) = self.get_mut(id) {
+            p.tracks.retain(|t| !songs.contains(t));
+        }
+    }
+
     pub fn drop_song(&mut self, id: u64, at: usize) -> Option<Track> {
         let p = self.get_mut(id)?;
         (at < p.tracks.len()).then(|| p.tracks.remove(at))

@@ -175,6 +175,8 @@ type Key = (Pic, u8, u8, u8, Option<Rgb>, Rgb);
 pub struct Pictures {
     /// Size of one cell in dots.
     pub cell: (usize, usize),
+    /// How much taller than wide the terminal shows a dot. Square pictures are drawn flatter by as much.
+    tall: f32,
     covers: Vec<Cover>,
     last: u32,
     ready: HashMap<Key, Rc<str>>,
@@ -183,7 +185,7 @@ pub struct Pictures {
 
 impl Pictures {
     pub fn new(cell: (usize, usize)) -> Pictures {
-        Pictures { cell, covers: Vec::new(), last: 0, ready: HashMap::new(), held: 0 }
+        Pictures { cell, tall: 1.0, covers: Vec::new(), last: 0, ready: HashMap::new(), held: 0 }
     }
 
     /// Keep a cover. Returns its number.
@@ -197,6 +199,18 @@ impl Pictures {
     }
 
     /// Add one row of a picture to `o`.
+    /// The size of a cell on the screen. Windows Terminal says 10 x 20 whatever it is, and stretches pictures to fit.
+    pub fn real(&mut self, cell: Option<(f32, f32)>) {
+        let tall = cell.map_or(1.0, |(w, h)| (h / self.cell.1 as f32) / (w / self.cell.0 as f32));
+        // Anything else was measured wrong, as in a window that is split.
+        let tall = if (0.9..1.2).contains(&tall) { tall } else { 1.0 };
+        if (tall - self.tall).abs() > 0.005 {
+            self.tall = tall;
+            self.ready.clear();
+            self.held = 0;
+        }
+    }
+
     pub fn row(&mut self, o: &mut String, p: Pic, w: usize, rows: usize, row: usize, pen: Pen) {
         let Some(bg) = pen.bg else { return };
         let key: Key = (p, w as u8, rows as u8, row as u8, if matches!(p, Pic::Icon(_) | Pic::Line(..) | Pic::Wedge(..)) { pen.fg } else { None }, bg);
@@ -219,16 +233,17 @@ impl Pictures {
     }
 
     fn draw(&self, p: Pic, w: usize, full: usize, y0: usize, h: usize, fg: Rgb, bg: Rgb) -> String {
-        let side = w.min(full);
-        let (left, top) = ((w - side) / 2, (full - side) / 2);
+        let side = w.min((full as f32 * self.tall).round() as usize);
+        let high = ((side as f32 / self.tall).round() as usize).clamp(1, full);
+        let (left, top) = ((w - side) / 2, (full - high) / 2);
         let mut dots: Vec<Option<[f32; 3]>> = vec![None; w * h];
         if let Pic::Cover(id, old, k) = p {
-            let at = |id: u32| self.covers.iter().find(|c| c.id == id).map(|c| resize(&c.dots, c.side, side));
+            let at = |id: u32| self.covers.iter().find(|c| c.id == id).map(|c| resize(&c.dots, c.side, side, high));
             let Some(new) = at(id) else { return String::new() };
             let k = k as f32 / 24.0;
             let before = if k < 1.0 && old > 0 { at(old) } else { None };
             for y in 0..h {
-                let Some(q) = (y + y0).checked_sub(top).filter(|q| *q < side) else { continue };
+                let Some(q) = (y + y0).checked_sub(top).filter(|q| *q < high) else { continue };
                 for x in 0..side {
                     let i = (q * side + x) * 3;
                     dots[y * w + x + left] = Some([0, 1, 2].map(|m| new[i + m] * k + before.as_ref().map_or(bg[m] as f32, |b| b[i + m]) * (1.0 - k)));
@@ -272,7 +287,7 @@ impl Pictures {
                 let (mut c, mut hit) = ([0f32; 3], false);
                 for s in 0..N * N {
                     let u = (x as f32 + ((s % N) as f32 + 0.5) / N as f32 - left as f32) / side as f32;
-                    let v = ((y + y0) as f32 + ((s / N) as f32 + 0.5) / N as f32 - top as f32) / side as f32;
+                    let v = ((y + y0) as f32 + ((s / N) as f32 + 0.5) / N as f32 - top as f32) / high as f32;
                     let d = match p {
                         Pic::Icon(i) => icon(i, u, v).then_some(fg),
                         _ => logo(p, u, v),
@@ -312,7 +327,11 @@ struct Shrink {
 
 impl Shrink {
     fn new(w: usize, h: usize) -> Option<Shrink> {
-        let side = w.min(h);
+        Shrink::of(w, h, w.min(h))
+    }
+
+    /// The square in the middle with this side.
+    fn of(w: usize, h: usize, side: usize) -> Option<Shrink> {
         let to = side.min(SIDE);
         if side == 0 {
             return None;
@@ -351,7 +370,13 @@ fn jpeg(b: &[u8]) -> Option<Small> {
     let mut d = JpegDecoder::new_with_options(ZCursor::new(b), o);
     let p = d.decode().ok()?;
     let (w, h) = d.dimensions()?;
-    let mut s = Shrink::new(w, h).filter(|_| p.len() >= w * h * 3)?;
+    if p.len() < w * h * 3 {
+        return None;
+    }
+    // YouTube's 4:3 pictures are often wide ones between two black bars.
+    let dark = |y: usize| p[y * w * 3..][..w * 3].iter().all(|v| *v < 40);
+    let bars = w * 3 == h * 4 && [h / 50, h / 12, h - 1 - h / 12, h - 1 - h / 50].into_iter().all(dark);
+    let mut s = Shrink::of(w, h, if bars { w * 9 / 16 } else { w.min(h) })?;
     for y in 0..h {
         s.row(y, |x| p[(y * w + x) * 3..][..3].try_into().unwrap());
     }
@@ -386,10 +411,10 @@ fn png(b: &[u8]) -> Option<Small> {
     Some(s.done())
 }
 
-fn resize(dots: &[u8], from: usize, to: usize) -> Vec<f32> {
-    let mut o = Vec::with_capacity(to * to * 3);
-    for y in 0..to {
-        let (y0, y1) = (y * from / to, ((y + 1) * from / to).max(y * from / to + 1));
+fn resize(dots: &[u8], from: usize, to: usize, high: usize) -> Vec<f32> {
+    let mut o = Vec::with_capacity(to * high * 3);
+    for y in 0..high {
+        let (y0, y1) = (y * from / high, ((y + 1) * from / high).max(y * from / high + 1));
         for x in 0..to {
             let (x0, x1) = (x * from / to, ((x + 1) * from / to).max(x * from / to + 1));
             for m in 0..3 {
@@ -492,5 +517,40 @@ mod cover_tests {
         assert_eq!(&read(&made(3, 5, png::ColorType::Grayscale, |_, _| vec![70])).unwrap().0[..3], [70, 70, 70]);
         assert_eq!(&read(&made(9, 9, png::ColorType::Rgba, |_, _| vec![0, 0, 0, 0])).unwrap().0[..3], [255, 255, 255]);
         assert!(read(&b[..300]).is_none() && read(b"\x89PNG").is_none() && read(b"").is_none());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cover_is_square_on_the_screen() {
+        // Windows Terminal says 10 x 20, and shows 9 x 19.
+        let mut p = Pictures::new((10, 20));
+        p.covers.push(Cover { id: 1, dots: vec![200; 8 * 8 * 3], side: 8 });
+        let lines = |p: &Pictures| (0..3).map(|r| p.draw(Pic::Cover(1, 0, 24), 60, 60, r * 20, 20, [255; 3], [0; 3])).collect::<Vec<_>>();
+        let plain = lines(&p);
+        p.real(Some((9.0, 19.0)));
+        assert!((p.tall - 19.0 / 20.0 / 0.9).abs() < 0.001);
+        // 60 dots wide are 54 on the screen, and so are 57 dots of height.
+        let side = (60.0 / p.tall).round();
+        assert!((side * 0.95 - 54.0).abs() < 1.0);
+        assert_ne!(lines(&p), plain);
+        // A size that can't be right changes nothing.
+        p.real(Some((3.0, 40.0)));
+        assert_eq!(p.tall, 1.0);
+        assert_eq!(lines(&p), plain);
+    }
+
+    #[test]
+    fn black_bars_are_cut_off() {
+        // 480 x 360 with a bright picture of 480 x 270 in the middle.
+        let mut s = Shrink::of(480, 360, 270).unwrap();
+        (0..360).for_each(|y| s.row(y, |_| if (45..315).contains(&y) { [200; 3] } else { [0; 3] }));
+        assert!(s.done().0.iter().all(|v| *v == 200));
+        let mut s = Shrink::new(300, 200).unwrap();
+        (0..200).for_each(|y| s.row(y, |_| [90; 3]));
+        assert!(s.done().0.iter().all(|v| *v == 90));
     }
 }

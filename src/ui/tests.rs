@@ -5,10 +5,11 @@ use super::pic::{Pic, Pictures};
 use super::vis::{self, BANDS};
 use crate::explore;
 use crate::lyrics::{Line, Lyrics};
+use crate::queue::Repeat;
 use crate::save::State;
 use crate::skip::Part;
 use crate::model::{List, Service, Track};
-use crate::store::{Library, Settings};
+use crate::store::{Library, Session, Settings};
 use std::sync::Arc;
 
 const SIZES: [(usize, usize); 7] = [(64, 18), (84, 24), (100, 28), (120, 30), (160, 42), (209, 52), (70, 50)];
@@ -126,7 +127,7 @@ fn nothing_breaks_or_moves_over_many_actions() {
 }
 
 fn many_actions(pics: bool, w: usize, h: usize) {
-    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungG/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}R";
+    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGP/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}R";
     let mut a = app();
     let id = a.own.create("Road trip 夜");
     (0..9).for_each(|i| assert!(a.own.add(id, &t(if i % 2 == 0 { Service::Spotify } else { Service::YouTube }, i))));
@@ -175,7 +176,7 @@ fn many_actions(pics: bool, w: usize, h: usize) {
             assert_eq!(fixed(&s), home, "{w}x{h} step {step}");
         }
         for p in 0..2 {
-            assert!(a.rows(p).is_empty() || a.sel[p] < a.rows(p).len());
+            assert!(a.rows(p).is_empty() || a.sel[p] < a.rows(p).len(), "pane {p} {:?} sel {} of {} step {step} r {r} {w}x{h} {:?} {}", a.mode, a.sel[p], a.rows(p).len(), LETTERS[r / 10 % LETTERS.len()] as char, r % 10);
         }
     }
 }
@@ -665,6 +666,251 @@ fn with_list() -> (App, u64) {
     answer(&mut a);
     assert_eq!(a.list.tracks.len(), 3);
     (a, id)
+}
+
+#[test]
+fn a_playlist_in_an_account_is_used_again() {
+    let mut a = app();
+    a.resize(160, 42);
+    let mix = ListId::YouTube("PLx".into());
+    a.show_page(Page::Playlists);
+    choose(&mut a, "From a playlist I already have");
+    a.key(Key::Enter);
+    assert_eq!(a.mode, Mode::Reuse);
+    a.cmds.clear();
+    choose(&mut a, "Mix");
+    a.key(Key::Enter);
+    assert!(a.cmds.contains(&Cmd::Load(mix.clone())));
+    // The songs come; a copy of them is made and opened, and the first one stays.
+    let songs: Vec<Track> = (0..3).map(|i| t(Service::YouTube, i)).collect();
+    let came = |n: usize| Event::Loaded(ListId::YouTube("PLx".into()), Ok(List { from: String::new(), name: "Mix".into(), tracks: songs[..n].to_vec() }));
+    a.hear(came(3));
+    assert_eq!((a.own.all.len(), &*a.own.all[0].name, a.own.all[0].tracks.len()), (1, "Mix", 3));
+    assert_eq!((a.mode, a.list.tracks.len()), (Mode::List, 3));
+    assert_eq!(a.library.playlists.len(), 1);
+    // The same answer again, for the list itself, makes no second copy.
+    a.hear(came(3));
+    assert_eq!(a.own.all.len(), 1);
+    // A song goes straight into a copy of it.
+    keys(&mut a, "go");
+    choose(&mut a, "Mix");
+    a.key(Key::Esc);
+    a.hear(Event::Loaded(mix, Err("no connection".into())));
+    assert_eq!(a.own.all.len(), 1);
+}
+
+#[test]
+fn all_songs_of_a_playlist_go_into_another_one() {
+    let (mut a, old) = with_list();
+    keys(&mut a, "O");
+    choose(&mut a, "Put all its songs into another playlist");
+    a.key(Key::Enter);
+    assert!(!a.rows(1).iter().any(|r| matches!(r, Row::Do(_, t, _) if t.starts_with("Old"))), "not into itself");
+    choose(&mut a, "New playlist");
+    a.key(Key::Enter);
+    keys(&mut a, "Second");
+    a.key(Key::Enter);
+    assert_eq!((a.own.all.len(), a.own.all[1].tracks.len()), (2, 3));
+    // An empty one offers to copy songs, and undo takes out only what came in.
+    let third = a.own.create("Third");
+    a.own.add(third, &t(Service::YouTube, 1));
+    a.show_own();
+    let i = a.shelves.iter().position(|f| f.name == "Third").unwrap();
+    open(&mut a, i);
+    a.own.take_out(third, &[t(Service::YouTube, 1)]);
+    a.show_own();
+    choose(&mut a, "Copy the songs of another playlist");
+    a.key(Key::Enter);
+    a.own.add(third, &t(Service::YouTube, 2));
+    choose(&mut a, "Old");
+    a.key(Key::Enter);
+    assert_eq!(a.own.get(third).unwrap().tracks.len(), 3);
+    keys(&mut a, "u");
+    assert_eq!(a.own.get(third).unwrap().tracks, [t(Service::YouTube, 2)]);
+    assert_eq!(a.own.get(old).unwrap().tracks.len(), 3);
+}
+
+/// The line of a row in the left pane.
+fn left(a: &App, f: impl Fn(&Row) -> bool) -> Option<usize> {
+    a.rows(0).iter().position(|r| f(r))
+}
+
+#[test]
+fn playlists_stand_under_the_queue_and_fold() {
+    let (mut a, _) = with_list();
+    let own = |r: &Row| matches!(r, Row::Fold(0));
+    let at = left(&a, own).unwrap();
+    // More songs in the queue don't push them around while there is room.
+    keys(&mut a, "aaa");
+    assert_eq!(left(&a, own), Some(at));
+    let names = |a: &App| a.rows(0).iter().filter_map(|r| if let Row::Shelf(n) = r { Some(a.shelves[*n].name.clone()) } else { None }).collect::<Vec<_>>();
+    assert!(["Saved songs", "Old", "Mix"].iter().all(|n| names(&a).iter().any(|m| m == n)), "{:?}", names(&a));
+    a.hear(Event::Shelves(Service::Spotify, Ok(vec![(ListId::Spotify("liked".into()), "Liked songs".into()), (ListId::Spotify("x".into()), "Road".into())])));
+    assert!(names(&a).contains(&"Liked songs".into()));
+    // Folding hides only its own group, is kept, and the selection stays on it.
+    a.click(Act::Focus(0), 0.0);
+    a.sel[0] = left(&a, |r| matches!(r, Row::Fold(1))).unwrap();
+    a.cmds.clear();
+    a.key(Key::Left);
+    assert!(!names(&a).contains(&"Liked songs".into()) && names(&a).contains(&"Mix".into()));
+    assert!(a.cmds.contains(&Cmd::Save) && a.set.closed == [false, true, false]);
+    assert!(matches!(a.rows(0)[a.sel[0]], Row::Fold(1)));
+    a.key(Key::Right);
+    assert!(names(&a).contains(&"Road".into()));
+}
+
+#[test]
+fn a_playlist_plays_from_the_left_in_order_and_starts_again() {
+    let (mut a, _) = with_list();
+    a.restore(Session::default());
+    a.click(Act::Focus(0), 0.0);
+    a.sel[0] = left(&a, |r| matches!(r, Row::Shelf(n) if *n == 1)).unwrap();
+    keys(&mut a, "P");
+    answer(&mut a);
+    let now = |a: &App| a.now().unwrap().id.to_string();
+    let first = now(&a);
+    keys(&mut a, "n");
+    answer(&mut a);
+    // A song that was added goes first, and then the playlist goes on.
+    let extra = t(Service::Spotify, 77);
+    a.queue.add(&extra, false);
+    a.hear(Event::Ended);
+    answer(&mut a);
+    assert_eq!(now(&a), &*extra.id);
+    a.hear(Event::Ended);
+    answer(&mut a);
+    assert_eq!(now(&a), &*t(Service::YouTube, 2).id);
+    a.hear(Event::Ended);
+    answer(&mut a);
+    assert_eq!(now(&a), first, "from the top again");
+    // Somebody who turned it off keeps it off.
+    while a.queue.repeat != Repeat::Off {
+        keys(&mut a, "r");
+    }
+    let s = a.session();
+    a.restore(s);
+    assert_eq!(a.queue.repeat, Repeat::Off);
+}
+
+#[test]
+fn a_playlist_in_an_account_plays_when_it_is_here() {
+    let mut a = app();
+    a.resize(160, 42);
+    a.click(Act::Focus(0), 0.0);
+    a.sel[0] = left(&a, |r| matches!(r, Row::Shelf(n) if a.shelves[*n].name == "Mix")).unwrap();
+    keys(&mut a, "P");
+    assert!(a.pending.is_none());
+    a.hear(Event::Loaded(ListId::YouTube("PLx".into()), Ok(List { from: String::new(), name: "Mix".into(), tracks: (0..3).map(|i| t(Service::YouTube, i)).collect() })));
+    assert_eq!(a.pending.as_ref().map(|p| p.track.clone()), Some(t(Service::YouTube, 0)));
+}
+
+#[test]
+fn a_song_is_dropped_on_a_playlist_on_the_left() {
+    let (mut a, id) = with_list();
+    a.own.take_out(id, &[t(Service::YouTube, 0)]);
+    let song = a.list.tracks.iter().position(|s| *s == t(Service::YouTube, 0)).unwrap();
+    a.grab(1, song, 60, 9);
+    let to = left(&a, |r| matches!(r, Row::Shelf(1))).unwrap();
+    a.carry_to(5, 20, Some((0, to)));
+    a.let_go();
+    assert!(a.own.get(id).unwrap().tracks.contains(&t(Service::YouTube, 0)));
+    assert!(a.queue.added.is_empty());
+}
+
+#[test]
+fn a_playlist_starts_with_the_first_song_that_works() {
+    let (mut a, _) = with_list();
+    a.click(Act::Focus(0), 0.0);
+    a.sel[0] = left(&a, |r| matches!(r, Row::Shelf(1))).unwrap();
+    keys(&mut a, "P");
+    a.hear(Event::Failed(t(Service::YouTube, 0), "Gone.".into(), true));
+    assert_eq!(a.pending.as_ref().map(|p| p.track.clone()), Some(t(Service::YouTube, 1)));
+    answer(&mut a);
+    // Known to be broken now, so it isn't even tried.
+    a.cmds.clear();
+    keys(&mut a, "P");
+    assert!(a.cmds.contains(&Cmd::Start(t(Service::YouTube, 1), 0.0)));
+}
+
+#[test]
+fn a_later_choice_wins_over_a_playlist_that_still_loads() {
+    let mut a = playing();
+    let mix = ListId::YouTube("PLx".into());
+    let songs = || Ok(List { from: String::new(), name: "Mix".into(), tracks: vec![t(Service::YouTube, 50)] });
+    let i = a.shelves.iter().position(|f| f.id == mix).unwrap();
+    open(&mut a, i);
+    // P while it loads is remembered.
+    keys(&mut a, "P");
+    assert!(a.pending.is_none());
+    keys(&mut a, "n");
+    let chosen = a.pending.as_ref().unwrap().track.clone();
+    a.hear(Event::Loaded(mix, songs()));
+    assert_eq!(a.pending.as_ref().unwrap().track, chosen);
+}
+
+#[test]
+fn two_playlists_are_copied_at_once() {
+    let mut a = app();
+    a.resize(160, 42);
+    a.hear(Event::Shelves(Service::YouTube, Ok(vec![(ListId::YouTube("A".into()), "Aa".into()), (ListId::YouTube("B".into()), "Bb".into())])));
+    for n in ["Aa", "Bb"] {
+        a.show_page(Page::Playlists);
+        choose(&mut a, "From a playlist I already have");
+        a.key(Key::Enter);
+        choose(&mut a, n);
+        a.key(Key::Enter);
+    }
+    for n in ["A", "B"] {
+        a.hear(Event::Loaded(ListId::YouTube(n.into()), Ok(List { from: String::new(), name: n.into(), tracks: vec![t(Service::YouTube, 1)] })));
+    }
+    assert_eq!(a.own.all.iter().map(|p| &*p.name).collect::<Vec<_>>(), ["Aa", "Bb"]);
+}
+
+#[test]
+fn the_left_selection_stays_on_its_playlist() {
+    let (mut a, _) = with_list();
+    a.click(Act::Focus(0), 0.0);
+    let name = |a: &App| match a.rows(0)[a.sel[0]] {
+        Row::Shelf(n) => a.shelves[n].name.clone(),
+        _ => String::new(),
+    };
+    a.sel[0] = left(&a, |r| matches!(r, Row::Shelf(n) if a.shelves[*n].name == "Mix")).unwrap();
+    a.hear(Event::NewList("New one".into(), vec![t(Service::YouTube, 9)], 0));
+    assert_eq!(name(&a), "Mix");
+    a.hear(Event::Account(Service::Spotify, Account::In("me".into())));
+    assert_eq!(name(&a), "Mix");
+    a.resize(120, 24);
+    assert_eq!(name(&a), "Mix");
+    a.resize(160, 42);
+    assert_eq!(name(&a), "Mix");
+}
+
+#[test]
+fn similar_songs_of_an_older_version_do_not_start_again() {
+    let mut a = playing();
+    let mut s = a.session();
+    Arc::make_mut(&mut s.context.as_mut().unwrap().list).from.clear();
+    (s.looped, s.repeat) = (false, Repeat::Off);
+    a.restore(s);
+    assert!(a.queue.repeat == Repeat::List && !a.queue.loops());
+}
+
+#[test]
+fn ctrl_e_opens_the_search() {
+    let (mut a, _) = with_list();
+    a.key(Key::Ctrl('e'));
+    assert_eq!((a.mode, a.typing), (Mode::Search, Typing::Search));
+}
+
+#[test]
+fn a_playlist_is_made_from_the_queue() {
+    let (mut a, _) = with_list();
+    a.key(Key::Enter);
+    answer(&mut a);
+    a.show_page(Page::Playlists);
+    choose(&mut a, "From the songs in Up next");
+    a.key(Key::Enter);
+    assert_eq!((&*a.own.all[1].name, a.own.all[1].tracks.len()), ("Old 2", 3));
 }
 
 #[test]
@@ -1172,6 +1418,39 @@ fn escape_goes_back_page_by_page() {
     assert!(a.rows(1).iter().any(|r| matches!(r, Row::Do(Job::Mood(3), ..))));
     a.key(Key::Esc);
     assert_eq!(a.mode, Mode::Page(Page::Home));
+}
+
+#[test]
+fn choosing_another_song_fades_over() {
+    let fade = |a: &App| a.cmds.iter().find_map(|c| if let Cmd::Fade(s) = c { Some(*s) } else { None });
+    // Two seconds unless chosen otherwise, and before the new song is asked for.
+    let mut a = playing();
+    a.at = 30.0;
+    a.cmds.clear();
+    keys(&mut a, "n");
+    assert_eq!(fade(&a), Some(2.0));
+    assert!(matches!(a.cmds[..], [Cmd::Fade(_), Cmd::Start(..), ..]), "{:?}", a.cmds);
+    // Never longer than what is left of the song.
+    let mut a = playing();
+    a.at = a.now().unwrap().secs as f64 - 1.0;
+    a.cmds.clear();
+    keys(&mut a, "n");
+    assert!(fade(&a).is_some_and(|s| s <= 1.01));
+    // Not when it is paused, when it is over, or when it is turned off.
+    for how in 0..3 {
+        let mut a = playing();
+        a.at = 30.0;
+        match how {
+            0 => a.key(Key::Char(' ')),
+            1 => a.hear(Event::Ended),
+            _ => a.set.switch = 0,
+        }
+        if how != 1 {
+            a.cmds.clear();
+            keys(&mut a, "n");
+        }
+        assert!(fade(&a).is_none_or(|s| s == 0.0), "{how}");
+    }
 }
 
 #[test]

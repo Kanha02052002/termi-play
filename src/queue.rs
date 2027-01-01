@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 const UNDO_STEPS: usize = 50;
 const HISTORY: usize = 200;
+/// Where a list of similar songs says it is from.
+pub const SIMILAR: &str = "similar";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -99,6 +101,11 @@ impl Queue {
         self.now.as_ref().map(|p| &p.track)
     }
 
+    /// The playing list starts again after its last song. Similar songs don't: more of them follow.
+    pub fn loops(&self) -> bool {
+        self.repeat == Repeat::List && self.context.as_ref().is_some_and(|c| c.list.from != SIMILAR)
+    }
+
     /// Songs left behind by going back, soonest first.
     pub fn returning(&self) -> impl Iterator<Item = &Track> {
         self.forward.iter().rev().map(|p| &p.track)
@@ -139,7 +146,7 @@ impl Queue {
         if let Some((i, t)) = self.upcoming().find(|(_, t)| !failed(t)) {
             return Some(Pick { track: t.clone(), how: How::Context(i) });
         }
-        let c = self.context.as_ref().filter(|_| self.repeat == Repeat::List)?;
+        let c = self.context.as_ref().filter(|_| self.loops())?;
         c.order.iter().map(|&i| (i, &c.list.tracks[i as usize])).find(|(_, t)| !failed(t)).map(|(i, t)| Pick { track: t.clone(), how: How::Context(i) })
     }
 
@@ -291,7 +298,7 @@ impl Queue {
         let mut tracks = vec![now.track.clone()];
         tracks.extend(more);
         let order = Arc::new((0..tracks.len() as u32).collect());
-        let list = Arc::new(List { from: String::new(), name: name.into(), tracks });
+        let list = Arc::new(List { from: SIMILAR.into(), name: name.into(), tracks });
         now.context = Some((list.clone(), 0));
         self.context = Some(Context { list, order, pos: 0 });
     }
