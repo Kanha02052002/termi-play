@@ -1,11 +1,15 @@
 //! Listens to sound in small steps and keeps only how much new sound began in each, and a few sums.
 use super::beat::{self, STEP};
-use super::Mood;
+use super::{MOST, Mood, Place};
 use crate::audio::RATE;
 use std::f32::consts::PI;
 
 const BANDS: usize = 8;
 const MIDDLE: [f32; BANDS] = [60.0, 150.0, 320.0, 640.0, 1300.0, 2600.0, 5200.0, 10500.0];
+/// How finely loudness is kept.
+const LOUD: f32 = 30_000.0;
+/// Steps that are kept of the line, apart from the end of the song.
+const KEPT: usize = (MOST * beat::RATE) as usize;
 /// Steps that are compared with as many before them: 27 ms.
 const WIDE: usize = 8;
 /// How finely the line of new sound is kept.
@@ -52,6 +56,10 @@ pub struct Ear {
     steps: usize,
     /// How much new sound began at each step.
     line: Vec<u16>,
+    /// How much louder it became under 100 Hz, and from 100 to 200 Hz: bass drum and bass say where the beat is.
+    low: Vec<[u16; 2]>,
+    /// Steps left out of the lines behind the first MOST of a long song.
+    gone: usize,
     /// Loudness, and brightness: what is above 2 kHz, over the steps that aren't silent.
     power: f64,
     high: f64,
@@ -74,7 +82,7 @@ pub struct Measured {
 
 impl Ear {
     pub fn new() -> Ear {
-        Ear { bank: Bank::new(), sum: [0.0; BANDS], n: 0, past: [[0.0; BANDS]; WIDE * 2], slow: [0.0; BANDS], steps: 0, line: Vec::new(), power: 0.0, high: 0.0, loud: 0, voice: Voice::new() }
+        Ear { bank: Bank::new(), sum: [0.0; BANDS], n: 0, past: [[0.0; BANDS]; WIDE * 2], slow: [0.0; BANDS], steps: 0, line: Vec::new(), low: Vec::new(), gone: 0, power: 0.0, high: 0.0, loud: 0, voice: Voice::new() }
     }
 
     pub fn secs(&self) -> f64 {
@@ -88,7 +96,9 @@ impl Ear {
             let x = ((f[0] + f[1]) * 0.5).clamp(-4.0, 4.0);
             let x = if x.is_nan() { 0.0 } else { x };
             self.bank.run(x, &mut self.sum);
-            self.voice.add(x);
+            if self.line.len() < KEPT {
+                self.voice.add(x);
+            }
             self.n += 1;
             if self.n == STEP {
                 self.step();
@@ -104,12 +114,12 @@ impl Ear {
         self.past[self.steps % (WIDE * 2)] = e;
         self.steps += 1;
         let all: f32 = e.iter().sum();
-        if all > 1e-5 {
+        if all > 1e-5 && self.line.len() < KEPT {
             self.power += all as f64;
             self.high += e[5..].iter().sum::<f32>() as f64;
             self.loud += 1;
         }
-        let mut new = 0.0;
+        let (mut new, mut low) = (0.0, [0; 2]);
         for b in 0..BANDS {
             let (mut before, mut after) = (0.0, 0.0);
             for k in 0..WIDE {
@@ -119,16 +129,28 @@ impl Ear {
             self.slow[b] += (after / WIDE as f32 - self.slow[b]) * (1.0 / 900.0f32).max(1.0 / self.steps as f32);
             let least = self.slow[b] * 0.03 * WIDE as f32 + 1e-7;
             new += ((after + least) / (before + least)).ln().clamp(0.0, 3.0);
+            if let Some(l) = low.get_mut(b) {
+                // Loudness itself, not how many times louder: a soft bass note isn't a bass drum.
+                *l = (((after / WIDE as f32).sqrt() - (before / WIDE as f32).sqrt()).max(0.0) * LOUD) as u16;
+            }
         }
         // What is found now began WIDE steps ago.
         if self.steps >= WIDE {
             self.line.push((new * FINE) as u16);
+            self.low.push(low);
+            // Of a long song only the end is still needed.
+            if self.line.len() > KEPT + beat::PART * 4 {
+                let to = self.line.len() - beat::PART * 2;
+                self.line.drain(KEPT..to);
+                self.low.drain(KEPT..to);
+                self.gone += to - KEPT;
+            }
         }
     }
 
     pub fn measured(&self) -> Measured {
         let n = self.loud.max(1) as f64;
-        let drive = self.line.iter().map(|v| *v as f64).sum::<f64>() / FINE as f64 / n * beat::RATE;
+        let drive = self.line.iter().take(KEPT).map(|v| *v as f64).sum::<f64>() / FINE as f64 / n * beat::RATE;
         Measured {
             db: 10.0 * (self.power / n).max(1e-9).log10() as f32,
             drive: drive as f32,
@@ -137,14 +159,19 @@ impl Ear {
         }
     }
 
-    pub fn mood(&self) -> Mood {
+    /// What the song is like, and the beats at its start and at its end.
+    pub fn mood(&self) -> (Mood, Place, Place) {
         if self.loud < 100 {
-            return Mood::default();
+            return Default::default();
         }
         let m = self.measured();
         let line: Vec<f32> = self.line.iter().map(|v| *v as f32 / FINE).collect();
-        let b = beat::find(&line).unwrap_or_default();
-        Mood { bpm: b.bpm, beat_at: b.at, sure: b.sure, clear: b.clear, energy: energy(&m), voice: voice(&m) }
+        let low: Vec<[f32; 2]> = self.low.iter().map(|v| v.map(|v| v as f32)).collect();
+        let (n, from) = (line.len().min(KEPT), line.len().saturating_sub(beat::PART));
+        let [whole, first, last] = beat::look(&line[..n], &low[..n], (&line[from..], &low[from..]), from + self.gone);
+        let b = whole.unwrap_or_default();
+        let place = |b: Option<beat::Beat>, from: usize| b.map_or(Place::default(), |b| Place { bpm: b.bpm, beat_at: b.at + from as f64 / beat::RATE, sure: b.sure });
+        (Mood { bpm: b.bpm, beat_at: b.at, sure: b.sure, clear: b.clear, energy: energy(&m), voice: voice(&m) }, place(first, 0), place(last, from + self.gone))
     }
 }
 

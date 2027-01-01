@@ -1,7 +1,7 @@
 //! Turns a line such as "calm, no singing, 2 hours" into a list of the user's own songs. It knows words, not meanings, and says what it didn't understand.
 use super::Mood;
 use crate::model::{Service, Track};
-use crate::playlist::{names, plain};
+use crate::playlist::{names, plain, same};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -27,12 +27,16 @@ pub enum Is {
     /// The artist, as `names` writes it, and as it is shown.
     By(String, String),
     On(Service),
+    /// There is a file of it on this PC, its own or a saved one.
+    Here,
+    /// How long the song itself is, in seconds, from and to.
+    Each(u32, u32),
 }
 
 impl Is {
     /// Songs nobody has listened to can't be judged by this.
     fn heard(&self) -> bool {
-        !matches!(self, Is::By(..) | Is::On(_))
+        !matches!(self, Is::By(..) | Is::On(_) | Is::Here | Is::Each(..))
     }
 
     /// How it is told apart, in words.
@@ -55,7 +59,12 @@ impl Is {
                 (a, b) => format!("{a} to {b} beats a minute"),
             }),
             Is::By(_, name) => return format!("{} {name}", if no { "not by" } else { "by" }),
-            Is::On(s) => return format!("{} {}", if no { "not" } else { "only" }, if *s == Service::Local { "on this PC" } else { s.name() }),
+            Is::On(s) => return format!("{} {}", if no { "not" } else { "only" }, s.name()),
+            Is::Here => return format!("{} on this PC", if no { "not" } else { "only" }),
+            Is::Each(a, b) => return format!("{}{}", if no { "not " } else { "" }, match (*a, *b) {
+                (0, b) => format!("each song under {}", long(b)),
+                (a, _) => format!("each song over {}", long(a)),
+            }),
         };
         format!("{}{name}{about}", if no { "not " } else { "" })
     }
@@ -114,6 +123,8 @@ enum Word {
     Over,
     Under,
     Between,
+    /// The length before it is that of each song.
+    Each,
     /// Says nothing that is needed.
     Fill,
 }
@@ -134,7 +145,14 @@ enum Know {
     Spotify,
     YouTube,
     Here,
+    Brief,
+    Lengthy,
 }
+
+/// What short and long songs are, in seconds. Anything longer than EACH is the length of the whole queue, not of a song.
+const BRIEF: u32 = 180;
+const LENGTHY: u32 = 360;
+const EACH: u32 = 1200;
 
 impl Know {
     fn is(self) -> Is {
@@ -151,7 +169,9 @@ impl Know {
             Know::Sung => Is::Sung,
             Know::Spotify => Is::On(Service::Spotify),
             Know::YouTube => Is::On(Service::YouTube),
-            Know::Here => Is::On(Service::Local),
+            Know::Here => Is::Here,
+            Know::Brief => Is::Each(0, BRIEF),
+            Know::Lengthy => Is::Each(LENGTHY, u32::MAX),
         }
     }
 }
@@ -164,15 +184,23 @@ const KNOWN: &[(&str, Word)] = {
         Word::Is(k, false)
     }
     &[
+        ("short songs|short tracks|short ones", w(Brief)),
+        ("long songs|long tracks|long ones", w(Lengthy)),
+        ("working out|work out|worked out", w(Lively)),
+        ("hard to|nothing but|what about|how about|how long|as long as", Fill),
+        ("anything but|everything but|all but|cant stand|fed up with|tired of|sick of|rather not|apart from|other than", No),
+        ("low tempo|slow tempo", w(Slow)),
+        ("high tempo|fast tempo", w(Fast)),
+        ("cheer me up|cheer up", w(Happy)),
         ("this pc|my pc|the pc|my computer|this computer|my own files|my files|local|locally|offline|downloaded|downloads|saved here|on disk", w(Here)),
         ("low energy|little energy|laid back|easy going|wind down|calm down|slow down", w(Calm)),
-        ("high energy|full of energy|lots of energy|work out|wake up", w(Lively)),
+        ("high energy|full of energy|lots of energy|wake up", w(Lively)),
         ("mid tempo|medium tempo|middle tempo|medium speed|not too slow and not too fast", w(Medium)),
         ("feel good|good mood|good vibes", w(Happy)),
         ("beats per minute|beats a minute|bpm", Beats),
         ("calm|calming|calmer|quiet|quieter|soft|softer|gentle|relax|relaxed|relaxing|chill|chilled|chilling|chillout|mellow|peaceful|soothing|sleep|sleepy|sleeping|tranquil|still|ambient|cozy|cosy|bedtime", w(Calm)),
         ("lively|energetic|energy|energized|energizing|loud|louder|powerful|intense|wild|hard|heavy|hype|pumped|pumping|aggressive|exciting|workout|gym|running|run|jogging|training|sport|exciting|upbeat", w(Lively)),
-        ("sad|sadder|melancholy|melancholic|melancholia|gloomy|heartbreak|heartbroken|blue|moody|depressing|crying|tearful|sorrowful", w(Sad)),
+        ("sad|sadder|melancholy|melancholic|melancholia|gloomy|heartbreak|heartbroken|cry|to cry to|blue|moody|depressing|crying|tearful|sorrowful", w(Sad)),
         ("happy|happier|cheerful|joyful|joyous|sunny|fun|bright|uplifting|positive|glad", w(Happy)),
         ("slow|slower|slowly|slowish", w(Slow)),
         ("moderate|midtempo", w(Medium)),
@@ -183,76 +211,119 @@ const KNOWN: &[(&str, Word)] = {
         ("instrumental|instrumentals|instrumentally|wordless", Word::Is(Sung, true)),
         ("spotify", w(Spotify)),
         ("youtube", w(YouTube)),
-        ("no|not|non|without|none|never|dont|doesnt|isnt|arent|wont|except|excluding|exclude|minus|avoid|skip|less|nothing|neither|hardly|barely|nobody|no one", No),
+        ("no|not|non|without|none|never|dont|doesnt|isnt|arent|wont|except|excluding|exclude|minus|avoid|skip|less|nothing|neither|hardly|barely|nobody|no one|hate|hating|hates|dislike|dislikes|cannot stand", No),
         ("very|really|extremely|super|truly", Very),
         ("or|nor", Or),
-        ("by", By),
+        ("by|artist", By),
         ("from", From),
         ("hours|hour|hrs|hr|h", Hours),
         ("minutes|minute|mins|min|m", Minutes),
         ("songs|song|tracks|track|tunes|tune|pieces|titles", Songs),
         ("half", Half),
-        ("over|above|more than|at least|faster than|minimum|upwards of", Over),
-        ("under|below|less than|at most|slower than|maximum|up to|no more than|not more than", Under),
+        ("over|above|more than|at least|faster than|longer than|minimum|upwards of", Over),
+        ("under|below|less than|at most|slower than|shorter than|maximum|up to|no more than|not more than", Under),
         ("between", Between),
+        ("each|per song|per track|a song|apiece", Each),
         ("one", Number(1.0)), ("two|couple|couple of", Number(2.0)), ("three", Number(3.0)), ("four", Number(4.0)), ("five|few", Number(5.0)), ("six", Number(6.0)), ("seven", Number(7.0)), ("eight", Number(8.0)), ("nine", Number(9.0)),
         ("ten", Number(10.0)), ("twelve|dozen", Number(12.0)), ("fifteen", Number(15.0)), ("twenty", Number(20.0)), ("thirty", Number(30.0)), ("forty", Number(40.0)), ("fifty", Number(50.0)), ("sixty", Number(60.0)), ("ninety", Number(90.0)), ("hundred", Number(100.0)),
-        ("i|im|id|ill|me|my|mine|we|us|our|you|your|it|its|a|an|the|some|any|of|to|too|so|for|with|and|but|also|plus|that|this|these|those|which|who|is|are|was|be|being|been|in|on|at|as|if|do|does|can|could|would|should|will|please|want|wanna|need|like|love|lets|let|give|gimme|make|made|play|playing|put|get|find|show|hear|hearing|listen|listening|queue|playlist|mix|list|music|musical|sound|sounds|sounding|something|anything|stuff|ones|thing|things|kind|kinda|sort|type|bit|little|slightly|rather|quite|pretty|fairly|somewhat|much|many|more|most|lots|lot|just|only|all|everything|about|around|roughly|approximately|approx|circa|maybe|perhaps|long|worth|time|while|when|now|today|tonight|mood|moods|vibe|vibes|feel|feeling|tempo|speed|there|have|has|having|own|up|down|where|what|how|then|them|they|he|she|hi|hello|hey|thanks|thank|length|total|lasting|lasts|last", Fill),
+        ("i|im|id|ill|me|my|mine|we|us|our|you|your|it|its|a|an|the|some|any|of|to|too|so|for|with|and|but|also|plus|that|this|these|those|which|who|is|are|was|be|being|been|in|on|at|as|if|do|does|can|could|would|should|will|please|want|wanna|need|like|love|lets|let|give|gimme|make|made|play|playing|put|get|find|show|hear|hearing|listen|listening|queue|playlist|mix|list|music|musical|sound|sounds|sounding|something|anything|stuff|ones|thing|things|kind|kinda|sort|type|bit|little|slightly|rather|quite|pretty|fairly|somewhat|much|many|more|most|lots|lot|just|only|all|everything|about|around|roughly|approximately|approx|circa|maybe|perhaps|long|worth|time|while|when|now|today|tonight|mood|moods|vibe|vibes|feel|feeling|tempo|speed|there|have|has|having|own|up|down|where|what|how|then|them|they|he|she|hi|hello|hey|thanks|thank|length|total|lasting|lasts|last|am|cant|cannot", Fill),
     ]
 };
 
-/// Real words that only look like a typing error of one above.
-const OTHERS: &[&str] = &["rock", "soul", "sand", "salad", "ballad", "ballads", "claim", "party", "metal", "swing", "string", "strings", "sings", "ring", "king", "house", "hour", "horse", "class", "classic", "glass", "calls", "fest", "fist", "feast", "lost", "lust", "past", "cast", "best", "slaw", "snow", "flow", "glow", "load", "lead", "lord", "land", "lady", "said", "sand", "dad", "bad", "mad", "had", "soft", "soap", "loft", "left", "sleet", "sheep", "steep", "word", "world", "wood", "sunday", "funk", "funky", "fund", "find", "harp", "harps", "hip", "hop", "trance", "drance", "dane", "france", "piano", "guitar", "drums", "bass", "noise", "voce", "sing", "song", "gum", "grim", "rum", "ran", "ruin", "sun", "son", "studio", "steady", "sturdy", "march", "mellon", "yellow", "fellow", "mallow", "hollow"];
+/// Real words that only look like one of those above with a typing error. They are told as not understood.
+const OTHERS: &[&str] = &[
+    "agent", "arena", "blow", "blues", "blur", "calf", "call", "carrying", "child", "chilly", "claiming", "climbing", "clubs", "clue", "coming", "concentrated", "copy",
+    "cost", "danced", "dancer", "dances", "dane", "dangling", "doesn", "doit", "done", "drance", "energies", "fact", "feast", "fest", "fine", "fire", "fist", "form", "fort",
+    "frog", "fund", "funk", "gloom", "hall", "halt", "hand", "happiest", "harm", "harp", "haste", "hats", "heard", "heartbeat", "herd", "hope", "hundreds", "instrument",
+    "instruments", "intended", "legs", "lens", "likely", "load", "lord", "loss", "lovely", "lyric", "main", "mallow", "melancholies", "mellon", "menus", "mind", "mint",
+    "mints", "miss", "newer", "nice", "node", "nose", "note", "noun", "once", "oven", "parity", "part", "partly", "piece", "position", "quack", "quickest", "quit", "rally",
+    "reaching", "reacting", "readings", "regarding", "related", "relating", "relay", "released", "renaming", "replacing", "replayed", "rounding", "ruin", "said", "sand",
+    "seen", "sheep", "ship", "short", "shower", "sign", "signer", "singed", "sings", "sink", "skill", "skin", "slaw", "sleeps", "sleet", "slip", "slowed", "slows", "snow",
+    "sofa", "speeding", "speeds", "sports", "spot", "stall", "steep", "steering", "stepping", "sturdy", "sweep", "swing", "teen", "tend", "tens", "tent", "tiles", "title",
+    "tone", "trace", "tracking", "trailing", "tree", "trick", "tricks", "truck", "tuna", "tuned", "vary", "verb", "vice", "voce", "went", "wind", "woods", "word", "wording",
+    "works", "worm",
+];
 
 /// A piece of the line: how it is compared, and how it was written. Empty where a sentence or a part of it ends.
 #[derive(Clone, Debug)]
 struct Bit {
     word: String,
     shown: String,
+    /// An artist of the user's, as `names` writes it.
+    by: Option<String>,
 }
 
-fn bits(line: &str) -> Vec<Bit> {
+/// The most that is read of a line.
+const LINE: usize = 400;
+
+/// A sentence, or a part of one, can end here.
+fn ends(c: char) -> bool {
+    matches!(c, ',' | ';' | '.' | '!' | '?' | ':' | '(' | ')' | '/' | '\n' | '、' | '，' | '。' | '–' | '—')
+}
+
+fn bits(line: &str, artists: &Artists, also: &mut Vec<String>) -> Vec<Bit> {
     let mut all: Vec<Bit> = Vec::new();
     let mut now = String::new();
-    let c: Vec<char> = line.chars().take(400).collect();
-    let mut push = |now: &mut String| {
+    let mut c: Vec<char> = line.chars().take(LINE).collect();
+    // Half a word at the end says nothing.
+    if line.chars().nth(LINE).is_some_and(char::is_alphanumeric) {
+        c.truncate(c.iter().rposition(|c| !c.is_alphanumeric()).unwrap_or(0));
+    }
+    let push = |all: &mut Vec<Bit>, now: &mut String| {
         if !now.is_empty() {
             let shown = std::mem::take(now);
-            all.push(Bit { word: plain(&shown), shown });
+            all.push(Bit { word: plain(&shown), shown, by: None });
         }
     };
-    for (i, &ch) in c.iter().enumerate() {
+    let digit = |i: Option<&char>| i.is_some_and(char::is_ascii_digit);
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i];
+        // An artist is looked for in the line as it was written: P!nk and R.E.M. fall apart otherwise.
+        if now.is_empty() && !ch.is_whitespace() && (i == 0 || !c[i - 1].is_alphanumeric()) {
+            let after = all.last().is_some_and(|b| b.by.is_none() && matches!(b.word.as_str(), "by" | "from" | "artist"));
+            if let Some((to, name)) = artists.written(&c, i, after, also) {
+                all.push(Bit { word: name.clone(), shown: c[i..to].iter().collect(), by: Some(name) });
+                i = to;
+                continue;
+            }
+        }
         let (was, next) = (now.chars().last(), c.get(i + 1));
-        let point = matches!(ch, '.' | ',') && was.is_some_and(|w| w.is_ascii_digit()) && next.is_some_and(char::is_ascii_digit);
-        if ch.is_alphanumeric() || matches!(ch, '\'' | '’') || point || (!ch.is_ascii() && !ch.is_whitespace() && !matches!(ch, '、' | '，' | '。' | '–' | '—')) {
+        let point = matches!(ch, '.' | ',') && was.is_some_and(|w| w.is_ascii_digit()) && digit(next);
+        // "1:30" is an hour and a half.
+        let hour = ch == ':' && was.is_some_and(|w| w.is_ascii_digit()) && digit(next) && digit(c.get(i + 2)) && !digit(c.get(i + 3));
+        if hour {
+            push(&mut all, &mut now);
+            all.push(Bit { word: "h".into(), shown: ":".into(), by: None });
+        } else if ch.is_alphanumeric() || matches!(ch, '\'' | '’') || point || (!ch.is_ascii() && !ch.is_whitespace() && !ends(ch)) {
             // "2hours" is two words.
             if was.is_some_and(|w| w.is_ascii_digit() && ch.is_alphabetic() || w.is_alphabetic() && ch.is_ascii_digit()) {
-                push(&mut now);
+                push(&mut all, &mut now);
             }
             now.push(if point { '.' } else { ch });
         } else {
-            push(&mut now);
+            push(&mut all, &mut now);
+            // "100-120", also with spaces.
+            let between = matches!(ch, '-' | '–' | '—') && digit(c[..i].iter().rev().find(|c| !c.is_whitespace())) && digit(c[i + 1..].iter().find(|c| !c.is_whitespace()));
             match ch {
                 '&' | '+' => now.push_str("and"),
                 '<' => now.push_str("under"),
                 '>' => now.push_str("over"),
-                '-' | '–' | '—' if was.is_some_and(|w| w.is_ascii_digit()) && next.is_some_and(char::is_ascii_digit) => now.push_str("to"),
+                _ if between => now.push_str("to"),
                 _ => {}
             }
-            push(&mut now);
-            if matches!(ch, ',' | ';' | '.' | '!' | '?' | ':' | '(' | ')' | '/' | '\n' | '、' | '，' | '。' | '–' | '—') {
-                now.push('\u{1}');
-                push(&mut now);
+            push(&mut all, &mut now);
+            if ends(ch) && !between {
+                all.push(Bit { word: String::new(), shown: String::new(), by: None });
             }
         }
+        i += 1;
     }
-    push(&mut now);
-    for b in &mut all {
+    push(&mut all, &mut now);
+    for b in all.iter_mut().filter(|b| b.by.is_none()) {
         // `plain` takes the point out of a number.
         if b.shown.contains('.') && b.shown.parse::<f64>().is_ok() {
             b.word = b.shown.clone();
-        } else if b.shown == "\u{1}" {
-            (b.word, b.shown) = (String::new(), String::new());
         }
     }
     all
@@ -325,9 +396,11 @@ impl Artists {
         let (mut all, mut seen) = (HashMap::new(), HashSet::new());
         for t in songs {
             if seen.insert(t.artist.clone()) {
+                // `names` leaves the "The" away.
+                let is = |p: &str, n: &str| { let p = plain(p); p.strip_prefix("the ").unwrap_or(&p).replace(' ', "") == n };
                 for n in names(&t.artist) {
-                    let shown = if plain(&t.artist).replace(' ', "") == n { Some(t.artist.to_string()) } else {
-                        t.artist.split([',', ';', '/', '&', '+', '|']).map(str::trim).find(|p| plain(p).replace(' ', "") == n).map(String::from)
+                    let shown = if is(&t.artist, &n) { Some(t.artist.to_string()) } else {
+                        t.artist.split([',', ';', '/', '&', '+', '|']).map(str::trim).find(|p| is(p, &n)).map(String::from)
                     };
                     all.entry(n.clone()).or_insert(shown.unwrap_or(n));
                 }
@@ -336,14 +409,54 @@ impl Artists {
         Artists { all }
     }
 
-    /// The longest name that begins here, and how many words it has. "The" may be left out.
-    fn at(&self, b: &[Bit]) -> Option<(usize, String)> {
-        let n = b.iter().take(6).take_while(|b| !b.word.is_empty()).count();
-        (1..=n).rev().find_map(|k| {
-            let name = b[..k].iter().map(|b| b.word.replace(' ', "")).collect::<String>();
-            let short = name.strip_prefix("the").filter(|_| k > 1 && b[0].word == "the");
-            [Some(name.as_str()), short].into_iter().flatten().find(|n| self.all.contains_key(*n)).map(|n| (k, n.to_string()))
-        })
+    /// The longest name that is written from `i` on: where it ends, and the name. A name made of words that are known here as well counts only when nothing else can be meant; otherwise it goes into `also`.
+    fn written(&self, c: &[char], i: usize, after: bool, also: &mut Vec<String>) -> Option<(usize, String)> {
+        let (t, squash) = (&table().all, |c: &[char]| c.iter().filter(|c| !c.is_whitespace()).flat_map(|c| c.to_lowercase()).collect::<String>());
+        let letter = |j: usize| c.get(j).is_some_and(|c| c.is_alphanumeric() || (!c.is_ascii() && !c.is_whitespace() && !ends(*c)));
+        let (mut stops, mut j) = (Vec::new(), i);
+        while j < c.len() && j < i + 60 && stops.len() < 9 {
+            j += 1;
+            if letter(j - 1) && !letter(j) || (j == i + 1 && !letter(j)) {
+                stops.push(j);
+            }
+        }
+        for &to in stops.iter().rev() {
+            let text: String = c[i..to].iter().collect();
+            let said = plain(&text);
+            let joined = said.replace(' ', "");
+            let the = said.starts_with("the ");
+            let Some((name, shown)) = [Some(joined.as_str()), joined.strip_prefix("the").filter(|_| the)].into_iter().flatten().find_map(|n| self.all.get_key_value(n)) else { continue };
+            let shown_as: Vec<char> = shown.chars().collect();
+            // Punctuation ends a part of the sentence, unless the name is written with it, or it stands in the middle of a word.
+            let apart = (i..to).any(|k| ends(c[k]) && (k + 1 >= to || c[k + 1].is_whitespace()));
+            let exact = squash(&shown_as).starts_with(&squash(&c[i..to]));
+            if apart && !exact {
+                continue;
+            }
+            let found = Some((to, name.clone()));
+            let words: Vec<&str> = said.split(' ').collect();
+            let number = |w: &str| w.as_bytes().first().is_some_and(u8::is_ascii_digit);
+            // "90min" is no name either.
+            let known = |w: &&str| t.contains_key(*w) || number(w) && { let unit = w.trim_start_matches(|c: char| c.is_ascii_digit()); unit.is_empty() || t.contains_key(unit) };
+            let class = |w: &str| t.get(w).copied();
+            // "The Who" and "The 1975", but not every "the music".
+            let who = the && plain(shown).starts_with("the ") && words[1..].iter().all(|w| *w == "who" || number(w));
+            let signs = shown_as.iter().any(|c| ends(*c)) && exact && (apart || (i..to).any(|k| ends(c[k])) || (i == 0 && squash(c) == squash(&shown_as)));
+            let odd = words.len() > 1 && (words.len() > 2 || class(words[0]) == Some(Word::No) || class(words[words.len() - 1]) == Some(Word::No));
+            if after || who || signs || odd || !words.iter().all(|w| known(&w)) {
+                return found;
+            }
+            // A number that counts nothing can only be the name.
+            if words.len() == 1 && number(words[0]) && words[0].len() > 2 {
+                let next: String = c[to..].iter().skip_while(|c| !c.is_alphanumeric()).take_while(|c| c.is_alphanumeric()).collect();
+                if c[to..].iter().find(|c| !c.is_whitespace()).is_none_or(|c| ends(*c)) || !known(&plain(&next).as_str()) {
+                    return found;
+                }
+            } else if words.iter().any(|w| matches!(class(w), Some(Word::Is(..)))) && !also.contains(shown) {
+                also.push(shown.clone());
+            }
+        }
+        None
     }
 
     /// The same for a name with a typing error.
@@ -374,18 +487,29 @@ pub struct Wish {
     pub unknown: Vec<String>,
     /// Typing errors: what was written and what was read.
     pub read_as: Vec<(String, String)>,
+    /// The length may not be passed.
+    pub most: bool,
+    /// Artists whose name was taken for other words.
+    pub also: Vec<String>,
+    /// The line was longer than what is read of it.
+    pub cut: bool,
+    /// More was asked for than there can be.
+    pub over: bool,
 }
 
 /// Understand a line.
 pub fn read(line: &str, artists: &Artists) -> Wish {
-    let (b, t) = (bits(line), table());
     let mut w = Wish::default();
+    let (b, t) = (bits(line, artists, &mut w.also), table());
+    w.cut = line.trim_end().chars().count() > LINE;
     // `no` is for the next thing; `was` says that the last thing had one, for "not sad or slow".
     let (mut i, mut no, mut was, mut or, mut very) = (0, false, false, false, false);
     // Over or under, and the lower end of a range.
     let (mut side, mut low, mut between) = (None::<bool>, None::<f64>, false);
     // The number that waits for what it counts, and the unit before it, for "1 h 30".
     let (mut num, mut unit) = (None::<(f64, String)>, None::<Word>);
+    // Songs were just named, so that "under 4 minutes" is about each of them. And what the last length was before it, for "4 minutes each".
+    let (mut songs, mut before) = (false, None::<(Option<u32>, bool, Option<bool>, u32)>);
     let add = |w: &mut Wish, is: Is, no: bool, or: bool, very: bool| {
         if if no { w.no.contains(&is) } else { w.yes.iter().flatten().any(|x| x.0 == is) } {
             return;
@@ -394,7 +518,7 @@ pub fn read(line: &str, artists: &Artists) -> Wish {
             w.no.push(is);
         } else {
             // Nobody is two artists or two services at once, so any of them fits.
-            let same = |a: &Is| matches!((a, &is), (Is::By(..), Is::By(..)) | (Is::On(_), Is::On(_)));
+            let same = |a: &Is| matches!((a, &is), (Is::By(..), Is::By(..)) | (Is::On(_) | Is::Here, Is::On(_) | Is::Here));
             let group = w.yes.iter().rposition(|g| g.iter().any(|x| same(&x.0))).or_else(|| (or && is.heard()).then(|| w.yes.len().checked_sub(1)).flatten());
             match group {
                 Some(g) => w.yes[g].push((is, very)),
@@ -410,27 +534,23 @@ pub fn read(line: &str, artists: &Artists) -> Wish {
     while i < b.len() {
         if b[i].word.is_empty() {
             (no, was, or, very, side, between, unit) = (false, false, false, false, None, false, None);
+            (songs, before) = (false, None);
             lost(&mut w, &mut num);
             low = None;
             i += 1;
             continue;
         }
-        // An artist of several words, or after "by", goes before the words it is made of.
-        let after = i > 0 && matches!(t.all.get(b[i - 1].word.as_str()), Some(Word::By | Word::From));
-        if let Some((n, name)) = artists.at(&b[i..]) {
-            let single = b[i].word.as_str();
-            let free = !t.all.contains_key(single) && single.parse::<f64>().is_err();
-            let words = b[i..i + n].iter().all(|b| t.all.contains_key(b.word.as_str()) || b.word.parse::<f64>().is_ok());
-            if after || (n == 1 && free) || (n > 1 && (!words || n > 2 || matches!(t.all.get(single), Some(Word::No)))) {
-                let shown = artists.is(name);
-                add(&mut w, shown, no, false, false);
-                (was, no, or, very) = (no, false, false, false);
-                lost(&mut w, &mut num);
-                i += n;
-                continue;
-            }
+        if let Some(n) = &b[i].by {
+            add(&mut w, artists.is(n.clone()), no, false, false);
+            (was, no, or, very, songs) = (no, false, false, false, false);
+            lost(&mut w, &mut num);
+            i += 1;
+            continue;
         }
         let found = (1..=t.longest.min(b.len() - i)).rev().find_map(|n| {
+            if b[i..i + n].iter().any(|b| b.by.is_some()) {
+                return None;
+            }
             let s = b[i..i + n].iter().map(|b| b.word.as_str()).collect::<Vec<_>>().join(" ");
             t.all.get(s.as_str()).map(|x| (n, *x))
         });
@@ -450,12 +570,14 @@ pub fn read(line: &str, artists: &Artists) -> Wish {
                     i += n;
                     continue;
                 }
-                let close = Some(b[i].word.as_str()).filter(|x| !by && !OTHERS.contains(x)).and_then(|x| meant(x, t.all.keys().copied().filter(|k| !k.contains(' '))));
+                let close = Some(b[i].word.as_str()).filter(|x| !by && !OTHERS.contains(x)).and_then(|x| {
+                    let of = |fill: bool| meant(x, t.all.iter().filter(move |k| (*k.1 == Word::Fill) == fill && !k.0.contains(' ')).map(|k| *k.0));
+                    // What may be a word that says nothing isn't bent into one that does.
+                    of(false).filter(|k| of(true).is_none_or(|f| errors(x, f) > errors(x, k)))
+                });
                 match close {
                     Some(k) => {
-                        if t.all[k] != Word::Fill {
-                            w.read_as.push((b[i].shown.clone(), k.into()));
-                        }
+                        w.read_as.push((b[i].shown.clone(), k.into()));
                         (1, Some(t.all[k]))
                     }
                     None => (1, None),
@@ -468,7 +590,7 @@ pub fn read(line: &str, artists: &Artists) -> Wish {
         let article = i > 0 && matches!(b[i - 1].word.as_str(), "a" | "an" | "per" | "another");
         i += n;
         // A number that nothing followed: "1 h 30" means minutes.
-        if let (Some((v, _)), false) = (&num, matches!(what, Some(Word::Number(_) | Word::Hours | Word::Minutes | Word::Songs | Word::Beats | Word::Half | Word::Fill))) {
+        if let (Some((v, _)), false) = (&num, matches!(what, Some(Word::Number(_) | Word::Hours | Word::Minutes | Word::Songs | Word::Beats | Word::Half | Word::Fill | Word::Each))) {
             if unit == Some(Word::Hours) && *v < 60.0 {
                 w.secs = w.secs.map(|s| s + (*v * 60.0) as u32);
                 num = None;
@@ -490,8 +612,15 @@ pub fn read(line: &str, artists: &Artists) -> Wish {
                 or = true;
                 no = no || was;
             }
-            Some(Word::Over) => side = Some(!no),
-            Some(Word::Under) => side = Some(no),
+            // "Not over" is under. That is all the "not" says.
+            Some(Word::Over) => (side, no, was) = (Some(!no), false, false),
+            Some(Word::Under) => (side, no, was) = (Some(no), false, false),
+            Some(Word::Each) => {
+                if let Some((secs, most, side, each)) = before.take().filter(|b| b.3 <= EACH) {
+                    (w.secs, w.most) = (secs, most);
+                    add(&mut w, each_of(side, each), false, false, false);
+                }
+            }
             Some(Word::Between) => between = true,
             Some(Word::Half) => {
                 // "Half an hour", "one and a half hours", "an hour and a half".
@@ -524,7 +653,16 @@ pub fn read(line: &str, artists: &Artists) -> Wish {
                     _ => None,
                 };
                 if let Some(v) = v.filter(|v| *v > 0.0) {
-                    let secs = (v * if x == Word::Hours { 3600.0 } else { 60.0 }).min(LONGEST as f64) as u32;
+                    let all = v * if x == Word::Hours { 3600.0 } else { 60.0 };
+                    w.over |= all > LONGEST as f64;
+                    let secs = all.min(LONGEST as f64) as u32;
+                    if songs && side.is_some() && secs <= EACH {
+                        add(&mut w, each_of(side, secs), no, false, false);
+                        (low, side, no, songs) = (None, None, false, false);
+                        continue;
+                    }
+                    before = Some((w.secs, w.most, side, secs));
+                    w.most = side == Some(false);
                     // "1 hour 30 minutes" is one length.
                     w.secs = Some(if x == Word::Minutes && unit == Some(Word::Hours) { w.secs.unwrap_or(0) + secs } else { secs }.min(LONGEST));
                     unit = Some(x);
@@ -535,7 +673,7 @@ pub fn read(line: &str, artists: &Artists) -> Wish {
             }
             Some(Word::Songs) => {
                 if let Some((v, s)) = num.take() {
-                    if v >= 1.0 { w.songs = Some((v as usize).min(MOST)) } else { w.unknown.push(s) }
+                    if v >= 1.0 { (w.songs, w.over) = (Some((v as usize).min(MOST)), w.over || v > MOST as f64) } else { w.unknown.push(s) }
                     (low, side, no) = (None, None, false);
                 }
             }
@@ -568,7 +706,7 @@ pub fn read(line: &str, artists: &Artists) -> Wish {
                 let by = i >= 2 && t.all.get(b[i - 2].word.as_str()) == Some(&Word::By);
                 if by {
                     // The whole of a name that isn't there.
-                    while let Some(x) = b.get(i).filter(|x| !x.word.is_empty() && x.word.parse::<f64>().is_err() && !t.all.contains_key(x.word.as_str())) {
+                    while let Some(x) = b.get(i).filter(|x| !x.word.is_empty() && x.by.is_none() && x.word.parse::<f64>().is_err() && !t.all.contains_key(x.word.as_str())) {
                         s = format!("{s} {}", x.shown);
                         i += 1;
                     }
@@ -581,6 +719,7 @@ pub fn read(line: &str, artists: &Artists) -> Wish {
         if !matches!(what, Some(Word::Hours | Word::Minutes | Word::Number(_) | Word::Half | Word::Fill)) {
             unit = None;
         }
+        songs = matches!(what, Some(Word::Songs)) || (songs && matches!(what, Some(Word::Over | Word::Under | Word::Number(_) | Word::Half | Word::Fill | Word::No)));
     }
     if let (Some((v, _)), Some(Word::Hours)) = (&num, unit) {
         if *v < 60.0 {
@@ -593,6 +732,11 @@ pub fn read(line: &str, artists: &Artists) -> Wish {
     w.unknown.retain(|u| seen.insert(u.to_lowercase()));
     w.secs = w.secs.map(|s| s.min(LONGEST));
     w
+}
+
+/// So long or longer, or shorter, each song for itself.
+fn each_of(side: Option<bool>, secs: u32) -> Is {
+    if side == Some(true) { Is::Each(secs, u32::MAX) } else { Is::Each(0, secs) }
 }
 
 impl Wish {
@@ -608,18 +752,38 @@ impl Wish {
     fn told(&self) -> String {
         let mut all: Vec<String> = self.yes.iter().map(|g| g.iter().map(|(is, very)| format!("{}{}", if *very { "very " } else { "" }, is.told(false))).collect::<Vec<_>>().join(" or ")).collect();
         all.extend(self.no.iter().map(|n| n.told(true)));
-        all.extend(self.secs.map(long));
+        all.extend(self.secs.map(|s| format!("{}{}", if self.most { "at most " } else { "" }, long(s))));
         all.extend(self.songs.map(|n| count(n, "song")));
         all.join(", ")
     }
 
-    fn fits(&self, t: &Track, by: &[String], m: Option<&Mood>) -> bool {
-        let one = |is: &Is, least: f32| match is {
-            Is::By(n, _) => by.contains(n),
-            Is::On(s) => t.service == *s,
-            is => m.is_some_and(|m| is.fits(m) >= least),
+    /// None when the song doesn't fit, otherwise how well it does, from 0 to 1.
+    fn fits(&self, t: &Track, by: &[String], m: Option<&Mood>, here: bool) -> Option<f32> {
+        let one = |is: &Is| match is {
+            Is::By(n, _) => by.contains(n) as u8 as f32,
+            Is::On(s) => (t.service == *s) as u8 as f32,
+            Is::Here => here as u8 as f32,
+            Is::Each(a, b) => (t.secs > 0 && (*a..=*b).contains(&t.secs)) as u8 as f32,
+            is => m.map_or(0.0, |m| is.fits(m)),
         };
-        (!self.by_ear() || m.is_some()) && self.yes.iter().all(|g| g.iter().any(|(is, very)| one(is, if *very { 0.8 } else { 0.5 }))) && !self.no.iter().any(|is| one(is, 0.5))
+        // Of a song without a length nobody knows that it isn't too long, either.
+        if (self.by_ear() && m.is_none()) || (t.secs == 0 && self.no.iter().any(|n| matches!(n, Is::Each(..)))) {
+            return None;
+        }
+        let (mut sum, mut n) = (0.0, 0.0);
+        for g in &self.yes {
+            sum += g.iter().map(|(is, very)| (one(is), if *very { 0.8 } else { 0.5 })).filter(|f| f.0 >= f.1).map(|f| f.0).reduce(f32::max)?;
+            n += 1.0;
+        }
+        for is in &self.no {
+            let f = one(is);
+            if f >= 0.5 {
+                return None;
+            }
+            sum += 1.0 - f;
+            n += 1.0;
+        }
+        Some(if n > 0.0 { sum / n } else { 1.0 })
     }
 }
 
@@ -646,8 +810,11 @@ pub struct Answer {
     pub tracks: Vec<Track>,
 }
 
-/// Choose from these songs. `seed` mixes them, so that the same words don't always give the same songs.
-pub fn answer(line: &str, songs: &[Track], of: impl Fn(&Track) -> Option<Mood>, seed: u64) -> Answer {
+/// How much chance there is beside how well a song fits, so that the same words don't always give the same songs.
+const CHANCE: f32 = 0.3;
+
+/// Choose from these songs. `here` tells whether a file of a song is on this PC, and without `online` those come first. `seed` is the chance in it.
+pub fn answer(line: &str, songs: &[Track], of: impl Fn(&Track) -> Option<Mood>, here: impl Fn(&Track) -> bool, online: bool, seed: u64) -> Answer {
     let mut seen = HashSet::new();
     let songs: Vec<&Track> = songs.iter().filter(|t| seen.insert((t.service, t.id.clone()))).collect();
     let w = read(line, &Artists::of(songs.iter().copied()));
@@ -659,10 +826,21 @@ pub fn answer(line: &str, songs: &[Track], of: impl Fn(&Track) -> Option<Mood>, 
         note(format!("Understood: {}.", w.told()), false);
     }
     for (was, is) in &w.read_as {
-        note(format!("Read \"{was}\" as {is}."), false);
+        note(format!("This is a guess: \"{was}\" means {is}."), false);
     }
     if !w.unknown.is_empty() && !w.empty() {
-        note(format!("Not understood: {}.", w.unknown.iter().take(12).map(|u| format!("\"{u}\"")).collect::<Vec<_>>().join(", ")), true);
+        const TOLD: usize = 12;
+        let more = w.unknown.len().saturating_sub(TOLD);
+        note(format!("Not understood: {}{}.", w.unknown.iter().take(TOLD).map(|u| format!("\"{u}\"")).collect::<Vec<_>>().join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }), true);
+    }
+    if w.cut {
+        note(format!("Only the first {LINE} letters were read. The words after them are left out."), true);
+    }
+    if w.over {
+        note(format!("There can be at most {MOST} songs, or {}.", long(LONGEST)), true);
+    }
+    for shown in &w.also {
+        note(format!("{shown} is also an artist of yours. Write \"by {shown}\" if you mean that."), false);
     }
     if w.empty() {
         return a;
@@ -674,22 +852,23 @@ pub fn answer(line: &str, songs: &[Track], of: impl Fn(&Track) -> Option<Mood>, 
     } else {
         note(format!("Chosen from your {}.", count(songs.len(), "song")), false);
     }
-    // Only as many names are taken apart as needed.
-    let artist = w.yes.iter().flatten().map(|x| &x.0).chain(&w.no).any(|is| matches!(is, Is::By(..)));
+    // Only as many names are taken apart, and files looked for, as needed.
+    let asked = |f: &dyn Fn(&Is) -> bool| w.yes.iter().flatten().map(|x| &x.0).chain(&w.no).any(f);
+    let (artist, file) = (asked(&|is| matches!(is, Is::By(..))), !online || asked(&|is| *is == Is::Here));
     let mut split: HashMap<Arc<str>, Vec<String>> = HashMap::new();
-    let mut fit: Vec<&Track> = songs.iter().zip(&moods).filter(|(t, m)| {
-        let by = if artist { split.entry(t.artist.clone()).or_insert_with(|| names(&t.artist)).as_slice() } else { &[] };
-        w.fits(t, by, m.as_ref())
-    }).map(|(t, _)| *t).collect();
     let mut n = seed | 1;
-    for i in (1..fit.len()).rev() {
+    let mut fit: Vec<(f32, bool, &Track)> = songs.iter().zip(&moods).filter_map(|(t, m)| {
+        let by = if artist { split.entry(t.artist.clone()).or_insert_with(|| names(&t.artist)).as_slice() } else { &[] };
+        let near = file && here(t);
         n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        fit.swap(i, (n >> 33) as usize % (i + 1));
-    }
+        let chance = (n >> 40) as f32 / (1 << 24) as f32 * CHANCE;
+        w.fits(t, by, m.as_ref(), near).map(|f| (f + chance + if near && !online { 10.0 } else { 0.0 }, near, *t))
+    }).collect();
+    fit.sort_by(|a, b| b.0.total_cmp(&a.0));
     let (all, want) = (fit.len(), w.songs.unwrap_or(if w.secs.is_some() { MOST } else { SOME }));
-    let mut sum = 0;
-    let mut no_length = 0;
-    for t in fit {
+    let (mut sum, mut no_length, mut twice, mut near) = (0, 0, 0, 0);
+    let mut titles: Vec<String> = Vec::new();
+    for (_, is_near, t) in fit {
         if a.tracks.len() >= want {
             break;
         }
@@ -699,28 +878,65 @@ pub fn answer(line: &str, songs: &[Track], of: impl Fn(&Track) -> Option<Mood>, 
                 no_length += 1;
                 continue;
             }
-            if sum + t.secs > secs + 90 {
+            if sum + t.secs > secs + if w.most { 0 } else { 90 } {
                 continue;
             }
         }
+        // Comparing two songs takes long, so only those with titles that are alike are compared.
+        let title = plain(&t.title).replace(' ', "");
+        if titles.iter().zip(&a.tracks).any(|(o, u)| (o.contains(&title) || title.contains(o.as_str())) && same(t, u)) {
+            twice += 1;
+            continue;
+        }
         sum += t.secs;
+        near += is_near as usize;
+        titles.push(title);
         a.tracks.push(t.clone());
     }
+    a.tracks = spread(std::mem::take(&mut a.tracks), if online { usize::MAX } else { near });
     let mut note = |s: String, bad: bool| a.notes.push((s, bad));
-    let (got, here) = (a.tracks.len(), if sum > 0 { format!(", {}", long(sum)) } else { String::new() });
+    let (got, filled) = (a.tracks.len(), if sum > 0 { format!(", {}", long(sum)) } else { String::new() });
     let short = w.secs.is_some_and(|s| sum + 240 < s && w.songs.is_none_or(|n| got < n)) || w.songs.is_some_and(|n| got < n && w.secs.is_none());
     if got == 0 {
         note(if all == 0 { "No song fits. Try fewer words.".into() } else { "No song that fits is short enough.".into() }, true);
     } else if short {
         let of = if let Some(n) = w.songs.filter(|_| w.secs.is_none()) { format!("of the {n} you asked for") } else { format!("of {}", long(w.secs.unwrap_or(0))) };
-        note(format!("Too few fit: only {}{here}, {of}.", count(got, "song")), true);
+        note(format!("Too few fit: only {}{filled}, {of}.", count(got, "song")), true);
     } else {
-        note(format!("{} of {} that fit{here}.", got, all), false);
+        note(format!("{got} of {all} that fit{filled}."), false);
+    }
+    if got > 0 && !online {
+        note(if near == got { "There is no internet now. All of these play without it.".into() } else if near == 0 { "There is no internet now, and all of these need it.".into() } else { format!("There is no internet now. {} of these play without it and come first. The others need it.", near) }, near < got);
+    }
+    if twice > 0 {
+        note(format!("{} there more than once, and taken once.", if twice == 1 { "1 song is".into() } else { format!("{twice} songs are") }), false);
     }
     if no_length > 0 {
         note(format!("{} without a known length left out.", count(no_length, "song")), false);
     }
     a
+}
+
+/// The same artist never twice in a row, as far as that can be, and otherwise the same order. The first `near` songs stay in front.
+fn spread(mut v: Vec<Track>, near: usize) -> Vec<Track> {
+    let behind = v.split_off(near.min(v.len()));
+    let (mut o, mut last) = (Vec::new(), String::new());
+    for part in [v, behind] {
+        let lead = |t: &Track| { let n = names(&t.artist); n.get(1).or(n.first()).cloned().unwrap_or_default() };
+        let mut left: Vec<(String, Track)> = part.into_iter().map(|t| (lead(&t), t)).collect();
+        let mut many: HashMap<String, usize> = HashMap::new();
+        left.iter().for_each(|l| *many.entry(l.0.clone()).or_default() += 1);
+        while !left.is_empty() {
+            // One that has more than half of what is left must come now, or it follows itself later.
+            let full = many.iter().find(|m| *m.1 * 2 > left.len() && *m.0 != last).map(|m| m.0.clone());
+            let i = left.iter().position(|l| full.as_ref().map_or(l.0 != last, |f| l.0 == *f)).unwrap_or(0);
+            let (who, t) = left.remove(i);
+            many.entry(who.clone()).and_modify(|n| *n -= 1);
+            last = who;
+            o.push(t);
+        }
+    }
+    o
 }
 
 #[cfg(test)]
@@ -732,7 +948,7 @@ mod tests {
     }
 
     fn artists() -> Artists {
-        let names = ["Daft Punk", "NirvanaVEVO", "The Beatles", "Arijit Singh, Pritam", "Maroon 5", "50 Cent", "No Doubt", "YOASOBI", "Beyoncé", "Simon & Garfunkel", "Calm", "Happy Mondays", "夜の本気ダンス"];
+        let names = ["Daft Punk", "NirvanaVEVO", "The Beatles", "Arijit Singh, Pritam", "Maroon 5", "50 Cent", "No Doubt", "YOASOBI", "Beyoncé", "Simon & Garfunkel", "Calm", "P!nk", "R.E.M.", "Dr. Dre", "AC/DC", "The Who", "Panic! At The Disco", "M83", "The 1975", "fun.", "U2", "Blue", "Muse", "Coldplay", "Imagine Dragons", "Soft Cell", "Slow Club", "Wild Nothing", "Quiet Riot", "Tyler, The Creator", "Happy Mondays", "夜の本気ダンス"];
         let t: Vec<Track> = names.iter().enumerate().map(|(i, n)| song(i, Service::YouTube, n, 200)).collect();
         Artists::of(t.iter())
     }
@@ -743,6 +959,8 @@ mod tests {
         let name = |is: &Is| match is {
             Is::By(n, _) => format!("by {n}"),
             Is::Tempo(a, b) => format!("{a}-{}", if *b == u32::MAX { "up".into() } else { b.to_string() }),
+            Is::Here => "on this PC".into(),
+            Is::Each(a, b) => format!("each {a}-{}", if *b == u32::MAX { "up".into() } else { b.to_string() }),
             Is::On(s) => format!("on {}", s.name()),
             is => format!("{is:?}").to_lowercase(),
         };
@@ -807,7 +1025,7 @@ mod tests {
         all(&[
             ("nirvana", "by nirvana"), ("daft punk or nirvana", "by daftpunk|by nirvana"), ("the beatles", "by beatles"), ("beatles", "by beatles"), ("arijit singh slow", "by arijitsingh, slow"), ("beyonce", "by beyonce"), ("simon and garfunkel", "by simonandgarfunkel"), ("yoasobi fast", "by yoasobi, fast"),
             ("by nirvanna", "by nirvana"), ("by daft pnk", "by daftpunk"), ("calm", "calm"), ("by calm", "by calm"), ("happy mondays", "by happymondays"), ("夜の本気ダンス", "by 夜の本気ダンス"),
-            ("by coldplay", "?by coldplay"), ("calm by some band 2 hours", "calm, 120 min, ?band"), ("by guns roses, loud", "lively, ?by guns roses"),
+            ("by genesis", "?by genesis"), ("calm by some band 2 hours", "calm, 120 min, ?band"), ("by guns roses, loud", "lively, ?by guns roses"),
         ]);
     }
 
@@ -847,6 +1065,9 @@ mod tests {
         let i: usize = t.id.parse().unwrap();
         (i < 60).then(|| Mood { bpm: 70.0 + i as f64, energy: if i % 2 == 0 { 0.2 } else { 0.9 }, voice: if i % 3 == 0 { 0.9 } else { 0.0 }, ..Mood::default() })
     }
+    fn got(line: &str, songs: &[Track], of: impl Fn(&Track) -> Option<Mood>, seed: u64) -> Answer {
+        answer(line, songs, of, |t| t.service == Service::Local, true, seed)
+    }
     fn ids(a: &Answer) -> Vec<usize> {
         a.tracks.iter().map(|t| t.id.parse().unwrap()).collect()
     }
@@ -856,34 +1077,106 @@ mod tests {
 
     #[test]
     fn a_line_becomes_songs_and_says_what_it_did() {
-        let a = answer("calm, no singing, 1 hour", &mine(), mood, 1);
+        let a = got("calm, no singing, 1 hour", &mine(), mood, 1);
         assert!(ids(&a).iter().all(|i| i % 2 == 0 && i % 3 > 0 && *i < 60 && *i != 2), "{:?}", ids(&a));
         assert!((3600 - 90..=3600 + 90).contains(&a.tracks.iter().map(|t| t.secs).sum::<u32>()));
         assert!(said(&a, "listened to 60 of your 100 songs", false) && said(&a, "15 of 20 that fit, 1 hour.", false), "{:?}", a.notes);
-        assert_ne!(ids(&a), ids(&answer("calm, no singing, 1 hour", &mine(), mood, 2)), "another mix");
-        let a = answer("calm, no singing, purple, 5 hours", &mine(), mood, 1);
+        assert_ne!(ids(&a), ids(&got("calm, no singing, 1 hour", &mine(), mood, 2)), "another mix");
+        let a = got("calm, no singing, purple, 5 hours", &mine(), mood, 1);
         assert!(a.tracks.len() == 19 && said(&a, "Too few fit: only 19 songs, 1 hour 16 minutes, of 5 hours", true) && said(&a, "\"purple\"", true) && said(&a, "1 song without a known length left out", false), "{:?}", a.notes);
-        let a = answer("20 songs by nirvana", &mine(), mood, 1);
+        let a = got("20 songs by nirvana", &mine(), mood, 1);
         assert!(a.tracks.len() == 10 && said(&a, "only 10 songs, 40 minutes, of the 20 you asked for", true) && said(&a, "Chosen from your 100 songs", false), "{:?}", a.notes);
         // Without a length there are some, and songs of unknown length are among them.
-        assert_eq!(answer("calm", &mine(), mood, 1).tracks.len(), SOME);
+        assert_eq!(got("calm", &mine(), mood, 1).tracks.len(), SOME);
         let twice: Vec<Track> = mine().into_iter().chain(mine()).collect();
-        assert_eq!(answer("nirvana", &twice, mood, 1).tracks.len(), 10, "no song twice");
+        assert_eq!(got("nirvana", &twice, mood, 1).tracks.len(), 10, "no song twice");
     }
 
     #[test]
     fn it_does_not_pretend() {
-        let a = answer("purple monkey", &mine(), mood, 1);
+        let a = got("purple monkey", &mine(), mood, 1);
         assert!(a.tracks.is_empty() && said(&a, "Nothing of this was understood", true));
-        let a = answer("calm", &mine(), |_| None, 1);
+        let a = got("calm", &mine(), |_| None, 1);
         assert!(a.tracks.is_empty() && said(&a, "listened to 0 of your 100 songs", true) && said(&a, "No song fits", true), "{:?}", a.notes);
-        let a = answer("slow and over 200 bpm", &mine(), mood, 1);
+        let a = got("slow and over 200 bpm", &mine(), mood, 1);
         assert!(a.tracks.is_empty());
-        assert!(answer("calm", &[], mood, 1).tracks.is_empty());
-        let a = answer("2 minutes of nirvana", &mine(), mood, 1);
+        assert!(got("calm", &[], mood, 1).tracks.is_empty());
+        let a = got("2 minutes of nirvana", &mine(), mood, 1);
         assert!(a.tracks.is_empty() && said(&a, "short enough", true), "{:?}", a.notes);
         // A song without a beat is neither slow nor fast.
         let still = Mood { energy: 0.1, ..Mood::default() };
         assert!(Is::Slow.fits(&still) == 0.0 && Is::Fast.fits(&still) == 0.0 && Is::Calm.fits(&still) > 0.9 && Is::Sad.fits(&still) > 0.5);
+    }
+
+    fn named(i: usize, s: Service, title: &str, artist: &str) -> Track {
+        Track { title: title.into(), ..song(i, s, artist, 200) }
+    }
+
+    #[test]
+    fn a_guess_is_told_as_a_guess_and_limits_are_told() {
+        let a = got("relaxng", &mine(), mood, 1);
+        assert!(said(&a, "This is a guess: \"relaxng\" means relaxing.", false), "{:?}", a.notes);
+        // Words that are words aren't bent, and one that looks like a word that says nothing isn't either.
+        for w in ["live", "male", "female", "cold", "heart", "short", "shower", "musci"] {
+            assert_eq!(told(w), format!("?{w}"));
+        }
+        let a = got(&format!("calm {}no singing", "music ".repeat(80)), &mine(), mood, 1);
+        assert!(said(&a, "Only the first 400 letters were read", true) && a.tracks.iter().any(|t| t.id.parse::<usize>().unwrap() % 3 == 0), "{:?}", a.notes);
+        assert!(said(&got("9999 songs", &mine(), mood, 1), "at most 500 songs", true) && said(&got("99 hours", &mine(), mood, 1), "24 hours", true));
+        let many = (0..15).map(|i| format!("xq{}", (b'a' + i) as char)).collect::<Vec<_>>().join(" ");
+        assert!(said(&got(&format!("calm {many}"), &mine(), mood, 1), "and 3 more", true));
+        let blue = [named(1, Service::YouTube, "One Love", "Blue")];
+        assert!(said(&got("blue", &blue, |_| None, 1), "Write \"by Blue\"", false));
+    }
+
+    #[test]
+    fn a_song_of_two_services_comes_once_and_no_artist_twice_in_a_row() {
+        let mut all: Vec<Track> = ["Red Door", "Green Sea", "Late Train", "Old House"].iter().enumerate().map(|(i, n)| named(i, Service::Spotify, n, "Nirvana")).collect();
+        all.push(named(10, Service::YouTube, "Red Door (Official Video)", "Nirvana"));
+        all.extend(["Cloud", "Paper Moon", "Silver"].iter().enumerate().map(|(i, n)| named(20 + i, Service::YouTube, n, "Muse")));
+        for seed in 1..40 {
+            let a = got("nirvana or muse", &all, |_| None, seed);
+            assert!(a.tracks.len() == 7 && said(&a, "1 song is there more than once", false), "{:?}", a.notes);
+            assert!(a.tracks.windows(2).all(|w| w[0].artist != w[1].artist), "{:?}", a.tracks.iter().map(|t| &t.artist).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn the_best_come_first_with_some_chance() {
+        let all: Vec<Track> = (0..60).map(|i| song(i, Service::YouTube, &format!("Band {i}"), 200)).collect();
+        let of = |t: &Track| Some(Mood { energy: if t.id.parse::<usize>().unwrap() < 30 { 0.2 } else { 0.6 }, ..Mood::default() });
+        let a = got("10 songs, calm", &all, of, 1);
+        assert!(ids(&a).iter().all(|i| *i < 30), "{:?}", ids(&a));
+        assert_ne!(ids(&a), ids(&got("10 songs, calm", &all, of, 2)));
+    }
+
+    #[test]
+    fn without_internet_what_plays_comes_first() {
+        let here = |t: &Track| t.service == Service::Local || &*t.id == "4";
+        let a = answer("calm, 20 songs", &mine(), mood, here, false, 1);
+        let near = a.tracks.iter().take_while(|t| here(t)).count();
+        assert!(near == 11 && !a.tracks[near..].iter().any(here), "{:?}", ids(&a));
+        assert!(said(&a, "There is no internet now. 11 of these play without it", true), "{:?}", a.notes);
+        // A song that was saved here counts as one that is here.
+        let a = answer("offline", &mine(), mood, here, true, 1);
+        assert!(a.tracks.iter().all(here) && answer("downloaded, 99 songs", &mine(), mood, here, true, 1).tracks.iter().any(|t| &*t.id == "4"));
+    }
+
+    #[test]
+    fn short_songs_are_short_each_for_itself() {
+        let mine: Vec<Track> = (0..40).map(|i| song(i, Service::YouTube, &format!("Band {i}"), i as u32 * 15)).collect();
+        let a = got("songs under 4 minutes, 1 hour", &mine, mood, 1);
+        assert!(a.tracks.iter().all(|t| t.secs > 0 && t.secs <= 240) && a.tracks.len() > 10, "{:?}", a.notes);
+        all(&[("10 songs, 3 minutes each", "each 0-180, 10 songs"), ("long songs", "each 360-up"), ("songs over 6 minutes", "each 360-up"), ("songs under 2 hours", "120 min")]);
+    }
+
+    const PHRASES: &str = include_str!("phrases.txt");
+
+    #[test]
+    fn phrases_of_the_review() {
+        let lines: Vec<(&str, &str)> = PHRASES.lines().filter_map(|l| l.split_once('\t')).collect();
+        lines.iter().for_each(|l| println!("{}\t{}", l.0, told(l.0)));
+        assert!(lines.len() > 120);
+        all(&lines);
     }
 }

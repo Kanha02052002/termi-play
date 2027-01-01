@@ -1,4 +1,5 @@
 //! The few things asked of Windows directly: memory limits and figures, hidden helper windows, stored logins.
+use std::path::{Component, Path, Prefix};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
@@ -10,7 +11,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot
 use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject};
 use windows_sys::Win32::System::Memory::{QUOTA_LIMITS_HARDWS_MAX_ENABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE, SetProcessWorkingSetSizeEx};
 use windows_sys::Win32::System::ProcessStatus::{K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, SetThreadPriority, THREAD_PRIORITY_LOWEST};
 
 /// Start a helper without a flash of a console window.
 pub fn no_window(c: &mut Command) {
@@ -19,6 +20,58 @@ pub fn no_window(c: &mut Command) {
 
 fn limit(process: HANDLE, mb: usize) {
     unsafe { SetProcessWorkingSetSizeEx(process, 1 << 20, mb << 20, QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE) };
+}
+
+/// Let everything else go before this thread.
+pub fn behind() {
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
+}
+
+/// Whether a file is on another computer. May ask the disk, so not while drawing.
+pub fn far(file: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const REMOTE: u32 = 4;
+    let there = |p: &Path| match p.components().next() {
+        Some(Component::Prefix(d)) => match d.kind() {
+            Prefix::Disk(c) | Prefix::VerbatimDisk(c) => unsafe { GetDriveTypeW([c as u16, b':' as u16, b'\\' as u16, 0].as_ptr()) == REMOTE },
+            _ => true,
+        },
+        _ => false,
+    };
+    // A link on this PC can lead away from it.
+    there(file) || std::fs::canonicalize(file).is_ok_and(|p| there(&p))
+}
+
+/// Whether a file is really here, on a drive that is built in: not on a stick, and not only online. May ask the disk.
+pub fn fixed(file: &Path) -> bool {
+    use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const FIXED: u32 = 3;
+    const ONLINE_ONLY: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
+    if far(file) {
+        return false;
+    }
+    // Behind a link there can be another drive.
+    let Ok(real) = std::fs::canonicalize(file) else { return false };
+    let root: Vec<u16> = real.components().next().into_iter().flat_map(|d| d.as_os_str().encode_wide()).skip_while(|c| *c == b'\\' as u16 || *c == b'?' as u16).chain([b'\\' as u16, 0]).collect();
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    kind == FIXED && std::fs::metadata(&real).is_ok_and(|m| m.file_attributes() & ONLINE_ONLY == 0)
+}
+
+/// False while the PC runs on its battery.
+pub fn mains() -> bool {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    unsafe {
+        let mut s: SYSTEM_POWER_STATUS = std::mem::zeroed();
+        GetSystemPowerStatus(&mut s) == 0 || s.ACLineStatus != 0
+    }
+}
+
+/// Whether Windows has a connection. It is asked on this PC; nothing is sent.
+pub fn online() -> bool {
+    use windows_sys::Win32::Networking::WinInet::InternetGetConnectedState;
+    let mut how = 0;
+    unsafe { InternetGetConnectedState(&mut how, 0) != 0 }
 }
 
 /// Give memory that is no longer used back to Windows.
@@ -256,6 +309,18 @@ pub fn forget_secret(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_files_on_drives_that_are_built_in_are_read_ahead() {
+        let p = std::env::temp_dir().join(format!("tp-fixed-{}", std::process::id()));
+        assert!(!fixed(&p), "it isn't there");
+        std::fs::write(&p, "a").unwrap();
+        assert!(fixed(&p));
+        let _ = std::fs::remove_file(&p);
+        assert!(!fixed(Path::new("\\\\server\\music\\a.mp3")) && !fixed(Path::new("")));
+        // What they say depends on the PC; they only have to answer.
+        let _ = (mains(), online());
+    }
 
     #[test]
     fn secrets_round_trip() {

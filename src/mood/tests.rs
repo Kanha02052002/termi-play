@@ -1,6 +1,10 @@
 use super::*;
+use crate::audio::RATE;
 use crate::lyrics::Line;
+use crate::stream::Song;
 use std::f32::consts::TAU;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 const R: f64 = RATE as f64;
 
@@ -57,9 +61,24 @@ impl Band {
         self.0.iter().flat_map(|v| [v.clamp(-1.0, 1.0); 2]).collect()
     }
     fn mood(&self) -> Mood {
+        self.ear().mood().0
+    }
+    fn ear(&self) -> Ear {
         let mut e = Ear::new();
-        self.stereo().chunks(2048).for_each(|c| e.add(c));
-        e.mood()
+        self.0.chunks(1024).for_each(|c| e.add(&c.iter().flat_map(|v| [v.clamp(-1.0, 1.0); 2]).collect::<Vec<_>>()));
+        e
+    }
+    fn bell(&mut self, at: f64, loud: f32) {
+        let mut last = 0.0;
+        self.put(at, 0.3, |b, t| { let n = b.noise(); let v = n - last; last = n; v * 0.5 * (-t * 14.0).exp() * loud });
+    }
+    fn open_hat(&mut self, at: f64, loud: f32) {
+        let mut last = 0.0;
+        self.put(at, 0.2, |b, t| { let n = b.noise(); let v = n - last; last = n; v * 0.5 * (-t * 20.0).exp() * loud });
+    }
+    /// A string of this length.
+    fn note(&mut self, at: f64, hz: f32, loud: f32, secs: f32) {
+        self.put(at, secs, |_, t| (1..6).map(|h| (TAU * hz * h as f32 * t).sin() / (h * h) as f32 * (-t * 2.0 * h as f32).exp()).sum::<f32>() * (t * 400.0).min(1.0) * loud);
     }
 }
 
@@ -167,6 +186,152 @@ fn a_tempo_that_changes_is_not_certain() {
     }
 }
 
+/// The rhythms of the review: music with the beat elsewhere than one expects. The beats that people count, and the sound.
+type Hit = fn(&mut Band, usize, f64, f64);
+
+fn grid(bpm: f64, hit: Hit) -> (Band, Vec<f64>) {
+    let (mut b, all) = (Band::new(110.0), steady(bpm, 0.137).take_while(|t| *t < 110.0).collect::<Vec<_>>());
+    all.iter().enumerate().for_each(|(i, t)| hit(&mut b, i, *t, 60.0 / bpm));
+    (b, all)
+}
+
+fn walk(secs: f64, bpm: impl Fn(f64) -> f64) -> Vec<f64> {
+    let mut t = 0.1;
+    std::iter::from_fn(|| { let was = t; t += 60.0 / bpm(t); (was < secs).then_some(was) }).collect()
+}
+
+fn along(all: Vec<f64>, secs: f64) -> (Band, Vec<f64>) {
+    (drums(all.iter().copied(), secs, 0.5), all.into_iter().take_while(|t| *t < secs).collect())
+}
+
+fn rhythm(name: &str) -> (Band, Vec<f64>) {
+    let run = |from: f64, n: usize, bpm: f64| steady(bpm, from).take(n);
+    let waltz: Hit = |b, i, t, _| { if i % 3 == 0 { b.kick(t, 0.7) } else { b.snare(t, 0.3) } b.hat(t, 0.22); b.note(t, [131.0, 165.0, 196.0][i % 3], 0.12, 1.0); };
+    let six: Hit = |b, i, t, p| { if i % 2 == 0 { b.kick(t, 0.7) } else { b.snare(t, 0.5) } (0..3).for_each(|k| b.hat(t + k as f64 * p / 3.0, 0.22)); };
+    let jazz: Hit = |b, i, t, p| {
+        b.bell(t, 0.15);
+        if i % 2 == 1 { b.bell(t + p * 2.0 / 3.0, 0.12); b.hat(t, 0.12); }
+        b.note(t, [65.0, 73.0, 82.0, 87.0, 98.0, 87.0, 82.0, 73.0][i % 8], 0.2, 0.5);
+    };
+    let double: Hit = |b, i, t, p| { (0..4).for_each(|k| b.kick(t + k as f64 * p / 4.0, 0.5)); if i % 2 == 1 { b.snare(t, 0.5); } b.hat(t, 0.22); };
+    let half: Hit = |b, i, t, p| {
+        if i % 4 == 0 { b.kick(t, 0.7); }
+        if i % 4 == 2 { b.snare(t, 0.5); }
+        if i % 8 == 5 { b.kick(t + p / 2.0, 0.7); }
+        (0..2).for_each(|k| b.hat(t + k as f64 * p / 2.0, 0.22));
+    };
+    let dnb: Hit = |b, i, t, p| {
+        if i % 4 == 0 { b.kick(t, 0.7); }
+        if i % 4 == 2 { b.kick(t + p / 2.0, 0.7); }
+        if i % 2 == 1 { b.snare(t, 0.5); }
+        (0..2).for_each(|k| b.hat(t + k as f64 * p / 2.0, 0.22));
+    };
+    let offbeat: Hit = |b, i, t, p| { b.kick(t, 0.25); b.open_hat(t + p / 2.0, 0.5); b.note(t + p / 2.0, 110.0, 0.25, 0.3); if i % 2 == 1 { b.snare(t, 0.15); } };
+    let reggae: Hit = |b, i, t, p| {
+        if i % 4 == 2 { b.kick(t, 0.5); b.snare(t, 0.25); }
+        [262.0, 330.0, 392.0].iter().for_each(|h| b.note(t + p / 2.0, *h, 0.15, 0.2));
+        b.hat(t, 0.08);
+        b.hat(t + p / 2.0, 0.08);
+    };
+    let dem: Hit = |b, i, t, p| { b.kick(t, 0.7); b.snare(t + p * if i % 2 == 0 { 0.75 } else { 0.5 }, 0.5); (0..4).for_each(|k| b.hat(t + k as f64 * p / 4.0, 0.1)); };
+    let dotted: Hit = |b, i, t, p| {
+        if i % 4 == 0 { b.kick(t, 0.4); }
+        if i % 3 == 0 { (0..4).for_each(|k| b.note(t + k as f64 * p * 0.75, [220.0, 262.0, 330.0, 392.0][k], 0.3, 0.4)); }
+    };
+    let samba: Hit = |b, i, t, p| {
+        b.kick(t, if i % 2 == 0 { 0.3 } else { 0.6 });
+        (0..4).for_each(|k| b.hat(t + k as f64 * p / 4.0, [0.25, 0.12, 0.12, 0.25][k]));
+        [&[0, 3][..], &[2], &[1, 3], &[2]][i % 4].iter().for_each(|k| b.snare(t + *k as f64 * p / 4.0, 0.35));
+    };
+    let five: Hit = |b, i, t, p| { if i % 5 == 0 || i % 5 == 3 { b.kick(t, 0.7) } else { b.snare(t, 0.3) } b.hat(t, 0.22); b.hat(t + p / 2.0, 0.1); };
+    let seven: Hit = |b, i, t, _| { match i % 7 { 0 => b.kick(t, 0.7), 2 | 4 => b.snare(t, 0.4), _ => b.hat(t, 0.22) } b.hat(t, 0.22); };
+    let wave = |by: f64, secs: f64| move |t: f64| 120.0 * (1.0 + by * (std::f64::consts::TAU * t / secs).sin());
+    match name {
+        "waltz150" => grid(150.0, waltz),
+        "waltz96" => grid(96.0, waltz),
+        "six8_60" => grid(60.0, six),
+        "six8_80" => grid(80.0, six),
+        "jazz136" => grid(136.0, jazz),
+        "jazz220" => grid(220.0, jazz),
+        "doublebass180" => grid(180.0, double),
+        "doublebass120" => grid(120.0, double),
+        "halftime140" => grid(140.0, half),
+        "halftime90" => grid(90.0, half),
+        "dnb174" => grid(174.0, dnb),
+        "offbeathouse124" => grid(124.0, offbeat),
+        "reggae76" => grid(76.0, reggae),
+        "reggae140" => grid(140.0, reggae),
+        "reggaeton95" => grid(95.0, dem),
+        "dotted130" => grid(130.0, dotted),
+        "samba104" => grid(104.0, samba),
+        "five168" => grid(168.0, five),
+        "seven_eighths210" => grid(210.0, seven),
+        "steady120" => along(walk(110.0, |_| 120.0), 110.0),
+        "drift+0.2" => along(walk(180.0, |t| 120.0 + 0.2 * t / 180.0), 180.0),
+        "drift+0.5" => along(walk(180.0, |t| 120.0 + 0.5 * t / 180.0), 180.0),
+        "drift+1" => along(walk(180.0, |t| 120.0 + t / 180.0), 180.0),
+        "drift+2" => along(walk(180.0, |t| 120.0 + 2.0 * t / 180.0), 180.0),
+        "live_wander" => along(walk(180.0, wave(0.006, 50.0)), 180.0),
+        "live_wander_small" => along(walk(180.0, wave(0.003, 40.0)), 180.0),
+        "other_intro" => along(run(0.1, 56, 112.0).chain(run(30.1, 299, 120.0)).collect(), 180.0),
+        "shift_outro" => along(run(0.1, 290, 120.0).chain(run(145.35, 70, 120.0)).collect(), 180.0),
+        "slower_end" => along(run(0.1, 310, 120.0).chain(run(155.1, 46, 110.0)).collect(), 180.0),
+        "ritard" => along(run(0.1, 330, 120.0).chain((0..20).scan(165.1, |t, k| { *t += 0.5 + 0.02 * k as f64; Some(*t) })).collect(), 180.0),
+        "free_intro" => {
+            let (mut b, all) = along(run(35.2, 240, 126.0).collect(), 150.0);
+            let mut t = 0.5;
+            while t < 35.0 {
+                let x = (b.noise().abs(), b.noise().abs());
+                b.note(t, [131.0, 165.0, 196.0, 220.0][(x.0 * 4.0) as usize % 4], 0.25, 1.0);
+                t += 0.5 + 0.8 * x.1 as f64;
+            }
+            (b, all)
+        }
+        _ => panic!("{name}"),
+    }
+}
+
+/// How far these beats are from the real ones between two places, in milliseconds. Half, double and a quarter of the tempo are right as far as they lie on beats; any other tempo never is.
+fn astray(p: &Place, real: &[f64], from: f64, to: f64) -> f64 {
+    let real: Vec<f64> = real.iter().copied().filter(|t| (from..to).contains(t)).collect();
+    // Where nobody can count there is no right answer.
+    if p.bpm <= 0.0 || real.len() < 8 || real[0] > from + 3.0 {
+        return f64::MAX;
+    }
+    let step = 60.0 / p.bpm;
+    let own = (real[real.len() - 1] - real[0]) / (real.len() - 1) as f64;
+    let Some(k) = [0.25, 0.5, 1.0, 2.0].into_iter().find(|k| (own / step / k - 1.0).abs() < 0.02) else { return f64::MAX };
+    if k >= 1.0 {
+        real.iter().map(|t| { let n = (t - p.beat_at) / step; (n - n.round()).abs() * step }).fold(0.0, f64::max) * 1000.0
+    } else {
+        let n = ((real[0] - p.beat_at) / step).ceil() as i64;
+        (n..).map(|n| p.beat_at + n as f64 * step).take_while(|t| *t <= real[real.len() - 1]).map(|t| real.iter().map(|r| (r - t).abs()).fold(1.0, f64::min)).fold(0.0, f64::max) * 1000.0
+    }
+}
+
+const RHYTHMS: [&str; 31] = ["waltz150", "waltz96", "six8_60", "six8_80", "jazz136", "jazz220", "doublebass180", "doublebass120", "halftime140", "halftime90", "dnb174", "offbeathouse124", "reggae76", "reggae140", "reggaeton95", "dotted130", "samba104", "five168", "seven_eighths210", "steady120", "drift+0.2", "drift+0.5", "drift+1", "drift+2", "live_wander", "live_wander_small", "other_intro", "shift_outro", "slower_end", "ritard", "free_intro"];
+
+#[test]
+fn wrong_beats_are_never_certain() {
+    let n: Vec<f64> = (0..RHYTHMS.len()).map(|i| i as f64).collect();
+    let (mut wrong, mut good) = (Vec::new(), Vec::new());
+    for (i, (secs, real, (m, first, last))) in every(&n, |i| { let (b, real) = rhythm(RHYTHMS[i as usize]); (b.0.len() as f64 / R, real, b.ear().mood()) }) {
+        let (name, whole) = (RHYTHMS[i as usize], Place { bpm: m.bpm, beat_at: m.beat_at, sure: m.sure });
+        for (part, p, from, to) in [("whole", whole, 0.0, secs), ("start", first, 0.0, 30.0), ("end", last, secs - 30.0, secs)] {
+            let off = astray(&p, &real, from, to);
+            println!("{name} {part}: {:.2} bpm, sure {:.2}, {}", p.bpm, p.sure, if off > 1e6 { "another tempo".into() } else { format!("{off:.0} ms off at most") });
+            if p.sure >= 0.7 {
+                if off > 30.0 { wrong.push((name, part, p, off)) } else { good.push(format!("{name} {part}")) }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // Declining everything would be right as well, but of no use.
+    for g in ["steady120 whole", "steady120 start", "steady120 end", "jazz136 start", "six8_80 start", "halftime140 end", "other_intro end", "shift_outro start", "shift_outro end", "slower_end start", "free_intro end", "drift+0.5 start", "drift+0.5 end"] {
+        assert!(good.iter().any(|x| x == g), "{g} is right, and should be certain: {good:?}");
+    }
+}
+
 #[test]
 fn silence_noise_and_odd_sound_have_no_beat() {
     assert_eq!(Band::new(40.0).mood(), Mood::default());
@@ -184,7 +349,7 @@ fn silence_noise_and_odd_sound_have_no_beat() {
     e.add(&[f32::NAN; 4096]);
     e.add(&[f32::INFINITY; 4096]);
     e.add(&drums(steady(120.0, 0.0), 40.0, 0.5).stereo());
-    let m = e.mood();
+    let m = e.mood().0;
     assert!((m.bpm - 120.0).abs() < 0.1 && m.energy.is_finite(), "{m:?}");
 }
 
@@ -209,43 +374,50 @@ fn feed(m: &Moods, turn: u64, sound: &[f32]) {
 fn a_song_is_known_while_it_plays_and_after_a_jump() {
     let (m, t, beat) = (Moods::default(), song("a", 100), drums(steady(120.0, 0.1), 100.0, 0.5).stereo());
     let secs = |a: f64, b: f64| &beat[(a * R) as usize * 2..(b * R) as usize * 2];
-    m.begin(1, &t, 0.0, true);
+    m.begin(1, &t, 0.0, 0);
     feed(&m, 1, secs(0.0, 29.0));
     assert!(m.of(&t).is_none());
     feed(&m, 1, secs(29.0, 31.0));
     let first = m.of(&t).unwrap();
     assert!((first.bpm - 120.0).abs() < 0.1 && off(&first, 0.1).abs() < 10.0, "{first:?}");
     // From another place on: less exact, so what was heard from the start stays.
-    m.begin(2, &t, 65.0, true);
+    m.jump(2, 65.0);
     feed(&m, 2, secs(65.0, 100.0));
     m.end(2);
     assert_eq!(m.of(&t), Some(first));
     let u = song("u", 100);
-    m.begin(3, &u, 65.0, true);
+    m.begin(3, &u, 65.0, 0);
     feed(&m, 3, secs(65.0, 100.0));
     m.end(3);
     let late = m.of(&u).unwrap();
     assert!((late.bpm - 120.0).abs() < 0.1 && late.sure <= 0.5 && off(&late, 65.1).abs() < 10.0, "{late:?}");
+    let (first, last) = m.places(&u).unwrap();
+    assert!(first.is_none() && last.is_some_and(|l| l.sure <= 0.5), "{last:?}");
     // Heard whole: more certain, and not listened to again.
-    m.begin(4, &u, 0.0, true);
+    m.begin(4, &u, 0.0, 0);
     feed(&m, 4, &beat);
     m.end(4);
     assert!(m.of(&u).unwrap().sure > 0.7);
-    m.begin(5, &u, 0.0, true);
+    let (first, last) = m.places(&u).unwrap();
+    let (first, last) = (first.unwrap(), last.unwrap());
+    assert!(first.sure > 0.7 && last.sure > 0.7 && (first.beat_at - 0.1).abs() < 0.01, "{first:?} {last:?}");
+    let n = (last.beat_at - 0.1) / 0.5;
+    assert!((70.0..70.6).contains(&last.beat_at) && (n - n.round()).abs() < 0.02, "{last:?}");
+    m.begin(5, &u, 0.0, 0);
     assert!(m.lock().taps.iter().all(|t| t.0 != 5));
     // A Spotify song that came from YouTube: its beats may lie elsewhere in the real one.
     let w = song("w", 100);
-    m.begin(8, &w, 0.0, false);
+    m.begin(8, &w, 0.0, 1);
     feed(&m, 8, secs(0.0, 31.0));
     assert!(m.of(&w).unwrap().sure <= 0.5);
     // Sound of a turn nobody knows, a short piece, a live stream without a length.
     feed(&m, 99, secs(0.0, 1.0));
     let v = song("v", 0);
-    m.begin(6, &v, 50.0, true);
+    m.begin(6, &v, 50.0, 0);
     feed(&m, 6, secs(0.0, 5.0));
     m.end(6);
     assert!(m.of(&v).is_none());
-    m.begin(7, &v, 0.0, true);
+    m.begin(7, &v, 0.0, 0);
     feed(&m, 7, secs(0.0, 32.0));
     assert!(m.of(&v).is_some() && m.count() == 4);
 }
@@ -254,12 +426,12 @@ fn a_song_is_known_while_it_plays_and_after_a_jump() {
 fn the_song_that_fades_out_is_still_listened_to() {
     let (m, a, b) = (Moods::default(), song("a", 40), song("b", 40));
     let beat = drums(steady(120.0, 0.1), 31.0, 0.5).stereo();
-    m.begin(1, &a, 0.0, true);
+    m.begin(1, &a, 0.0, 0);
     feed(&m, 1, &beat[..beat.len() / 2]);
-    m.begin(2, &b, 0.0, true);
+    m.begin(2, &b, 0.0, 0);
     feed(&m, 1, &beat[beat.len() / 2..]);
     assert!(m.of(&a).is_some() && m.of(&b).is_none());
-    m.begin(3, &b, 0.0, true);
+    m.begin(3, &b, 0.0, 0);
     assert_eq!(m.lock().taps.iter().map(|t| t.0).collect::<Vec<_>>(), [2, 3]);
 }
 
@@ -281,22 +453,24 @@ fn lyrics_tell_about_singing() {
 #[test]
 fn the_file_is_small_and_forgets_the_oldest() {
     let mut b = Book::default();
-    let one = |i: u64| Known { mood: Mood { bpm: 60.0 + i as f64 / 77.0, energy: 0.25, voice: 0.5, beat_at: 0.1234, sure: 0.9, clear: 0.33 }, heard: 200 + (i % 100) as u32, start: i % 2 == 0, words: (i % 102) as u32, turn: 0 };
+    let one = |i: u64| Known { mood: Mood { bpm: 60.0 + i as f64 / 77.0, energy: 0.25, voice: 0.5, beat_at: 0.1234, sure: 0.9, clear: 0.33 }, heard: 200 + (i % 100) as u32, start: i % 2 == 0, words: (i % 102) as u32, turn: 0, first: Place { bpm: 120.5, beat_at: 0.25, sure: 0.805 }, last: Place { bpm: 121.0, beat_at: 1234.5, sure: 0.3 }, other: i.wrapping_mul(0x9e37_79b9_7f4a_7c15), whole: i % 3 == 0 };
     (0..SONGS as u64 + 5).for_each(|i| b.put(i, one(i)));
     assert!(b.songs.len() == SONGS && !b.songs.contains_key(&4) && b.songs.contains_key(&5));
     let j = serde_json::to_vec(&b).unwrap();
+    let k = serde_json::from_slice::<Book>(&j).unwrap().songs[&9];
+    assert!(k.first == Place { bpm: 120.5, beat_at: 0.25, sure: 0.8 } && k.last.beat_at == 1234.5 && k.last.sure <= 0.3);
     println!("{} songs take {} KB", SONGS, j.len() / 1024);
-    assert!(j.len() < 800_000);
+    assert!(j.len() < 1_200_000);
     let back: Book = serde_json::from_slice(&j).unwrap();
     for (k, s) in &b.songs {
         let o = back.songs[k];
-        assert!((s.mood.bpm - o.mood.bpm).abs() < 1e-5 && (s.mood.beat_at - o.mood.beat_at).abs() < 1e-4 && (s.heard, s.start, s.words) == (o.heard, o.start, o.words));
+        assert!((s.mood.bpm - o.mood.bpm).abs() < 1e-5 && (s.mood.beat_at - o.mood.beat_at).abs() < 1e-4 && (s.heard, s.start, s.words, s.other, s.whole) == (o.heard, o.start, o.words, o.other, o.whole));
     }
     // The order stays: the next one still pushes out the oldest.
     let mut back = back;
     back.put(77_777, one(1));
     assert!(!back.songs.contains_key(&5) && back.songs.contains_key(&6));
-    let odd: Book = serde_json::from_str(r#"{"songs":[["zz",[1,2,3,4,5,6,7,8,9]],["0a",[4294967295,4294967295,999,999,999,999,1,7,999]]]}"#).unwrap();
+    let odd: Book = serde_json::from_str(r#"{"songs":[["zz",[1,2,3,4,5,6,7,8,9,1,1,1,1,1,1,1,1]],["0a",[4294967295,4294967295,999,999,999,999,1,7,999,4294967295,1,999,1,1,1,1,1]]]}"#).unwrap();
     assert!(odd.songs.len() == 1 && odd.songs[&10].mood.energy == 1.0);
     assert!(serde_json::from_str::<Book>("{}").unwrap().songs.is_empty());
 }
@@ -331,24 +505,131 @@ fn wav(name: &str, sound: &[f32]) -> PathBuf {
     p
 }
 
+/// A reader of its own, as the program has one.
+fn reader() -> crate::energy::Energy {
+    crate::energy::Energy::default()
+}
+
+fn wait(f: impl Fn() -> bool) -> bool {
+    (0..1500).any(|_| { std::thread::sleep(Duration::from_millis(20)); f() })
+}
+
 #[test]
 fn files_are_read_ahead_one_after_the_other() {
     let p = wav("ahead", &drums(steady(125.0, 0.2), 35.0, 0.5).stereo());
-    let (m, a, b, gone) = (Moods::default(), song("a", 35), song("b", 0), song("gone", 35));
-    m.read_all([(a.clone(), p.clone()), (gone.clone(), p.with_extension("gone")), (b.clone(), p.clone())].into_iter());
-    m.read_soon(&song("c", 35), p.clone());
-    let wait = || (0..3000).any(|_| { std::thread::sleep(Duration::from_millis(20)); !m.lock().reading });
-    assert!(wait());
+    let brief = wav("brief", &drums(steady(125.0, 0.2), 12.0, 0.5).stereo());
+    let (m, r, a, b, gone, short) = (Moods::default(), reader(), song("a", 35), song("b", 0), song("gone", 35), song("short", 12));
+    let list = || [(a.clone(), p.clone()), (gone.clone(), p.with_extension("gone")), (b.clone(), p.clone()), (short.clone(), brief.clone())].into_iter();
+    let mut todo = m.todo(list());
+    todo.mains = || true;
+    assert_eq!(m.1.now(), (State::Busy, 0, 4, 0));
+    r.soon(m.item(&song("c", 35), p.clone()));
+    r.idle(todo);
+    assert!(wait(|| m.1.now().0 == State::Done), "{:?}", m.1.now());
+    assert_eq!(m.1.now(), (State::Done, 3, 4, 1));
     for t in [&a, &b, &song("c", 35)] {
         let k = m.of(t).unwrap();
         assert!((k.bpm - 125.0).abs() < 0.1 && off(&k, 0.2).abs() < 10.0 && k.sure > 0.7, "{k:?}");
+        assert!(m.places(t).unwrap().1.is_some_and(|l| l.sure > 0.7));
     }
-    // What is known or can't be read isn't tried again.
-    assert!(m.of(&gone).is_none() && m.lock().bad.len() == 1);
-    m.read_all([(a, p.clone()), (gone, p.clone())].into_iter());
-    assert!(wait() && m.count() == 3);
+    // A short file is known too, and isn't read each time.
+    assert!(m.of(&short).is_some() && m.of(&gone).is_none() && m.count() == 4);
+    assert_eq!(m.todo(list()).items.len(), 1);
+    // How loud the songs are at each place isn't kept of those that don't play.
+    assert!(r.steps(Some(&a)) == [0; crate::energy::STEPS]);
+    let _ = (std::fs::remove_file(p), std::fs::remove_file(brief));
+}
+
+#[test]
+fn reading_ahead_waits_for_the_mains_and_for_the_other_window() {
+    let p = wav("waits", &drums(steady(125.0, 0.2), 31.0, 0.5).stereo());
+    let (m, r, a) = (Moods::default(), reader(), song("a", 31));
+    let todo = |mains: fn() -> bool, turn: Option<PathBuf>, room: usize| { let mut t = m.todo([(a.clone(), p.clone())].into_iter()); (t.mains, t.turn, t.room) = (mains, turn, room); r.idle(t) };
+    todo(|| false, None, 9);
+    assert!(wait(|| m.1.now().0 == State::Battery) && m.count() == 0);
+    let lock = p.with_extension("lock");
+    let other = std::fs::File::create(&lock).unwrap();
+    other.lock().unwrap();
+    todo(|| true, Some(lock.clone()), 9);
+    assert!(wait(|| m.1.now().0 == State::Other) && m.count() == 0);
+    todo(|| true, None, 0);
+    assert!(wait(|| m.1.now().0 == State::Full) && m.count() == 0);
+    // Switched off, nothing is read.
+    r.idle(m.nothing());
+    assert_eq!(m.1.now().0, State::Off);
+    drop(other);
+    todo(|| true, Some(lock.clone()), 9);
+    assert!(wait(|| m.count() == 1));
+    let _ = (std::fs::remove_file(p), std::fs::remove_file(lock));
+}
+
+#[test]
+fn a_file_that_was_replaced_is_listened_to_again() {
+    let p = wav("replaced", &drums(steady(125.0, 0.2), 35.0, 0.5).stereo());
+    let m = Moods::default();
+    let t = Track { service: Service::Local, ..song(&p.to_string_lossy(), 35) };
+    let go = || {
+        let r = reader();
+        let mut l = m.todo([(t.clone(), p.clone())].into_iter());
+        l.mains = || true;
+        assert_eq!(l.items.len(), 1, "the file is looked at each time");
+        r.idle(l);
+        assert!(wait(|| m.1.now().0 == State::Done));
+        m.of(&t).unwrap().bpm
+    };
+    assert!((go() - 125.0).abs() < 0.1);
+    wav("replaced", &drums(steady(100.0, 0.2), 36.0, 0.5).stereo());
+    assert!((go() - 100.0).abs() < 0.1);
+    // The same while it plays: another stamp is another song.
+    m.begin(1, &t, 0.0, 77);
+    feed(&m, 1, &drums(steady(140.0, 0.2), 35.0, 0.5).stereo());
+    m.end(1);
+    assert!((m.of(&t).unwrap().bpm - 140.0).abs() < 0.1);
+    m.begin(2, &t, 0.0, 77);
+    assert!(m.lock().taps.iter().all(|t| t.0 != 2), "known");
+    m.begin(3, &t, 0.0, 78);
+    assert!(m.lock().taps.iter().any(|t| t.0 == 3));
     let _ = std::fs::remove_file(p);
-    assert!(!near(Path::new("\\\\server\\music\\a.mp3")) && !near(Path::new("a.mp3")));
+}
+
+#[test]
+fn what_is_known_is_written_and_read_again() {
+    let dir = std::env::temp_dir().join(format!("tp-mood-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("moods.json");
+    let name = file.to_str().unwrap();
+    let (one, two, t, u) = (Moods::default(), Moods::default(), song("a", 100), song("b", 100));
+    let beat = drums(steady(120.0, 0.1), 100.0, 0.5).stereo();
+    // Nothing new, nothing written.
+    one.save_to(name);
+    assert!(!file.exists());
+    for (m, t) in [(&one, &t), (&two, &u)] {
+        m.load_from(name);
+        m.begin(1, t, 0.0, 5);
+        feed(m, 1, &beat);
+        m.end(1);
+    }
+    // While another window writes, it waits, and then leaves it for the next time.
+    let other = std::fs::File::create(file.with_extension("lock")).unwrap();
+    other.lock().unwrap();
+    one.save_to(name);
+    assert!(!file.exists() && one.lock().fresh.len() == 1);
+    drop(other);
+    std::thread::scope(|s| { s.spawn(|| one.save_to(name)); s.spawn(|| two.save_to(name)); });
+    assert!(one.lock().fresh.is_empty() && two.lock().fresh.is_empty());
+    let back = Moods::default();
+    back.load_from(name);
+    for (m, t) in [(&one, &t), (&two, &u)] {
+        let (a, b) = (m.of(t).unwrap(), back.of(t).unwrap());
+        assert!((a.bpm - b.bpm).abs() < 1e-4 && (a.beat_at - b.beat_at).abs() < 1e-3 && b.sure <= a.sure && b.sure > a.sure - 0.02, "{a:?} {b:?}");
+        let (a, b) = (m.places(t).unwrap(), back.places(t).unwrap());
+        for (a, b) in [(a.0, b.0), (a.1, b.1)] {
+            let (a, b) = (a.unwrap(), b.unwrap());
+            assert!((a.bpm - b.bpm).abs() < 1e-2 && (a.beat_at - b.beat_at).abs() < 1e-3 && b.sure <= a.sure && b.sure > 0.7, "{a:?} {b:?}");
+        }
+        assert_eq!(back.lock().known(key(t)), Some(5));
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// What it costs, and what it says about real songs. Nothing is heard and nothing is kept.
@@ -358,7 +639,7 @@ fn files_are_read_ahead_one_after_the_other() {
 fn live_moods() {
     let show = |name: &str, mut s: Song| {
         let (at, mut e, mut used) = (Instant::now(), Ear::new(), Duration::ZERO);
-        while e.secs() < MOST && s.next().is_ok_and(|n| n) {
+        while s.next().is_ok_and(|n| n) {
             let t = Instant::now();
             e.add(&s.out);
             used += t.elapsed();

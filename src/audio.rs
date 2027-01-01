@@ -1,5 +1,6 @@
 //! The one output device. Both services push sound into a short buffer; the device takes it from there.
 use crate::dsp::{Dsp, Equalizer, FFT};
+use crate::energy::Energy;
 use crate::spatial::Surround;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
@@ -67,6 +68,7 @@ struct Shared {
     late: AtomicU32,
     broken: AtomicBool,
     moods: crate::mood::Moods,
+    energy: Energy,
 }
 
 struct Heard {
@@ -85,6 +87,7 @@ pub struct Feed(Arc<Shared>);
 impl Feed {
     /// Add left and right samples. Waits while the buffer is full. False when this song is no longer wanted.
     pub fn push(&self, turn: u64, mut sound: &[f32]) -> bool {
+        self.0.energy.add(turn, sound);
         self.0.moods.add(turn, sound);
         let mut r = self.0.ring.lock().unwrap();
         while !sound.is_empty() {
@@ -101,6 +104,7 @@ impl Feed {
     }
     /// No more sound will come for this song.
     pub fn end(&self, turn: u64) {
+        self.0.energy.end(turn);
         self.0.moods.end(turn);
         let mut r = self.0.ring.lock().unwrap();
         if r.turn == turn {
@@ -134,6 +138,7 @@ impl Output {
             late: AtomicU32::new(0),
             broken: AtomicBool::new(false),
             moods: crate::mood::all().clone(),
+            energy: Energy::default(),
         });
         Output { shared, stream: None, device: None }
     }
@@ -145,6 +150,11 @@ impl Output {
     /// What is known about the songs that were heard.
     pub fn moods(&self) -> &crate::mood::Moods {
         &self.shared.moods
+    }
+
+    /// How loud the songs are at each place.
+    pub fn energy(&self) -> Energy {
+        self.shared.energy.clone()
     }
 
     fn default_device() -> Option<(cpal::Device, String)> {
@@ -423,6 +433,23 @@ mod tests {
         assert_eq!(o.position(), 30.0);
         f.end(a);
         assert!(!o.finished());
+    }
+
+    #[test]
+    fn each_song_gets_the_loudness_of_its_own_sound() {
+        let song = |id: &str| crate::model::Track { service: crate::model::Service::YouTube, id: id.into(), title: "".into(), artist: "".into(), secs: 2, cover: None };
+        let (o, a, b) = (Output::new(), song("a"), song("b"));
+        let (f, e) = (o.feed(), o.energy());
+        let one = o.start(0.0);
+        e.begin(one, &a, 0.0, 0);
+        assert!(f.push(one, &[0.5; RATE as usize]));
+        let two = o.start_over(0.0, 5.0);
+        e.begin(two, &b, 0.0, 0);
+        // Both decode at once while the first fades out.
+        assert!(f.push(two, &[0.02; RATE as usize]) && f.push(one, &[0.5; RATE as usize / 2]));
+        let (a, b) = (e.steps(Some(&a)), e.steps(Some(&b)));
+        assert!(a[..40].iter().all(|v| *v == a[0]) && b[..28].iter().all(|v| *v == b[0]) && a[0] > b[0] && b[0] > 0, "{a:?} {b:?}");
+        assert!(a[50] == 0 && b[35] == 0);
     }
 
     #[test]

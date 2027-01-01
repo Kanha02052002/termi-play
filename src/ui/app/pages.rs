@@ -268,8 +268,8 @@ impl App {
         o.extend([press('E', "Equalizer"), press('S', "Surround sound"), Row::Blank, head("DOWNLOADS")]);
         o.extend([Dir, Name, Folders, AtOnce, Exists, PlaySaved, Tags, Cover, Words].map(Row::Set));
         o.extend([Row::Blank, head("LOOK")]);
-        o.extend([Density, Effects, Turns].map(Row::Set));
-        o.extend([press('t', "Themes"), press('v', "Visualizers"), Row::Blank, head("OTHER"), press('i', "Accounts and memory"), press('?', "Every key")]);
+        o.extend([Density, Effects, Turns, Ambient].map(Row::Set));
+        o.extend([press('t', "Themes"), press('v', "Visualizers"), Row::Blank, head("OTHER"), Row::Set(Listen), press('i', "Accounts and memory"), press('?', "Every key")]);
         o
     }
 
@@ -295,6 +295,8 @@ impl App {
             SetRow::Density => ("Song rows", if s.roomy { "roomy" } else { "compact" }.into(), ""),
             SetRow::Effects => ("Effects", s.effects.clone(), "full, calm or off"),
             SetRow::Turns => ("New visualizer", match s.visualizer_turns.as_str() { "song" => "every song", "time" => "every 30 s", _ => "never" }.into(), "changes by itself"),
+            SetRow::Ambient => ("Ambient light", self.ambient_set().into(), "the cover's colours around the edges: off, soft or full"),
+            SetRow::Listen => ("Listen ahead", on(s.listen == Some(true)), "listen to the music on this PC in the background, to find songs by a description"),
         }
     }
 
@@ -331,6 +333,11 @@ impl App {
             SetRow::Density => return self.job(Job::Density),
             SetRow::Effects => return self.next_effects(),
             SetRow::Turns => s.visualizer_turns = turn(["never", "song", "time"], match s.visualizer_turns.as_str() { "song" => "song", "time" => "time", _ => "never" }, v).into(),
+            SetRow::Ambient => return self.next_ambient(d),
+            SetRow::Listen => {
+                s.listen = Some(s.listen != Some(true));
+                self.cmds.push(Cmd::Learn);
+            }
             SetRow::Dir => {
                 let was = s.saving.dir.as_ref().map_or(String::new(), |p| p.display().to_string());
                 self.ask(Ask::SaveDir);
@@ -830,7 +837,7 @@ impl App {
     }
 
     /// Songs that came from outside: dropped files, or an order from another terminal.
-    pub(super) fn bring(&mut self, name: String, tracks: Vec<Track>, play: bool) {
+    fn bring(&mut self, name: String, tracks: Vec<Track>, play: bool) {
         let n = tracks.len();
         let Some(first) = tracks.first().cloned() else { return self.say("There is no music in it.") };
         if play {

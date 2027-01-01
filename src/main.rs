@@ -2,6 +2,7 @@
 mod audio;
 mod browser;
 mod dsp;
+mod energy;
 mod engine;
 mod explore;
 mod history;
@@ -16,6 +17,7 @@ mod net;
 mod playlist;
 mod queue;
 mod remote;
+mod repair;
 mod save;
 mod skip;
 mod spatial;
@@ -46,6 +48,8 @@ use youtube::Login;
 pub enum Msg {
     Input(Input),
     App(Event),
+    /// News from the work with this number; from work that was stopped it is no news.
+    Work(u64, Event),
     Opened(u64, Opened),
     Broke(u64, String, bool),
     /// Spotify is connected, with the number of the sign-in it belongs to.
@@ -211,6 +215,7 @@ fn run() -> Result<(), String> {
     app.restore(store::load::<Session>("session.json"));
     if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
         app.theme = ui::theme::find("Terminal");
+        app.ambient.never = true;
     }
 
     // Windows Terminal always understands these codes; the older console window has to be told.
@@ -255,10 +260,12 @@ fn run() -> Result<(), String> {
         youtube_try: Arc::default(),
         drag: None,
         work: Arc::default(),
+        work_number: 0,
         link_try: Arc::default(),
         panel: None,
         hits: None,
         saved: Instant::now(),
+        measured: Instant::now(),
         saver: None,
         words: None,
         stopped: Arc::default(),
@@ -266,6 +273,7 @@ fn run() -> Result<(), String> {
     };
     mood::all().load();
     main.app.tastes = mood::all().clone();
+    main.engine.out.energy().load();
     if !youtube::has_tool() {
         main.app.warn(youtube::MISSING);
     }
@@ -290,6 +298,7 @@ fn run() -> Result<(), String> {
     main.hello();
     main.forever(rx);
     main.save_session(true);
+    main.engine.out.energy().save();
     mood::all().save();
     Ok(())
 }
@@ -346,12 +355,15 @@ struct Main {
     youtube_try: Arc<AtomicBool>,
     /// Stops the work on a playlist.
     work: Arc<AtomicBool>,
+    work_number: u64,
     link_try: Arc<AtomicBool>,
     panel: Option<media::Panel>,
     /// What a mouse drag started on.
     drag: Option<(Act, usize, usize)>,
     hits: Option<ui::paint::Screen>,
     saved: Instant,
+    /// When the loudness of songs was last saved.
+    measured: Instant,
     /// Saves songs; there is none until the first one is wanted.
     saver: Option<Arc<save::Saver>>,
     /// Songs whose lyrics are looked up before they are saved.
@@ -479,7 +491,7 @@ impl Main {
             if self.engine.playing() && self.app.pending.is_none() {
                 self.app.at = self.engine.out.position();
             }
-            if self.app.stage_seen() && self.app.sounding() && self.app.set.effects != "off" {
+            if (self.app.stage_seen() || self.app.glowing()) && self.app.sounding() && self.app.set.effects != "off" {
                 self.engine.heard(&mut sound);
                 levels.bands(&sound[..], &mut want);
                 dsp::wave(&sound, &mut self.app.wave);
@@ -515,6 +527,8 @@ impl Main {
                     Msg::Input(Input::Paste(s)) => self.app.paste(&s),
                     Msg::Input(_) => {}
                     Msg::App(e) => self.app.hear(e),
+                    Msg::Work(n, e) if n == self.work_number => self.app.hear(e),
+                    Msg::Work(..) => {}
                     Msg::Opened(n, r) => self.engine.opened(n, r),
                     Msg::Broke(turn, e, gone) => self.engine.broke(turn, e, gone),
                     Msg::Spotify(n, s, name) => self.spotify_ready(n, s, name),
@@ -525,6 +539,7 @@ impl Main {
                     }
                     Msg::YouTube(l) => self.app.set.youtube = Some(l),
                     Msg::Cover(t, b) => {
+                        self.app.hear(ui::ambient::news(&t, &b));
                         let id = self.pictures.add(b);
                         self.app.hear(Event::Cover(t, id));
                     }
@@ -541,6 +556,10 @@ impl Main {
             }
             if self.saved.elapsed() > Duration::from_secs(15) {
                 self.save_session(false);
+                // Closing the window ends the program at once, so what was learned mustn't wait for the next song.
+                if self.measured.elapsed() > Duration::from_secs(60) {
+                    self.save_energy();
+                }
             }
             pace.step("saving");
 
@@ -569,6 +588,7 @@ impl Main {
                 drawn = now;
                 if w >= 4 && h >= 4 {
                     self.app.resize(w, h);
+                    self.app.energy = self.engine.out.energy().steps(self.app.now());
                     let s = ui::draw::draw(&self.app, self.pics);
                     pace.step("drawing");
                     let mut bytes = painter.paint(&s, &mut self.pictures).to_string();
@@ -662,7 +682,7 @@ impl Main {
                 News::Started(t) => {
                     self.app.hear(Event::Started(t));
                     self.app.borrow(self.engine.borrowed());
-                    self.aside(|_| mood::all().save());
+                    self.save_energy();
                     continue;
                 }
                 News::Failed(t, e, gone) => Event::Failed(t, e, gone),
@@ -740,7 +760,10 @@ impl Main {
                 let _ = w.tx.send(Msg::App(Event::Say(m, r.added == 0)));
                 Ok(None)
             }),
-            Cmd::StopWork => self.work.store(true, Relaxed),
+            Cmd::StopWork => {
+                self.work.store(true, Relaxed);
+                self.work_number += 1;
+            }
             Cmd::Link(s, app) => {
                 self.link_try.store(true, Relaxed);
                 self.link_try = Arc::default();
@@ -757,7 +780,7 @@ impl Main {
             Cmd::Search(seq, text) => self.search(seq, text),
             Cmd::Load(id) => self.load(id),
             Cmd::Cover(t) => {
-                if t.service == Service::Local && self.pics {
+                if t.service == Service::Local && (self.pics || self.app.wants_tones()) {
                     self.aside(move |tx| {
                         // A picture in the file that can't be shown may have a better one beside it.
                         let p = std::path::Path::new(&*t.id);
@@ -765,7 +788,7 @@ impl Main {
                             let _ = tx.send(Msg::Cover(t, b));
                         }
                     });
-                } else if let Some(url) = t.cover.clone().filter(|_| self.pics) {
+                } else if let Some(url) = t.cover.clone().filter(|_| self.pics || self.app.wants_tones()) {
                     self.aside(move |tx| {
                         if let Some(b) = net::bytes(&url, 600_000).ok().and_then(|b| ui::pic::read(&b)) {
                             let _ = tx.send(Msg::Cover(t, b));
@@ -851,6 +874,27 @@ impl Main {
                 let _ = w.tx.send(Msg::App(Event::Versions(found, list, missing)));
                 Ok(None)
             }),
+            Cmd::Repair(n, p, before) => {
+                let here = self.engine.files.keys().cloned().collect();
+                self.work(move |w| {
+                    let search = |words: &str, s: Service| match (s, &w.session) {
+                        (Service::Spotify, Some(s)) => spotify::search(s, words),
+                        (Service::Spotify, None) => Ok(Vec::new()),
+                        _ => youtube::search(words),
+                    };
+                    let found = repair::repair(&p, &here, before, &repair::Web { check: &repair::check, search: &search, stop: &w.stop, tell: &|s| w.tell(s), rest: repair::REST });
+                    // Also after a stop: what was found is kept. The number tells whether it still counts.
+                    let _ = w.tx.send(Msg::App(Event::Repaired(n, found)));
+                    Ok(None)
+                })
+            }
+            Cmd::Best(t) => {
+                let session = self.engine.spotify.as_ref().map(|s| s.session.clone());
+                self.aside(move |tx| {
+                    let r = repair::copies(&t, &|words| session.as_ref().map(|s| spotify::search(s, words).unwrap_or_default()));
+                    let _ = tx.send(Msg::App(Event::Best(t, r)));
+                });
+            }
             Cmd::Scan => self.scan(),
             Cmd::Dropped(paths) => self.dropped(paths),
             Cmd::SaveHistory => {
@@ -883,16 +927,27 @@ impl Main {
             }
             Cmd::Describe(line, songs) => {
                 let seed = self.app.clock;
-                self.aside(move |tx| _ = tx.send(Msg::App(Event::Described(Box::new(mood::words::answer(&line, &songs, mood::of, seed))))));
+                let saved: std::collections::HashMap<(Service, Arc<str>), std::path::PathBuf> = self.app.downloads.iter().map(|(t, p)| ((t.service, t.id.clone()), p.clone())).collect();
+                self.aside(move |tx| {
+                    let here = |t: &Track| match t.service {
+                        Service::Local => std::path::Path::new(&*t.id).is_file(),
+                        s => saved.get(&(s, t.id.clone())).is_some_and(|p| p.is_file()),
+                    };
+                    let a = mood::words::answer(&line, &songs, mood::of, here, win::online(), seed);
+                    let _ = tx.send(Msg::App(Event::Described(Box::new(a))));
+                });
             }
             Cmd::Learn => self.learn(),
         }
     }
 
-    /// Listen to the songs on this PC while there is nothing better to do.
+    /// Listen to the songs on this PC while there is nothing better to do, when that is wanted.
     fn learn(&self) {
+        let m = &self.app.tastes;
         let songs = self.app.downloads.iter().cloned().chain(self.app.music.iter().map(|s| (ui::app::track_of(s), s.path.clone())));
-        self.app.tastes.read_all(songs);
+        let mut list = if self.app.set.listen == Some(true) { m.todo(songs) } else { m.nothing() };
+        list.turn = Some(store::data_dir().join("moods-reading.lock"));
+        self.engine.out.energy().idle(list);
     }
 
     /// Tell the player which songs it finds on this PC.
@@ -1048,14 +1103,16 @@ impl Main {
     fn work(&mut self, f: impl FnOnce(&Work) -> Result<Option<(String, Vec<Track>, usize)>, String> + Send + 'static) {
         self.work.store(true, Relaxed);
         self.work = Arc::default();
+        self.work_number += 1;
+        let number = self.work_number;
         let (stop, session) = (self.work.clone(), self.engine.spotify.as_ref().map(|s| s.session.clone()));
         self.aside(move |tx| {
-            let w = Work { tx: tx.clone(), stop, session };
+            let w = Work { tx: tx.clone(), number, stop, session };
             let r = f(&w);
             // After a stop, newer work may be showing its own progress already.
             let stopped = w.stop.load(Relaxed);
             if !stopped {
-                let _ = tx.send(Msg::App(Event::Work(None)));
+                let _ = tx.send(Msg::Work(number, Event::Work(None)));
             }
             let _ = match r {
                 // What a stop left behind in an account is still worth knowing.
@@ -1183,6 +1240,15 @@ impl Main {
         self.save_settings();
     }
 
+    fn save_energy(&mut self) {
+        self.measured = Instant::now();
+        let e = self.engine.out.energy();
+        self.aside(move |_| {
+            e.save();
+            mood::all().save();
+        });
+    }
+
     fn save_settings(&mut self) {
         if self.app.set != self.kept.0 {
             // Another window may have signed in or out since; only a change made here counts.
@@ -1286,6 +1352,7 @@ fn wanted(p: &playlist::Playlist) -> Vec<playlist::Wanted> {
 
 struct Work {
     tx: Sender<Msg>,
+    number: u64,
     stop: Arc<AtomicBool>,
     session: Option<librespot_core::Session>,
 }
@@ -1293,7 +1360,7 @@ struct Work {
 impl Work {
     fn tell(&self, s: String) {
         if !self.stop.load(Relaxed) {
-            let _ = self.tx.send(Msg::App(Event::Work(Some(s))));
+            let _ = self.tx.send(Msg::Work(self.number, Event::Work(Some(s))));
         }
     }
 

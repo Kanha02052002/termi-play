@@ -1,6 +1,6 @@
 //! "Describe it": a line of words becomes a queue from the user's own songs.
 use super::*;
-use crate::mood::words::Answer;
+use crate::mood::{State, words::Answer};
 
 const EXAMPLES: [&str; 4] = ["calm, no singing, 2 hours", "happy and fast, 20 songs", "slow songs, 45 minutes", "over 120 bpm for an hour, not sad"];
 
@@ -18,7 +18,7 @@ pub struct Described {
 
 impl Default for Described {
     fn default() -> Self {
-        Described { line: String::new(), busy: false, answer: None, list: Arc::new(List { from: "described".into(), name: String::new(), tracks: Vec::new() }), known: 0 }
+        Described { line: String::new(), busy: false, answer: None, list: Arc::new(List { from: crate::queue::DESCRIBED.into(), name: String::new(), tracks: Vec::new() }), known: 0 }
     }
 }
 
@@ -26,15 +26,25 @@ impl App {
     /// The key for it: a new description, also when one is open.
     pub(super) fn describe(&mut self) {
         if self.mode != Mode::Describe {
-            self.described.known = self.tastes.count();
+            self.opened();
             self.overlay(Mode::Describe);
         }
         self.go(1);
         self.ask(Ask::Describe);
     }
 
+    /// Only who uses this page has the songs on this PC listened to, and can switch that off again.
+    fn opened(&mut self) {
+        self.described.known = self.tastes.count();
+        if self.set.listen.is_none() {
+            self.set.listen = Some(true);
+            self.cmds.extend([Cmd::Save, Cmd::Learn]);
+        }
+    }
+
     pub(super) fn described_as(&mut self, line: String) {
         if self.mode != Mode::Describe {
+            self.opened();
             self.overlay(Mode::Describe);
         }
         let d = &mut self.described;
@@ -59,7 +69,7 @@ impl App {
         }
         self.held(1, |s| {
             let d = &mut s.described;
-            d.list = Arc::new(List { from: "described".into(), name: cut(&a.line, 40), tracks: a.tracks.clone() });
+            d.list = Arc::new(List { from: crate::queue::DESCRIBED.into(), name: cut(&a.line, 40), tracks: a.tracks.clone() });
             (d.busy, d.answer) = (false, Some(a));
         });
         if self.mode == Mode::Describe {
@@ -83,6 +93,9 @@ impl App {
                 o.extend([go(Wanted::Play, format!("Play {}", if a.tracks.len() == 1 { "this song".into() } else { format!("these {n}") })), go(Wanted::Add, "Add them to the queue".into())]);
             }
             o.push(go(Wanted::Change, "Change the words".into()));
+            if matches!(self.tastes.1.now().0, State::Busy | State::Battery | State::Other) {
+                o.extend(self.listening().map(Row::Note));
+            }
             if !a.tracks.is_empty() {
                 o.extend([Row::Blank, head("SONGS")]);
                 o.extend(d.list.tracks.iter().enumerate().map(|(i, t)| Row::Song(t, From::Described(i))));
@@ -100,9 +113,31 @@ impl App {
             Row::Note("Length: 2 hours, 90 minutes, 20 songs.".into()),
             Row::Note("An artist of your songs, and Spotify, YouTube or this PC. \"Not\" works before each.".into()),
             Row::Blank,
-            Row::Note(format!("TermiPlay has listened to {} so far. It learns from every song you play, and reads those on this PC by itself. Nothing of it leaves this PC.", count(d.known, "song"))),
+            Row::Note(format!("TermiPlay has listened to {} so far. It learns from every song you play. Nothing of it leaves this PC.", count(d.known, "song"))),
         ]);
+        o.extend(self.listening().map(Row::Note));
         o
+    }
+
+    /// How far listening to the songs on this PC is.
+    fn listening(&self) -> Option<String> {
+        let (state, known, all, missed) = self.tastes.1.now();
+        if state == State::Off {
+            return Some("The music on this PC isn't listened to in the background. Settings has a switch for it.".into());
+        }
+        if all == 0 {
+            return None;
+        }
+        let far = format!("{known} of {} on this PC listened to.", count(all, "song"));
+        let more = match state {
+            State::Busy => " It goes on in the background. Settings has a switch for it.".into(),
+            State::Battery => " It waits until this PC is plugged in.".into(),
+            State::Other => " Another TermiPlay window goes on with it.".into(),
+            State::Full => format!(" That is as far as it goes: TermiPlay listens to at most {} songs in advance. The others follow when you play them.", crate::mood::AHEAD),
+            _ => String::new(),
+        };
+        let missed = if missed > 0 { format!(" {} can't be read, or {} on a drive that isn't built in.", count(missed, "song"), if missed == 1 { "is" } else { "are" }) } else { String::new() };
+        Some(format!("{far}{more}{missed}"))
     }
 
     pub(super) fn described_job(&mut self, w: Wanted) {
@@ -119,7 +154,9 @@ impl App {
             }
             Wanted::Add => {
                 let l = self.described.list.clone();
-                self.bring(l.name.clone(), l.tracks.clone(), false);
+                self.held(0, |a| a.queue.add_all(&l.tracks));
+                self.undo.push(Step::Queue);
+                self.say(format!("Added to the queue: {}. Press u to undo.", count(l.tracks.len(), "song")));
             }
         }
     }
@@ -139,7 +176,7 @@ mod tests {
     fn answer(a: &mut App) {
         for c in std::mem::take(&mut a.cmds) {
             match c {
-                Cmd::Describe(l, songs) => a.hear(Event::Described(Box::new(words::answer(&l, &songs, |_| None, 3)))),
+                Cmd::Describe(l, songs) => a.hear(Event::Described(Box::new(words::answer(&l, &songs, |_| None, |_| false, true, 3)))),
                 Cmd::Start(t, _) => a.hear(Event::Started(t)),
                 _ => {}
             }
@@ -194,6 +231,60 @@ mod tests {
         assert!(a.now() == Some(&t) && a.queue.upcoming().count() == 6);
         a.key(Key::Esc);
         assert_eq!(a.mode, Mode::Page(Page::Home));
+    }
+
+    #[test]
+    fn each_answer_is_one_step_back() {
+        let mut a = app();
+        a.play_all(Arc::new(List { from: String::new(), name: "before".into(), tracks: a.library.saved[12..20].to_vec() }));
+        answer(&mut a);
+        let was = a.now().cloned();
+        a.key(Key::Char('W'));
+        typed(&mut a, "nirvana");
+        answer(&mut a);
+        a.described_job(Wanted::Add);
+        assert_eq!(a.queue.added.len(), 10);
+        a.key(Key::Char('u'));
+        assert!(a.queue.added.is_empty());
+        a.described_job(Wanted::Play);
+        answer(&mut a);
+        assert!(&*a.now().unwrap().artist == "Nirvana");
+        a.key(Key::Char('u'));
+        answer(&mut a);
+        assert_eq!((a.now().cloned(), a.queue.upcoming().count()), (was, 7));
+    }
+
+    #[test]
+    fn music_is_listened_to_only_after_the_page_was_opened() {
+        let mut a = app();
+        assert_eq!(a.set.listen, None);
+        a.key(Key::Char('W'));
+        assert!(a.set.listen == Some(true) && a.cmds.iter().any(|c| matches!(c, Cmd::Learn)) && a.cmds.iter().any(|c| matches!(c, Cmd::Save)));
+        // Switched off, it stays off.
+        (a.set.listen, a.cmds) = (Some(false), Vec::new());
+        a.key(Key::Esc);
+        a.key(Key::Char('W'));
+        assert!(a.set.listen == Some(false) && !a.cmds.iter().any(|c| matches!(c, Cmd::Learn)));
+        // The page says how far it is.
+        a.resize(209, 52);
+        a.key(Key::Esc);
+        let list = || (0..3).map(|i| (Track { id: format!("s{i}").into(), ..a_song() }, std::path::PathBuf::from("x")));
+        let n = a.tastes.todo(list());
+        a.described.answer = None;
+        a.described.busy = false;
+        for (s, text) in [(State::Busy, "It goes on in the background"), (State::Battery, "waits until this PC is plugged in"), (State::Other, "Another TermiPlay window"), (State::Full, "at most 8000 songs in advance")] {
+            n.progress.set(s);
+            let all = a.listening().unwrap();
+            assert!(all.contains("0 of 3 songs on this PC listened to.") && all.contains(text), "{all}");
+        }
+        n.progress.miss();
+        assert!(a.listening().unwrap().contains("1 song can't be read"));
+        a.tastes.nothing();
+        assert!(a.listening().unwrap().contains("Settings has a switch"));
+    }
+
+    fn a_song() -> Track {
+        Track { service: Service::YouTube, id: "a".into(), title: "A".into(), artist: "B".into(), secs: 200, cover: None }
     }
 
     #[test]

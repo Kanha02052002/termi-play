@@ -1032,6 +1032,12 @@ fn shape(title: &str, artists: &[String]) -> Shape {
     Shape { kinds: kinds(&named), whole: texts.concat().replace(' ', ""), head: texts.first().map(|t| t.replace(' ', "")).unwrap_or_default(), exact, rest, aside }
 }
 
+/// Whether these are the same recording, as far as title, artist and length tell.
+pub(crate) fn same(a: &Track, b: &Track) -> bool {
+    let w = Wanted { title: a.title.to_string(), artist: a.artist.to_string(), secs: a.secs, track: Some(a.clone()) };
+    score(&w, &names(&a.artist), b).is_some()
+}
+
 /// The best answer to a search for this song, or None when none is close enough. Used to carry a playlist over to the other service.
 pub fn best(w: &Wanted, found: &[Track]) -> Option<usize> {
     let wanted = names(&w.artist);
