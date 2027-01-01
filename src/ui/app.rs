@@ -4,6 +4,7 @@ use super::paint::{cut, width};
 use super::theme::{self, THEMES};
 use super::vis::{self, BANDS};
 mod pages;
+pub mod together;
 use crate::explore;
 use crate::history::{self, History};
 use crate::link;
@@ -146,6 +147,8 @@ pub enum Cmd {
     Dropped(Vec<PathBuf>),
     SaveHistory,
     SaveDownloads,
+    /// Something about the room with this number.
+    Together(u32, crate::together::Order),
 }
 
 #[derive(Clone, Debug)]
@@ -191,6 +194,7 @@ pub enum Event {
     Music(Vec<local::Song>),
     /// Songs from outside, with a name for them, and whether they should play at once.
     Bring(String, Vec<Track>, bool),
+    Together(u32, crate::together::News),
 }
 
 /// The pages of the middle pane.
@@ -280,6 +284,7 @@ pub enum Mode {
     /// What to do with the open playlist.
     Manage,
     Link(Service),
+    Together,
 }
 
 /// What the line at the top asks for when it isn't a search.
@@ -294,6 +299,9 @@ pub enum Ask {
     SaveName,
     ClientId(Service),
     ClientSecret,
+    RoomCode,
+    RoomAddress,
+    RoomName,
 }
 
 impl Ask {
@@ -309,6 +317,9 @@ impl Ask {
             Ask::SaveName => "File name, made of {artist} {title} {list}, then enter",
             Ask::ClientId(_) => "Paste the Client ID, then enter",
             Ask::ClientSecret => "Paste the client secret, then enter",
+            Ask::RoomCode => "The code of the room, then enter",
+            Ask::RoomAddress => "The address the room shows, then enter",
+            Ask::RoomName => "The name the others see, then enter",
         }
     }
 }
@@ -406,6 +417,7 @@ pub enum Job {
     KeepList,
     StopSaving,
     ClearDone,
+    Together(together::Near),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -670,6 +682,7 @@ pub struct App {
     /// Songs found so far while the music folders are looked through.
     scanning: Option<usize>,
     pub carry: Option<Carry>,
+    together: together::Together,
     /// Seconds since 1970, told by the main loop.
     pub clock: u64,
     pub cmds: Vec<Cmd>,
@@ -812,6 +825,7 @@ impl App {
             music: Vec::new(),
             scanning: None,
             carry: None,
+            together: Default::default(),
             clock: 0,
             cmds: Vec::new(),
             t: 0.0,
@@ -893,6 +907,9 @@ impl App {
     }
 
     pub fn session(&self) -> Session {
+        if let Some(s) = self.own_session() {
+            return s;
+        }
         Session { added: self.queue.added.clone(), context: self.queue.context.clone(), now: self.now().cloned(), at: self.at, shuffle: self.queue.shuffle, repeat: self.queue.repeat, looped: true }
     }
 
@@ -1070,6 +1087,7 @@ impl App {
                 Mode::Reuse => self.reuse_rows(),
                 Mode::Manage => self.manage_rows(),
                 Mode::Link(s) => self.link_rows(s),
+                Mode::Together => self.together_rows(),
             }),
         }
     }
@@ -1275,6 +1293,9 @@ impl App {
 
     fn next_rows(&self) -> Vec<Row<'_>> {
         const FEW: usize = 5;
+        if self.follows() {
+            return self.room_rows();
+        }
         let mut o = Vec::new();
         let back: Vec<_> = self.queue.returning().take(3).collect();
         if !back.is_empty() {
@@ -1691,10 +1712,16 @@ impl App {
     }
 
     pub fn next_up(&self) -> Option<Pick> {
+        if self.follows() {
+            return self.room_next();
+        }
         self.queue.next(&|t| self.is_failed(t))
     }
 
     fn launch(&mut self, pick: Option<Pick>, track: Track, at: f64, auto: bool) {
+        if self.room_decides() {
+            return;
+        }
         // Somebody chose another song while one is heard: that one fades out.
         if !auto {
             self.fade_over();
@@ -1727,6 +1754,10 @@ impl App {
     }
 
     fn advance_song(&mut self, auto: bool) {
+        // The room says when its next song comes.
+        if self.follows() && (auto || self.room_decides()) {
+            return;
+        }
         match self.next_up() {
             Some(p) => self.launch(Some(p.clone()), p.track, 0.0, auto),
             None => {
@@ -1746,6 +1777,9 @@ impl App {
     }
 
     fn previous(&mut self) {
+        if self.room_decides() {
+            return;
+        }
         if self.pending.is_some() {
             return self.cancel();
         }
@@ -1793,6 +1827,9 @@ impl App {
     }
 
     fn toggle(&mut self) {
+        if self.room_pause(None) {
+            return;
+        }
         self.more = false;
         if let Some(p) = &mut self.pending {
             p.hold = !p.hold;
@@ -1816,6 +1853,9 @@ impl App {
     }
 
     fn seek(&mut self, to: f64) {
+        if self.room_decides() {
+            return;
+        }
         let Some(t) = self.now() else { return };
         let end = t.secs as f64;
         let to = if end > 0.0 { to.clamp(0.0, (end - 1.0).max(0.0)) } else { to.max(0.0) };
@@ -2495,6 +2535,7 @@ impl App {
                 }
             }
             Ask::Folder | Ask::SaveDir | Ask::SaveName => self.page_answer(a, text),
+            Ask::RoomCode | Ask::RoomAddress | Ask::RoomName => self.together_answer(a, text),
             Ask::ClientId(s) => match link::check(s, &text) {
                 Err(e) => self.warn(e),
                 Ok(()) if s == Service::YouTube => {
@@ -2650,6 +2691,7 @@ impl App {
                 self.cmds.push(Cmd::Save);
                 (0..3).for_each(|p| self.fix(p));
             }
+            Job::Together(n) => self.together_job(n),
             j => self.page_job(j),
         }
         self.fix(1);
@@ -2807,6 +2849,9 @@ impl App {
 
     /// Play or pause for certain, also for a song that is still getting ready.
     pub fn set_playing(&mut self, on: bool) {
+        if self.room_pause(Some(!on)) {
+            return;
+        }
         if !on {
             // Similar songs that are still looked for don't start the music again.
             self.more = false;
@@ -2850,6 +2895,9 @@ impl App {
         }
         let asked = self.ask == Some(k);
         self.hush();
+        if self.room_key(k) {
+            return;
+        }
         let p = self.focus;
         let in_eq = p == 1 && self.mode == Mode::Equalizer;
         if p == 1 && self.mode == Mode::Surround {
@@ -2963,6 +3011,7 @@ impl App {
             Key::Char('E') => self.overlay(Mode::Equalizer),
             Key::Char('S') => self.overlay(Mode::Surround),
             Key::Char('O') => self.overlay(Mode::Manage),
+            Key::Char('C') => self.show_together(),
             Key::Char('o') => match self.song() {
                 Some((t, _)) => {
                     self.adding = vec![t];
@@ -3477,6 +3526,7 @@ impl App {
             Event::Say(m, bad) => {
                 if bad { self.warn(m) } else { self.say(m) }
             }
+            Event::Together(n, e) => self.held(1, |a| a.together_news(n, e)),
             e => self.page_news(e),
         }
     }
@@ -3793,6 +3843,7 @@ const HELP_B: &[(&str, &str)] = &[
     ("", ""),
     ("OTHER", ""),
     ("i", "accounts and memory"),
+    ("C", "listen together with others"),
     ("esc", "close, or cancel a starting song"),
     ("q", "quit"),
     ("mouse", "click, double-click, wheel, drag"),

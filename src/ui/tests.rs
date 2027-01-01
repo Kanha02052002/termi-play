@@ -54,6 +54,7 @@ fn answer(a: &mut App) {
                 a.hear(Event::Explore(None, Ok(fresh())));
                 a.hear(Event::Moods((0..30).map(|i| crate::explore::Mood { name: format!("Mood {i}"), key: format!("k{i}") }).collect()));
             }
+            Cmd::Together(n, o) => together::made_up(a, n, o),
             Cmd::Front(s, _) => a.hear(Event::Front(s, Ok(fresh()))),
             Cmd::Explore(Some(k)) => a.hear(Event::Explore(Some(k), Ok(fresh()))),
             Cmd::Lyrics(t) => {
@@ -127,7 +128,7 @@ fn nothing_breaks_or_moves_over_many_actions() {
 }
 
 fn many_actions(pics: bool, w: usize, h: usize) {
-    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGP/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}R";
+    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGP/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}RC";
     let mut a = app();
     let id = a.own.create("Road trip 夜");
     (0..9).for_each(|i| assert!(a.own.add(id, &t(if i % 2 == 0 { Service::Spotify } else { Service::YouTube }, i))));
@@ -169,6 +170,7 @@ fn many_actions(pics: bool, w: usize, h: usize) {
             answer(&mut a);
         }
         pass(&mut a, 30.0);
+        a.together_step(std::time::Instant::now());
         let s = draw(&a, pics);
         sound(&s);
         // The Terminal theme has words in place of pictures.

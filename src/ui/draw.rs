@@ -223,6 +223,7 @@ impl Draw<'_> {
             Mode::Reuse => "Copy a playlist",
             Mode::Manage => "This playlist",
             Mode::Link(_) => "Link an account",
+            Mode::Together => "Listen together",
             Mode::Visualizers => "Visualizers",
             Mode::Lyrics => "Lyrics",
             _ => "",
@@ -1194,7 +1195,7 @@ impl Draw<'_> {
                 (_, Mode::Help) => vec![("up/down", "scroll", None, true), esc],
                 (_, Mode::Equalizer) => vec![("left/right", "change", None, true), ("enter", "back to normal", Some(Enter), true), ("up/down", "next line", None, true), esc],
                 (_, Mode::Surround) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("drag", "place a sound", None, true), esc],
-                (_, Mode::AddTo | Mode::Reuse | Mode::Manage | Mode::Link(_)) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
+                (_, Mode::AddTo | Mode::Reuse | Mode::Manage | Mode::Link(_) | Mode::Together) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
                 (_, Mode::Accounts) => vec![("enter", "choose", Some(Enter), true), esc],
                 (_, m) => vec![("enter", "play", Some(Enter), song), ("a", "add", Some(Char('a')), song), ("A", "play next", Some(Char('A')), song), ("f", "keep", Some(Char('f')), song), ("d", "save", Some(Char('d')), song), ("o", "to playlist", Some(Char('o')), song), ("O", "copy, export", Some(Char('O')), m == Mode::List), if m == Mode::Search { esc } else { tab }],
             }

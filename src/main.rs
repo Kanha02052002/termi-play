@@ -22,6 +22,7 @@ mod spotify;
 mod store;
 mod stream;
 mod tab;
+mod together;
 mod ui;
 mod update;
 mod win;
@@ -244,6 +245,7 @@ fn run() -> Result<(), String> {
         got: app.downloads.clone(),
         writer: None,
         unkept: false,
+        desk: Default::default(),
         engine: Engine::new(tx.clone(), app.set.equalizer.clone(), app.set.surround.clone(), app.set.volume),
         app,
         tx,
@@ -363,6 +365,8 @@ struct Main {
     writer: Option<std::thread::JoinHandle<()>>,
     /// The settings couldn't be saved, and that was said.
     unkept: bool,
+    /// The room in which others listen along.
+    desk: together::Desk,
 }
 
 fn seconds() -> u64 {
@@ -474,6 +478,7 @@ impl Main {
             if self.engine.playing() && self.app.pending.is_none() {
                 self.app.at = self.engine.out.position();
             }
+            self.app.together_step(Instant::now());
             if self.app.stage_seen() && self.app.sounding() && self.app.set.effects != "off" {
                 self.engine.heard(&mut sound);
                 levels.bands(&sound[..], &mut want);
@@ -873,6 +878,10 @@ impl Main {
                     Ok(()) => self.got = self.app.downloads.clone(),
                     Err(e) => self.app.warn(e),
                 }
+            }
+            Cmd::Together(n, o) => {
+                let tx = Mutex::new(self.tx.clone());
+                self.desk.order(o, move |e| _ = tx.lock().unwrap().send(Msg::App(Event::Together(n, e))));
             }
         }
     }
