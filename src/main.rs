@@ -875,10 +875,9 @@ impl Main {
                         (Service::Spotify, None) => Ok(Vec::new()),
                         _ => youtube::search(words),
                     };
-                    let found = repair::repair(&p, &here, before, &repair::Web { check: &repair::check, search: &search, stop: &w.stop, tell: &|s| w.tell(s), rest: repair::REST })?;
-                    if !w.stop.load(Relaxed) {
-                        let _ = w.tx.send(Msg::Work(w.number, Event::Repaired(n, found)));
-                    }
+                    let found = repair::repair(&p, &here, before, &repair::Web { check: &repair::check, search: &search, stop: &w.stop, tell: &|s| w.tell(s), rest: repair::REST });
+                    // Also after a stop: what was found is kept. The number tells whether it still counts.
+                    let _ = w.tx.send(Msg::App(Event::Repaired(n, found)));
                     Ok(None)
                 })
             }
