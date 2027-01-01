@@ -90,20 +90,13 @@ fn icon(i: Icon, x: f32, y: f32) -> bool {
     }
 }
 
-/// The TermiPlay mark: a terminal's prompt that is also a play button, and the sound coming out of it.
+/// TermiPlay's mark: three level bars that step down into a play button. It is set on 16 by 16 dots, so the smallest icon is sharp.
 pub fn mark(x: f32, y: f32) -> Option<Rgb> {
-    if !inside(x, y, 0.02, 0.02, 0.98, 0.98, 0.25) {
+    if !inside(x, y, 0.0, 0.0, 1.0, 1.0, 3.0 / 16.0) {
         return None;
     }
-    let prompt = stroke(x, y, (0.24, 0.27), (0.48, 0.5), 0.075) || stroke(x, y, (0.48, 0.5), (0.24, 0.73), 0.075);
-    let bar = |at: f32, half: f32| stroke(x, y, (at, 0.5 - half), (at, 0.5 + half), 0.05);
-    if prompt || bar(0.66, 0.2) || bar(0.82, 0.09) {
-        return Some([255; 3]);
-    }
-    // Violet at the top left to warm pink at the bottom right.
-    let k = ((x + y) / 2.0).clamp(0.0, 1.0);
-    let mix = |a: f32, b: f32| (a + (b - a) * k) as u8;
-    Some([mix(108.0, 255.0), mix(60.0, 72.0), mix(255.0, 120.0)])
+    let bar = |left: f32, half: f32| x * 16.0 >= left && x * 16.0 < left + 3.0 && (y * 16.0 - 8.0).abs() < half;
+    Some(if bar(3.0, 6.0) || bar(7.0, 4.0) || bar(11.0, 2.0) { [16, 19, 28] } else { [255, 193, 69] })
 }
 
 /// A drawn sign as n by n dots of red, green, blue and cover, for pictures outside the terminal.

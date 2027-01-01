@@ -120,9 +120,7 @@ impl Draw<'_> {
                 x += 3;
             }
             self.s.text(x, 0, 5, "Termi", th.pen(Fg).bold());
-            for (i, c) in "Play".chars().enumerate() {
-                self.s.fill(x + 5 + i, 0, 1, c, th.mix(H6, H1, i as f32 / 3.0).bold());
-            }
+            self.s.text(x + 5, 0, 4, "Play", th.pen(Accent).bold());
             x += 12;
         }
         let tools: &[(&str, char, usize)] = if w >= 132 { &[("Equalizer", 'E', 1), ("Surround", 'S', 4), ("Visualizer", 'v', 2), ("Themes", 't', 5), ("Accounts", 'i', 3)] } else if w >= 84 { &[("Themes", 't', 5), ("Accounts", 'i', 3)] } else { &[] };
@@ -553,9 +551,7 @@ impl Draw<'_> {
                     at += mark + 2;
                 }
                 self.s.text(at, line, 5, "Termi", th.pen(Fg).on(bg).bold());
-                for (k, c) in "Play".chars().enumerate() {
-                    self.s.fill(at + 5 + k, line, 1, c, th.mix(H6, H1, k as f32 / 3.0).on(bg).bold());
-                }
+                self.s.text(at + 5, line, 4, "Play", th.pen(Accent).on(bg).bold());
                 if tall {
                     self.s.text(at, line + 1, (x + w).saturating_sub(at + 1), "Spotify, YouTube and your own music", th.pen(Dim).on(bg));
                 }

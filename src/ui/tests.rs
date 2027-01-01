@@ -1358,6 +1358,16 @@ fn export_screens() {
                 a.key(Key::Down);
                 (0..3).for_each(|_| _ = a.key(Key::Right));
             }
+            4 => {
+                a.accounts[0] = Account::In("Premium".into());
+                a.key(Key::Char('/'));
+                "night".chars().for_each(|c| _ = a.key(Key::Char(c)));
+                a.key(Key::Enter);
+            }
+            5 => a.set.volume = 160,
+            6 => a.vis = 6,
+            7 => a.vis = 12,
+            8 => a.vis = 10,
             3 => {
                 let at = a.shelves.iter().position(|s| matches!(s.id, ListId::Own(_))).unwrap();
                 a.open_list(at);
@@ -1374,10 +1384,10 @@ fn export_screens() {
         let mut classes: HashMap<Vec<String>, usize> = HashMap::new();
         let mut colors: Vec<Vec<String>> = Vec::new();
         let mut screens = Vec::new();
-        for which in 0..4 {
+        for which in 0..9 {
             let mut a = make(which);
             let mut frames: Vec<Value> = Vec::new();
-            let count = if which == 0 { 36 } else { 1 };
+            let count = match which { 0 => 36, 6.. => 30, _ => 1 };
             // Three rounds of the same music first, so the last frame runs into the first.
             for n in 0..36 * 3 + count {
                 let beat = (n % 9) as f32 / 9.0;
@@ -1389,6 +1399,11 @@ fn export_screens() {
                 });
                 a.advance(1000.0 / 15.0, &want);
                 for c in std::mem::take(&mut a.cmds) {
+                    if let Cmd::Search(n, _) = c {
+                        let found = |s: Service, v: [(&str, &str, u32); 7]| v.iter().enumerate().map(|(i, (title, artist, secs))| Track { service: s, id: format!("{s:?}{i}").into(), title: (*title).into(), artist: (*artist).into(), secs: *secs, cover: None }).collect::<Vec<_>>();
+                        a.hear(Event::Found(n, Service::Spotify, Ok(found(Service::Spotify, [("Night Bus Home", "Pocket Radio", 214), ("All Night Diner", "Lift Music Club", 189), ("Nightjar", "Mira Vale", 247), ("Late Night Static", "Static Gardens", 203), ("One Night in June", "Kite Season", 231), ("Night Swimmers", "Harbour Lights", 258), ("The Night Ferry", "The Night Ferry", 196)]))));
+                        a.hear(Event::Found(n, Service::YouTube, Ok(found(Service::YouTube, [("Night Market (live on the pier)", "Anaya Rao", 312), ("Night Bus Home (remix)", "Pocket Radio", 268), ("A night at Studio Nine, full set", "Lift Music Club", 2714), ("Nightjar (rehearsal)", "Mira Vale", 284), ("Raat Ki Rail (Night Train)", "Anaya Rao", 275), ("Midnight Saffron", "Kite Season", 222), ("Night Shift", "Low Tide Trio", 240)]))));
+                    }
                     if let Cmd::Lyrics(t) = c {
                         a.hear(Event::Lyrics(t, Ok(Lyrics::Timed(["Lanterns on the water", "drifting one by one", "", "Somebody is singing", "at the far side of the bay", "and the boats all turn to listen", "", "Hold the light a little higher", "we are nearly home", "", "Lanterns on the water", "carry us along", "past the sleeping harbour", "to the end of this song"].iter().enumerate().map(|(i, t)| Line { at: 40.0 + i as f32 * 6.0, text: t.to_string() }).collect()))));
                     }
@@ -1423,7 +1438,11 @@ fn export_screens() {
             }
             screens.push(json!(frames));
         }
-        groups.push(json!({"themes": of.iter().map(|i| json!([THEMES[*i].name, THEMES[*i].note, THEMES[*i].light(), *i < super::theme::OURS])).collect::<Vec<_>>(), "colors": colors, "screens": screens}));
+        groups.push(json!({"themes": of.iter().map(|i| {
+            use super::theme::{HUES, Role};
+            let roles = [Role::Bg, Role::Pane, Role::Fg, Role::Dim, Role::Line, Role::Accent].iter().chain(&HUES).map(|r| THEMES[*i].get(*r).map_or(String::new(), |c| c.map(|v| format!("{v:02x}")).concat())).collect::<Vec<_>>();
+            json!([THEMES[*i].name, THEMES[*i].note, THEMES[*i].light(), *i < super::theme::OURS, roles])
+        }).collect::<Vec<_>>(), "colors": colors, "screens": screens}));
     }
     std::fs::write(std::env::var("SCREENS").unwrap(), json!({"w": 160, "h": 42, "dots": make(0).dots, "groups": groups, "signs": signs}).to_string()).unwrap();
 }

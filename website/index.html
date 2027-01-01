@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TermiPlay: Spotify and YouTube in one small terminal player</title>
+<meta name="description" content="A music player that runs in the terminal. It plays Spotify, YouTube and your own files, with about 30 MB of memory while a song plays.">
+<link rel="canonical" href="https://kanha02052002.github.io/termi-play/">
+<meta property="og:url" content="https://kanha02052002.github.io/termi-play/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="TermiPlay">
+<meta property="og:description" content="Spotify and YouTube in one small terminal player, with about 30 MB of memory while a song plays.">
+<meta property="og:image" content="https://kanha02052002.github.io/termi-play/share.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The TermiPlay window with a queue, playlists, a visualizer and lyrics">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="mark.svg" type="image/svg+xml">
+<script>
+// Before anything is drawn, so the page never flashes in another theme.
+(function () {
+  var r = document.documentElement, k;
+  try { k = JSON.parse(localStorage.getItem('termi-play.look')); } catch (e) {}
+  r.dataset.theme = k ? (k.light ? 'light' : 'dark') : matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  if (k && k.vars) for (var n in k.vars) if (/^--[a-z0-9-]+$/.test(n) && /^#[0-9a-f]{6}$/.test(k.vars[n])) r.style.setProperty(n, k.vars[n]);
+})();
+</script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<header class="top">
+  <a class="brand" href="#top"><img src="mark.svg" alt="" width="30" height="30"><span>TermiPlay</span></a>
+  <nav aria-label="Sections">
+    <a href="#problem">Problem</a>
+    <a href="#tour">What it does</a>
+    <a href="#impact">Impact</a>
+    <a href="#inspired">Inspired by</a>
+    <a href="#limits">Limits</a>
+  </nav>
+  <button class="round pause" type="button" aria-pressed="false" aria-label="Pause the moving pictures" title="Pause the moving pictures">
+    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="currentColor"><path class="a" d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/><path class="b" d="M8 5l11 7-11 7z"/></svg>
+  </button>
+  <button class="round switch" type="button" aria-pressed="false" aria-label="Light theme" title="Light or dark">
+    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor"/></svg>
+  </button>
+  <a class="get" href="#install">Install</a>
+  <div class="played" aria-hidden="true"><i></i></div>
+</header>
+
+<main id="main">
+<section class="hero" id="top">
+  <div class="words">
+    <h1>Spotify and YouTube in one small terminal player</h1>
+    <p>TermiPlay searches both, queues both and plays both, next to your own music files. It runs inside the terminal and needs about 30&nbsp;MB of memory while a song plays.</p>
+    <p class="acts"><a class="main" href="#install">Install on Windows</a><button class="main send" type="button" hidden>Send to my PC</button><a class="more" href="https://github.com/Kanha02052002/termi-play">See the source</a></p>
+    <p class="sent" role="status" aria-live="polite"></p>
+  </div>
+  <figure class="full">
+    <canvas class="bars far" aria-hidden="true"></canvas>
+    <canvas class="bars near" aria-hidden="true"></canvas>
+    <div class="pan" tabindex="0" role="group" aria-label="The TermiPlay window, scrolls sideways on small screens">
+      <canvas class="screen" data-screen="0" role="img" aria-label="TermiPlay's window: the queue on the left, the Home page in the middle, a visualizer and lyrics on the right, and the player along the bottom."></canvas>
+      <noscript><img src="window.png" width="1600" height="840" alt="TermiPlay's window: the queue on the left, the Home page in the middle, a visualizer and lyrics on the right, and the player along the bottom."></noscript>
+    </div>
+    <figcaption>Drawn by TermiPlay's own code. The songs are made up.</figcaption>
+  </figure>
+</section>
+
+<section class="problem" id="problem">
+  <h2>An app and a browser tab, to hear one song at a time</h2>
+  <div class="verse">
+    <p>Your music is split.</p>
+    <p>Some of it is on Spotify.</p>
+    <p>The rest only exists on YouTube: live takes, remixes, old film songs.</p>
+    <p>So both stay open, each with its own queue and its own volume.</p>
+    <p>Neither one's playlists can hold the other's songs.</p>
+    <p>And a browser is a lot of machine to keep running for a sound.</p>
+  </div>
+</section>
+
+<section class="proof" id="proof" aria-label="Memory, measured">
+  <div class="hold">
+    <div class="figures">
+      <p class="them"><b><span aria-hidden="true" class="n">428</span><span class="vh">428</span> MB</b> Chrome, one YouTube tab</p>
+      <p class="us"><b><span aria-hidden="true" class="n">30</span><span class="vh">30</span> MB</b> TermiPlay, the same song</p>
+    </div>
+    <canvas class="melt" role="img" aria-label="107 blocks of 4 megabytes for Chrome shrink to 8 blocks for TermiPlay. Those eight become the progress line of the player, and its window opens from there."></canvas>
+    <p class="key">One block is 4 MB</p>
+  </div>
+</section>
+<section class="method">
+  <p>Same song, same PC, 1 January 2027.</p>
+  <details><summary>How it was measured</summary><p>Chrome 159 had a fresh profile, no window and no other tabs, and also showed the video. For Chrome only memory of its own is counted; for TermiPlay, shared memory too. The terminal window around TermiPlay is not included: Windows Terminal needs memory of its own. While a song is looked up, TermiPlay goes up to about 75 MB for a few seconds, or 88 MB on a PC without Python.</p></details>
+</section>
+
+<section class="tour" id="tour">
+  <h2>What you get</h2>
+  <div class="walk">
+    <div class="stage">
+      <div class="lens"><canvas class="screen" data-screen="4" data-cell="20" role="img" aria-label="A close view of the part of TermiPlay described beside it"></canvas></div>
+      <div class="place" aria-hidden="true"></div>
+    </div>
+    <ol>
+      <li data-to="4" data-view="36,2,78"><h3>One search for both</h3><p>Type a song or paste a link. Spotify, YouTube and your saved songs answer on one page, each song with its logo.</p></li>
+      <li data-to="3" data-view="38,3,60"><h3>Playlists that mix services</h3><p>A Spotify song can sit right after a YouTube one. Carry a playlist over to the other service, or import and export it as CSV, M3U8 or JSON.</p></li>
+      <li data-to="1" data-view="37,2,76"><h3>Put the sound where you want it</h3><p>Twelve ready-made surround modes, from a small room to a cathedral. In My room you drag the voice, left, right and bass around your head, and let them circle or swing.</p></li>
+      <li data-to="2" data-view="37,2,76"><h3>An equalizer with ten bands</h3><p>Start from a preset or move each band yourself. You can also set the balance and how wide the stereo sounds.</p></li>
+      <li data-to="5" data-view="112,21,48"><h3>Louder than 100%</h3><p>The volume goes up to 200%, for quiet songs and small speakers. Loud moments are turned down just before they would break up.</p></li>
+      <li data-to="0" data-view="113,2,47" class="vis"><h3>Something to watch</h3><p>Fourteen visualizers follow the drums and the voice. Below them the lyrics move with the song; click a line to jump there.</p>
+        <div class="tries" role="group" aria-label="Visualizers"><button type="button" aria-pressed="true" data-to="0">Bars</button><button type="button" aria-pressed="false" data-to="6">Sunburst</button><button type="button" aria-pressed="false" data-to="7">Skyline</button><button type="button" aria-pressed="false" data-to="8">Fire</button></div></li>
+      <li data-to="0" data-view="0,2,37"><h3>A queue that stays put</h3><p>What you added comes first, then the rest of the list. Drag songs to reorder them, or drop files from Explorer on the window. Everything works with the keyboard too.</p></li>
+    </ol>
+  </div>
+  <div class="rest">
+    <h3>Also in it</h3>
+    <ul>
+      <li>Save YouTube songs you have the right to keep, with cover and lyrics</li>
+      <li>Play your own MP3, FLAC, M4A, AAC, OGG and WAV files</li>
+      <li>Explore new songs, charts and moods</li>
+      <li>Skip talking in music videos, with SponsorBlock</li>
+      <li>Fade one song into the next</li>
+      <li>Keep playing similar songs when the queue ends</li>
+      <li>Control it from any other terminal: <code>termi-play next</code></li>
+      <li>Media keys and the Windows media panel</li>
+      <li>No telemetry</li>
+    </ul>
+  </div>
+</section>
+
+<section class="themes" id="themes">
+  <div class="head"><h2>Dress the whole page in its themes</h2><p>TermiPlay has 39. Pick one of these 38 and this page wears it too. The last one uses your own terminal's colours, so it can't be shown here.</p></div>
+  <div class="picks" role="radiogroup" aria-label="Themes"></div>
+  <p class="wearing"><span aria-live="polite"></span> <button type="button" class="back" hidden>Back to TermiPlay's own</button></p>
+  <div class="pan" tabindex="0" role="group" aria-label="The TermiPlay window in the chosen theme"><canvas class="screen" data-screen="3" role="img" aria-label="TermiPlay with a playlist open, in the chosen theme"></canvas></div>
+</section>
+
+<section class="impact" id="impact">
+  <h2>What changed while we built it</h2>
+  <p class="lead">Finding a YouTube song's sound used to be the heavy moment, and loud music used to break up. Both were measured before and after.</p>
+  <table>
+    <thead><tr><th scope="col"><span class="vh">What was measured</span></th><th scope="col">Before</th><th scope="col">Now</th></tr></thead>
+    <tbody>
+      <tr style="--k:.194"><th scope="row">Most memory while a song is looked up</th><td>383 to 396 MB</td><td>75 to 77 MB</td></tr>
+      <tr style="--k:.31"><th scope="row">Time to look a song up</th><td>13.5 to 14.5 s</td><td>4.3 to 4.4 s</td></tr>
+      <tr style="--k:0"><th scope="row">Moments a minute when the sound is cut off, at 100% volume</th><td>280 to 375</td><td>0</td></tr>
+      <tr style="--k:.001"><th scope="row">The same, at 150% volume</th><td>196,000 to 330,000</td><td>140 to 230</td></tr>
+    </tbody>
+  </table>
+  <details><summary>How it was measured</summary><p>“Before” for lookups is yt-dlp started the usual way; “now” is the same yt-dlp kept ready through Python. Without Python, expect about 88 MB and 8 seconds. Measured on the PC it was built on, on 1 January 2027, with a handful of songs, so take the numbers as a guide.</p></details>
+</section>
+
+<section class="inspired" id="inspired">
+  <h2>Whose shoulders it stands on</h2>
+  <div class="credits">
+    <dl>
+      <div data-to="0" data-view="0,2,37"><dt><a href="https://github.com/LargeModGames/spotatui">spotatui</a></dt><dd>Showed that Spotify can live in a terminal. Its open issues became our list of things to get right, and its version of librespot plays Spotify here.</dd></div>
+      <div data-to="5" data-view="112,21,48"><dt><a href="https://www.videolan.org/vlc/">VLC</a></dt><dd>The volume that goes to 200%.</dd></div>
+      <div data-to="3" data-view="36,2,78" data-wear="Tokyo Night"><dt><a href="https://github.com/omacom/omarchy">Omarchy</a></dt><dd>31 of the themes, adjusted where text was hard to read.</dd></div>
+      <div data-to="1" data-view="37,2,76"><dt><a href="https://discord.com">Discord</a></dt><dd>The idea of placing sounds around you, which became My room.</dd></div>
+      <div data-to="0" data-view="0,-14,160"><dt><a href="https://awesometui.com">Awesome TUI</a></dt><dd>A whole gallery of proof that terminal programs can look good.</dd></div>
+      <div data-to="4" data-view="36,2,78"><dt><a href="https://github.com/yt-dlp/yt-dlp">yt-dlp</a></dt><dd>Finds the sound behind a YouTube song.</dd></div>
+      <div data-to="0" data-view="113,17,47"><dt><a href="https://lrclib.net">LRCLIB</a></dt><dd>The lyrics, freely shared.</dd></div>
+      <div data-to="0" data-view="36,2,78"><dt><a href="https://sponsor.ajay.app">SponsorBlock</a></dt><dd>People marking where the talking starts, so the music doesn't stop.</dd></div>
+    </dl>
+    <div class="stage"><div class="lens"><canvas class="screen" data-screen="0" data-cell="20" role="img" aria-label="The part of TermiPlay that the chosen credit inspired"></canvas></div></div>
+  </div>
+</section>
+
+<section class="limits" id="limits">
+  <h2>What it still can't do</h2>
+  <div class="two">
+    <div>
+      <h3>Before you install it</h3>
+      <dl>
+        <dt>Windows only, for now</dt><dd>It needs 64-bit Windows. A Mac version is being worked on and isn't ready.</dd>
+        <dt>No ready-made download yet</dt><dd>Until the first release, the installer builds it on your PC. That takes 5 to 20 minutes and about 3 GB of space while it runs.</dd>
+        <dt>Spotify playback needs Premium</dt><dd>That is Spotify's rule for other players. With a free account, Spotify songs play from YouTube instead, which can be a different version.</dd>
+        <dt>The services don't endorse it</dt><dd>It isn't made or approved by Spotify or Google. Spotify's developer policy doesn't want its music mixed with other services, and YouTube's terms don't allow saving without permission.</dd>
+      </dl>
+    </div>
+    <div>
+      <h3>Once you use it</h3>
+      <dl>
+        <dt>YouTube can break it</dt><dd>Lookups depend on yt-dlp. When YouTube changes something, songs may stop until yt-dlp is updated. Some songs also ask for a sign-in.</dd>
+        <dt>Spotify songs can't be saved</dt><dd>They are protected. TermiPlay saves the YouTube version instead, or nothing.</dd>
+        <dt>Pictures need the right terminal</dt><dd>Covers and icons show in Windows Terminal. Older consoles get words instead, and Hindi text can look oddly spaced.</dd>
+        <dt>No Apple Music</dt><dd>And the YouTube page is YouTube Music's home, not all of YouTube.</dd>
+      </dl>
+    </div>
+  </div>
+</section>
+
+<section class="install" id="install">
+  <canvas class="bars near" aria-hidden="true"></canvas>
+  <div class="box">
+    <h2>One line in PowerShell</h2>
+    <p>Press the Windows key, type <kbd>PowerShell</kbd>, press <kbd>Enter</kbd> and paste this:</p>
+    <div class="line"><code>irm https://raw.githubusercontent.com/Kanha02052002/termi-play/main/setup.ps1 | iex</code><button type="button" class="copy">Copy</button></div>
+    <p class="vh done" role="status" aria-live="polite"></p>
+    <dl class="facts">
+      <div><dt>It takes</dt><dd>5 to 20 minutes and about 3 GB while it builds. No administrator rights.</dd></div>
+      <div><dt>It stays</dt><dd>TermiPlay, yt-dlp, and Rust and Python if you didn't have them. Rust also keeps the packages it downloaded. The other build files are deleted.</dd></div>
+      <div><dt>To start it</dt><dd>Type <code>termi-play</code>, or open TermiPlay from the Start menu.</dd></div>
+      <div><dt>To remove it</dt><dd><code>termi-play uninstall</code>, and <code>rustup self uninstall</code> if you don't need Rust. Your playlists and settings stay in <code>%APPDATA%\termi-play</code>.</dd></div>
+    </dl>
+    <p>A line like this runs a script from the internet, so <a href="https://github.com/Kanha02052002/termi-play/blob/main/setup.ps1">read it first</a>. Or <a href="https://github.com/Kanha02052002/termi-play#install">get the source and build it yourself</a>.</p>
+  </div>
+</section>
+</main>
+
+<footer>
+  <p>Made by <a href="https://github.com/Kanha02052002">Kanha02052002</a>, who wanted one player instead of two. Something broken? <a href="https://github.com/Kanha02052002/termi-play/issues">Say so here</a>.</p>
+  <p>Spotify, YouTube and the other names belong to their owners.</p>
+</footer>
+<script src="screens.js"></script>
+<script src="site.js"></script>
+</body>
+</html>
