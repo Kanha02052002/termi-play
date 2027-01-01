@@ -2,7 +2,7 @@ use super::app::*;
 use super::draw::draw;
 use super::paint::{Glyph, Painter, Screen, width};
 use super::pic::{Pic, Pictures};
-use super::vis::BANDS;
+use super::vis::{self, BANDS};
 use crate::explore;
 use crate::lyrics::{Line, Lyrics};
 use crate::save::State;
@@ -1368,6 +1368,10 @@ fn export_screens() {
             6 => a.vis = 6,
             7 => a.vis = 12,
             8 => a.vis = 10,
+            9 => a.vis = 14,
+            10 => a.vis = 16,
+            11 => a.vis = 20,
+            12 => a.vis = 23,
             3 => {
                 let at = a.shelves.iter().position(|s| matches!(s.id, ListId::Own(_))).unwrap();
                 a.open_list(at);
@@ -1384,7 +1388,7 @@ fn export_screens() {
         let mut classes: HashMap<Vec<String>, usize> = HashMap::new();
         let mut colors: Vec<Vec<String>> = Vec::new();
         let mut screens = Vec::new();
-        for which in 0..9 {
+        for which in 0..13 {
             let mut a = make(which);
             let mut frames: Vec<Value> = Vec::new();
             let count = match which { 0 => 36, 6.. => 30, _ => 1 };
@@ -1445,4 +1449,92 @@ fn export_screens() {
         }).collect::<Vec<_>>(), "colors": colors, "screens": screens}));
     }
     std::fs::write(std::env::var("SCREENS").unwrap(), json!({"w": 160, "h": 42, "dots": make(0).dots, "groups": groups, "signs": signs}).to_string()).unwrap();
+}
+
+/// Two seconds into a made-up song: what the visualizers are given.
+fn music(t: f32, loud: f32, see: impl FnOnce(&vis::Scene)) {
+    let band = |t: f32| -> [f32; BANDS] {
+        std::array::from_fn(|b| {
+            let k = b as f32 / BANDS as f32;
+            let kick = (1.0 - (t / 500.0).fract()).powi(2) * (1.0 - k * 2.2).max(0.0);
+            (loud * (0.25 + 0.5 * kick + 0.22 * (t / 380.0 * (1.0 + (b % 4) as f32) + b as f32 * 1.7).sin() * (1.0 - k * 0.5))).clamp(0.0, 1.0)
+        })
+    };
+    let past: std::collections::VecDeque<_> = (0..80).map(|i| band((t - i as f32 * 60.0).max(0.0))).collect();
+    let wave = std::array::from_fn(|i| (i as f32 * 0.11 + t / 90.0).sin() * 0.8);
+    let mut hits = Vec::new();
+    for (drum, every, late) in [(0, 500.0, 0.0), (1, 1000.0, 500.0), (2, 250.0, 125.0)] {
+        hits.extend((0..12).map(|i| (drum, (t - late).rem_euclid(every) + i as f32 * every)).filter(|_| loud > 0.0));
+    }
+    let hit = |every: f32, late: f32| loud * (1.0 - (t - late).rem_euclid(every) / 250.0).max(0.0);
+    let parts = crate::dsp::Parts { kick: hit(500.0, 0.0), snare: hit(1000.0, 500.0), hat: hit(250.0, 125.0), voice: loud * 0.5 };
+    let now = band(t);
+    see(&vis::Scene { t, band: &now, peak: &now, vu: [loud * (0.5 + 0.3 * (t / 210.0).sin()), loud * 0.6], past: &past, title: "Paper Lanterns", artist: "The Night Ferry", done: 0.4, parts, hits: &hits, wave: &wave, travel: t });
+}
+
+#[test]
+fn every_visualizer_fits_any_window_and_shows_the_music() {
+    for (which, (name, _)) in vis::NAMES.iter().enumerate() {
+        for (w, h) in [(4, 2), (5, 3), (9, 30), (38, 8), (47, 12), (160, 3), (160, 40)] {
+            for loud in [0.0, 0.6, 1.0] {
+                let mut s = Screen::new(w + 2, h + 2, Default::default(), false);
+                music(2130.0, loud, |a| vis::draw(which, &mut s, 1, 1, w, h, &super::theme::THEMES[0], super::theme::THEMES[0].get(super::theme::Role::Bg), a));
+                // It stays inside its place.
+                let blank = Screen::new(w + 2, h + 2, Default::default(), false);
+                for i in (0..s.cells.len()).filter(|i| [0, w + 1].contains(&(i % (w + 2))) || [0, h + 1].contains(&(i / (w + 2)))) {
+                    assert!(s.cells[i] == blank.cells[i], "{name} drew outside {w}x{h}");
+                }
+            }
+        }
+        let shot = |t: f32, loud: f32| {
+            let mut s = Screen::new(47, 12, Default::default(), false);
+            music(t, loud, |a| vis::draw(which, &mut s, 0, 0, 47, 12, &super::theme::THEMES[0], super::theme::THEMES[0].get(super::theme::Role::Bg), a));
+            s
+        };
+        assert!(shot(2130.0, 0.8).cells != shot(2130.0, 0.1).cells, "{name} doesn't follow how loud it is");
+        assert!(shot(2130.0, 0.8).cells != shot(2330.0, 0.8).cells, "{name} stands still");
+    }
+}
+
+#[test]
+fn the_visualizer_changes_by_itself_when_asked() {
+    let play = |turns: &str, ms: f64| {
+        let mut a = app();
+        a.set.visualizer_turns = turns.into();
+        a.w = 160;
+        a.h = 42;
+        a.key(Key::Enter);
+        for c in std::mem::take(&mut a.cmds) {
+            if let Cmd::Start(t, _) = c {
+                a.hear(Event::Started(t));
+            }
+        }
+        let first = a.vis;
+        (0..(ms / 100.0) as usize).for_each(|_| a.advance(100.0, &[0.4; BANDS]));
+        (first, a.vis, a.set.visualizer.clone())
+    };
+    assert_eq!(play("never", 65_000.0), (0, 0, "Bars".into()));
+    assert_eq!(play("song", 65_000.0), (7, 7, vis::NAMES[7].0.into()));
+    assert_ne!(play("time", 65_000.0).1, 0);
+    // Every one has its turn.
+    let seen: std::collections::HashSet<usize> = (0..vis::NAMES.len()).map(|i| i * 7 % vis::NAMES.len()).collect();
+    assert_eq!(seen.len(), vis::NAMES.len());
+}
+
+/// Every visualizer at two moments, for looking at, and how long each takes. Needs LOOK, the file to write.
+#[test]
+#[ignore]
+fn look_at_the_visualizers() {
+    use serde_json::json;
+    let mut all = Vec::new();
+    for (which, (name, _)) in vis::NAMES.iter().enumerate() {
+        for (w, h, t) in [(47, 12, 2040.0), (47, 12, 2260.0), (120, 30, 2130.0)] {
+            let mut s = Screen::new(w, h, Default::default(), false);
+            let from = std::time::Instant::now();
+            music(t, 0.85, |a| vis::draw(which, &mut s, 0, 0, w, h, &super::theme::THEMES[0], super::theme::THEMES[0].get(super::theme::Role::Bg), a));
+            println!("{name} {w}x{h} {:?}", from.elapsed());
+            all.push(json!({"name": name, "w": w, "cells": s.cells.iter().map(|c| (if let Glyph::Ch(c) = c.glyph { c } else { ' ' }, c.pen.fg)).collect::<Vec<_>>()}));
+        }
+    }
+    std::fs::write(std::env::var("LOOK").unwrap(), json!(all).to_string()).unwrap();
 }

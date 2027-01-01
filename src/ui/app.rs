@@ -237,6 +237,7 @@ pub enum SetRow {
     PlaySaved,
     Density,
     Effects,
+    Turns,
 }
 
 /// A song held by the mouse.
@@ -1762,6 +1763,13 @@ impl App {
             self.vis_at = self.t;
         }
     }
+    /// On to another visualizer, unless one is being chosen. Seven further each time, so all 24 have their turn and neighbours don't follow each other.
+    fn turn_vis(&mut self) {
+        if self.mode != Mode::Visualizers && self.set.effects != "off" {
+            self.show_vis((self.vis + 7) % vis::NAMES.len());
+            self.set.visualizer = vis::NAMES[self.vis].0.into();
+        }
+    }
     fn untry(&mut self) {
         self.show_theme(theme::find(&self.set.theme));
         self.show_vis(vis::NAMES.iter().position(|v| v.0 == self.set.visualizer).unwrap_or(0));
@@ -2939,6 +2947,9 @@ impl App {
                     self.say(format!("Skipped {}. Press u to undo.", count(skipped, "song")));
                 }
                 self.prep = None;
+                if p.at == 0.0 && self.set.visualizer_turns == "song" {
+                    self.turn_vis();
+                }
                 if p.at == 0.0 || self.lyrics.is_none() {
                     self.fresh_song(&t);
                 }
@@ -3264,6 +3275,9 @@ impl App {
             }
         } else if self.sounding() {
             self.vt += part;
+        }
+        if seen && self.set.visualizer_turns == "time" && self.sounding() && self.t - self.vis_at >= 30_000.0 {
+            self.turn_vis();
         }
         if self.fade.is_some_and(|f| self.t - f.1 >= 400.0) {
             self.fade = None;

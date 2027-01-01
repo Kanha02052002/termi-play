@@ -128,7 +128,7 @@ fn rnd(i: f32) -> f32 {
 const EIGHTH: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 const SHADE: [char; 4] = ['░', '▒', '▓', '█'];
 
-pub const NAMES: [(&str, &str); 14] = [
+pub const NAMES: [(&str, &str); 24] = [
     ("Bars", "Low to high notes, from the floor"),
     ("Scope", "The real shape of the sound"),
     ("Meters", "Two needle dials, left and right"),
@@ -143,6 +143,16 @@ pub const NAMES: [(&str, &str); 14] = [
     ("Vinyl", "A record that spins as the song plays"),
     ("Skyline", "A city that lights up"),
     ("Stage", "Kick, snare, voice and hi-hats, each on its own"),
+    ("Ridges", "The last seconds as a row of hills"),
+    ("Tunnel", "A tunnel you fly through, bent by the music"),
+    ("Globe", "A turning globe that swells where the sound is"),
+    ("Aurora", "Curtains of northern light over the hills"),
+    ("Helix", "Two strands that wind around each other"),
+    ("Fireworks", "A rocket for every kick and snare"),
+    ("Sea", "A boat on waves that the low notes raise"),
+    ("Galaxy", "Turning arms that light up, low notes inside"),
+    ("Piano", "Keys that light up, with notes rising from them"),
+    ("Sunset", "A road to the sun, rolling with the beat"),
 ];
 
 /// Draw visualizer `which` into part of the screen.
@@ -153,7 +163,7 @@ pub fn draw(which: usize, s: &mut Screen, x: usize, y: usize, w: usize, h: usize
     }
     let n = w * h;
     let mut c = Canvas { w, h, dots: vec![0; n], ink: vec![th.pen(Fg); n], signs: vec!['\0'; n], words: Vec::new(), th, bg };
-    [bars, scope, meters, cassette, rain, mirror, sunburst, ripples, waterfall, stars, fire, vinyl, skyline, stage][which % NAMES.len()](&mut c, a);
+    [bars, scope, meters, cassette, rain, mirror, sunburst, ripples, waterfall, stars, fire, vinyl, skyline, stage, ridges, tunnel, globe, aurora, helix, fireworks, sea, galaxy, piano, sunset][which % NAMES.len()](&mut c, a);
     c.show(s, x, y);
 }
 
@@ -575,6 +585,429 @@ fn stage(c: &mut Canvas, a: &Scene) {
         c.words(x, y, name, if v > 0.2 { p.bold() } else { c.th.pen(Dim) });
         let room = (wide as i32 - 11).max(0);
         (0..room).for_each(|k| c.sign(x + 8 + k, y, if (k as f32) < v * room as f32 { '━' } else { ' ' }, p));
+    }
+}
+
+fn ridges(c: &mut Canvas, a: &Scene) {
+    let (w, h) = (c.w as f32 * 2.0, c.h as f32 * 4.0);
+    let n = (c.h * 3 / 4).clamp(3, 18);
+    // The nearest hill is drawn first, and hides what is behind it.
+    let mut sky = vec![h; c.w * 2];
+    for k in 0..n {
+        let Some(b) = a.past.get(k * 3) else { break };
+        let far = k as f32 / n as f32;
+        let (base, half) = (h - 3.0 - far * h * 0.66, w / 2.0 * (1.0 - far * 0.35));
+        let p = c.th.rainbow(far);
+        let p = if k == 0 || a.parts.kick > 0.5 && k < 3 { p.bold() } else { p };
+        let mut last = None;
+        for x in 0..c.w * 2 {
+            let u = (x as f32 - w / 2.0) / half;
+            if u.abs() > 1.0 {
+                continue;
+            }
+            let y = base - sample(b, u.abs() * 0.95) * (1.0 - u * u) * h * 0.36 * (1.0 - far * 0.4);
+            let from: f32 = last.unwrap_or(y);
+            let (top, low) = (from.min(y).round(), from.max(y).round().min(sky[x] - 1.0));
+            let mut q = top;
+            while q <= low {
+                c.dot(x as f32, q, p);
+                q += 1.0;
+            }
+            sky[x] = sky[x].min(top);
+            last = Some(y);
+        }
+    }
+}
+
+fn tunnel(c: &mut Canvas, a: &Scene) {
+    const SIDES: usize = 10;
+    let (cx, cy) = (c.w as f32, c.h as f32 * 2.0);
+    let (far, n) = (cx.hypot(cy), 11);
+    let corner = |z: f32, i: usize| {
+        // Near rings are large. The far end sways, and every corner is pushed out by its own notes.
+        let g = i as f32 / SIDES as f32 * TAU + z * 1.1 + a.t / 7000.0;
+        let m = (i as f32 / SIDES as f32 * 2.0 - 1.0).abs();
+        let r = far * 0.11 / (z + 0.09) * (0.8 + 0.45 * sample(a.band, m * 0.8) + 0.12 * a.parts.kick);
+        let sway = z * cy * 0.45;
+        (cx + (a.t / 2300.0).sin() * sway + g.cos() * r, cy + (a.t / 3100.0).cos() * sway * 0.7 + g.sin() * r)
+    };
+    let quiet = c.th.pen(Line);
+    for i in 0..SIDES {
+        for q in 0..14 {
+            let ((x, y), (u, v)) = (corner(q as f32 / 14.0, i), corner((q + 1) as f32 / 14.0, i));
+            c.line(x, y, u, v, quiet);
+        }
+    }
+    for k in 0..n {
+        let z = 1.0 - (k as f32 / n as f32 + a.travel / 5200.0).fract();
+        let p = c.th.rainbow((k as f32 / (n - 1) as f32 * 2.0 - 1.0).abs());
+        let p = if z < 0.4 || a.parts.snare > 0.4 { p.bold() } else { p };
+        for i in 0..SIDES {
+            let ((x, y), (u, v)) = (corner(z, i), corner(z, (i + 1) % SIDES));
+            c.line(x, y, u, v, p);
+        }
+    }
+}
+
+fn globe(c: &mut Canvas, a: &Scene) {
+    let (cx, cy) = (c.w as f32, c.h as f32 * 2.0);
+    let (size, spin, lean) = (cx.min(cy) * (0.74 + 0.08 * a.parts.kick), a.t / 2600.0, 0.42f32);
+    // A point on the globe: where it is on screen, and whether it is on the near side.
+    let at = |lat: f32, lon: f32| {
+        let v = sample(a.band, (lat / PI + 0.5) * 0.85);
+        let r = size * (1.0 + 0.34 * v * (0.6 + 0.4 * (lon * 3.0).cos()));
+        let (x, y, z) = (lat.cos() * (lon + spin).sin(), lat.sin(), lat.cos() * (lon + spin).cos());
+        (cx + x * r, cy - (y * lean.cos() + z * lean.sin()) * r, z * lean.cos() - y * lean.sin() > 0.0)
+    };
+    let back = c.th.pen(Line);
+    for near in [false, true] {
+        for k in 1..10 {
+            let lat = (k as f32 / 10.0 - 0.5) * PI;
+            let n = ((size * lat.cos() * 3.0) as usize).clamp(12, 400);
+            let p = if near { c.th.rainbow((k - 1) as f32 / 8.0).bold() } else { back };
+            for i in 0..n {
+                let (x, y, front) = at(lat, i as f32 / n as f32 * TAU);
+                if front == near {
+                    c.dot(x, y, p);
+                }
+            }
+        }
+        for k in 0..12 {
+            let n = ((size * 1.5) as usize).clamp(8, 200);
+            for i in 0..=n {
+                let f = i as f32 / n as f32;
+                let (x, y, front) = at((f - 0.5) * PI * 0.96, k as f32 / 12.0 * TAU);
+                if front == near {
+                    c.dot(x, y, if near { c.th.rainbow(f) } else { back });
+                }
+            }
+        }
+    }
+    // The voice is a ring around it, and hi-hats are satellites.
+    let (voice, white) = (c.hue(3), c.th.pen(Fg).bold());
+    let (rx, ry) = (size * (1.35 + 0.2 * a.parts.voice), size * 0.3);
+    for i in 0..(rx * 4.0) as usize {
+        let g = i as f32 / (rx * 4.0) * TAU;
+        let (x, y) = (g.cos() * rx, g.sin() * ry);
+        if (y > 0.0 || x.hypot(y) > size * 1.1) && (i % 3 == 0 || a.parts.voice > 0.3) {
+            c.dot(cx + x, cy + y - x * 0.18, voice);
+        }
+    }
+    for &(_, ago) in a.hits.iter().filter(|x| x.0 == 2 && x.1 < 900.0) {
+        let g = ((a.t - ago) / 40.0).round() * 2.4 + ago / 700.0;
+        let (x, y) = (cx + g.cos() * rx, cy + g.sin() * ry - g.cos() * rx * 0.18);
+        c.line(x - 1.0, y, x + 1.0, y, white);
+        c.line(x, y - 1.0, x, y + 1.0, white);
+    }
+}
+
+fn aurora(c: &mut Canvas, a: &Scene) {
+    let (w, h) = (c.w as f32, c.h as f32);
+    let (far, near, ground) = (c.th.pen(Track), c.th.pen(Fg), c.th.pen(Line));
+    for i in 0..c.w * c.h / 24 {
+        let i = i as f32;
+        let blink = a.parts.hat > 0.3 && rnd(i + 0.7) < 0.4;
+        c.dot(rnd(i + 0.1) * w * 2.0, rnd(i + 0.2) * h * 3.4, if blink { near } else { far });
+    }
+    for k in 0..3 {
+        let kf = k as f32;
+        for x in 0..c.w {
+            let u = x as f32 / w;
+            let fold = (u * (5.0 + kf * 2.0) + a.t / (2600.0 + kf * 900.0) + kf * 2.0).sin() + 0.5 * (u * 11.0 - a.t / 1900.0 + kf).sin();
+            let foot = h * (0.5 + kf * 0.13) + fold * h * 0.09;
+            let v = a.lv((u * 2.0 - 1.0).abs() * 20.0 + kf * 14.0, 64);
+            let tall = h * (0.12 + 0.55 * v + 0.1 * a.parts.voice);
+            let glow = 0.55 + 0.45 * (u * 34.0 + fold * 4.0 + a.t / 700.0).sin();
+            for q in 0..=tall as usize {
+                let up = q as f32 / tall.max(1.0);
+                let light = (1.0 - up) * (0.35 + 0.65 * glow) * (0.6 + v) + if q == 0 { a.parts.kick * 0.5 } else { 0.0 };
+                if light > 0.16 {
+                    // Green at the foot, then blue and violet higher up.
+                    let p = c.th.mix([H3, H4, H5][k], [H5, H6, H1][k], up);
+                    c.sign(x as i32, (foot - q as f32) as i32, SHADE[((light * 3.6) as usize).min(3)], if q == 0 { p.bold() } else { p });
+                }
+            }
+        }
+    }
+    for x in 0..c.w * 2 {
+        let u = x as f32 / (w * 2.0);
+        let y = h * 4.0 * (0.93 - 0.05 * (u * 9.0).sin() - 0.03 * (u * 23.0 + 1.0).sin());
+        c.line(x as f32, y, x as f32, h * 4.0, ground);
+    }
+}
+
+fn helix(c: &mut Canvas, a: &Scene) {
+    let (w, mid) = (c.w as f32 * 2.0, c.h as f32 * 2.0);
+    let turns = (w / (mid * 3.2)).clamp(1.0, 4.0);
+    let at = |x: f32| {
+        let (u, g) = (x / w, x / w * TAU * turns - a.travel / 620.0);
+        let r = mid * (0.34 + 0.5 * sample(a.band, (u * 2.0 - 1.0).abs() * 0.8) + 0.1 * a.parts.kick).min(0.94);
+        (g.sin() * r, g.cos())
+    };
+    for x in (2..c.w * 2).step_by(5) {
+        let (y, _) = at(x as f32);
+        let v = sample(a.band, (x as f32 / w * 2.0 - 1.0).abs() * 0.8);
+        let p = if a.parts.snare > 0.4 { c.th.pen(Fg) } else if v > 0.3 { c.th.rainbow(x as f32 / w) } else { c.th.pen(Line) };
+        c.line(x as f32, mid - y, x as f32, mid + y, p);
+    }
+    // The strand behind goes first.
+    for near in [false, true] {
+        for side in [1.0, -1.0] {
+            for x in 1..c.w * 2 {
+                let (((y0, _), (y1, z)), xf) = ((at(x as f32 - 1.0), at(x as f32)), x as f32);
+                if (z * side > 0.0) != near {
+                    continue;
+                }
+                let p = if near { c.th.rainbow(xf / w).bold() } else { c.th.pen(Dim) };
+                for o in 0..if near { 3 } else { 1 } {
+                    c.line(xf - 1.0, mid + y0 * side + o as f32, xf, mid + y1 * side + o as f32, p);
+                }
+            }
+        }
+    }
+}
+
+fn fireworks(c: &mut Canvas, a: &Scene) {
+    let (w, h) = (c.w as f32 * 2.0, c.h as f32 * 4.0);
+    for &(drum, ago) in a.hits.iter().filter(|x| x.0 < 2 && x.1 < 1700.0) {
+        let seed = ((a.t - ago) / 40.0).round() * 0.61 + drum as f32 * 0.3;
+        let (x, y) = (w * (0.12 + 0.76 * rnd(seed)), h * (0.18 + 0.34 * rnd(seed + 0.5)));
+        let (k, hue) = (ago / 1700.0, (rnd(seed + 0.2) * 6.0) as usize);
+        let size = h * if drum == 0 { 0.42 } else { 0.25 };
+        let n = if drum == 0 { 45 } else { 27 };
+        let reach = |k: f32| size * (1.0 - (1.0 - k).powi(4));
+        let (p, tip) = (c.hue(hue), c.hue(hue + 1).bold());
+        for i in 0..n {
+            let id = seed + i as f32 * 1.7;
+            // They go out one by one.
+            if k > 0.35 + rnd(id) * 0.65 {
+                continue;
+            }
+            // Every third spark flies less far, which fills the middle.
+            let (g, far) = (i as f32 / n as f32 * TAU, if i % 3 == 0 { 0.35 } else { 0.72 } + 0.28 * rnd(id + 0.4));
+            let at = |k: f32| (x + g.cos() * reach(k) * far, y + g.sin() * reach(k) * far + k * k * h * 0.2);
+            let ((u, v), (s, t)) = (at((k - 0.2).max(k * 0.25)), at(k));
+            c.line(u, v, s, t, if k < 0.5 { p.bold() } else { p });
+            c.dot(s, t, tip);
+        }
+        if ago < 110.0 {
+            let flash = c.th.pen(Fg).bold();
+            (0..5).for_each(|q| c.ring(x, y, q as f32, flash));
+        }
+        // The smoke of the climb.
+        if k < 0.5 {
+            let smoke = c.th.pen(Line);
+            let mut q = y + 6.0;
+            while q < h {
+                c.dot(x + (q * 0.15).sin(), q, smoke);
+                q += 4.0;
+            }
+        }
+    }
+    // Hi-hats crackle.
+    for &(_, ago) in a.hits.iter().filter(|x| x.0 == 2 && x.1 < 260.0) {
+        for i in 0..7 {
+            let seed = ((a.t - ago) / 40.0).round() * 0.43 + i as f32;
+            let p = c.hue(1).bold();
+            c.dot(rnd(seed) * w, h * 0.6 * rnd(seed + 0.5), p);
+        }
+    }
+    // The town below is as tall as the notes.
+    for x in 0..c.w {
+        let v = a.lv((x / 2) as f32, c.w.div_ceil(2));
+        let p = if v > 0.5 { c.soft(1) } else { c.th.pen(Line) };
+        c.sign(x as i32, c.h as i32 - 1, EIGHTH[((v * 8.0) as usize).min(7)], p);
+    }
+}
+
+fn sea(c: &mut Canvas, a: &Scene) {
+    let (w, h) = (c.w as f32 * 2.0, c.h as f32 * 4.0);
+    let (mx, my, mr) = (w * 0.76, h * 0.22, h * (0.1 + 0.015 * a.parts.voice));
+    let (moon, white) = (c.hue(1), c.th.pen(Fg).bold());
+    let mut q = mr;
+    while q > 0.0 {
+        c.ring(mx, my, q, moon);
+        q -= 0.8;
+    }
+    for i in 0..c.w / 4 {
+        let i = i as f32;
+        let (x, y) = (rnd(i + 0.1) * w, rnd(i + 0.2) * h * 0.38);
+        if (x - mx).hypot(y - my) > mr + 4.0 {
+            let p = if a.parts.hat > 0.3 && rnd(i + 0.6) < 0.5 { white } else { c.th.pen(Track) };
+            c.dot(x, y, p);
+        }
+    }
+    const N: usize = 6;
+    let wave = |k: usize, x: f32| {
+        let kf = k as f32;
+        let low = a.lv((N - 1 - k) as f32 * 7.0, 64);
+        let high = h * (0.008 + 0.012 * kf + 0.07 * low + 0.03 * a.parts.kick * kf / N as f32);
+        let g = x / w * (17.0 - kf * 1.9) + a.t / (900.0 - kf * 60.0) * if k % 2 == 0 { 1.0 } else { -0.7 } + kf * 1.7;
+        h * (0.47 + 0.1 * kf) + (g.sin() + 0.35 * (g * 2.3 + kf).sin()) * high
+    };
+    for k in 0..N {
+        let p = c.th.mix(H5, H4, k as f32 / (N - 1) as f32);
+        let soft = c.th.pen(Line);
+        // A wave is hidden where one nearer to the front is higher.
+        let front = |x: f32| (k + 1..N).map(|j| wave(j, x)).fold(h, f32::min);
+        let mut last = wave(k, 0.0);
+        for x in 0..c.w * 2 {
+            let (xf, y) = (x as f32, wave(k, x as f32));
+            let front = front(xf);
+            if y >= front {
+                last = y;
+                continue;
+            }
+            c.line(xf - 1.0, last, xf, y, p.bold());
+            if (x + k * 3) % 4 == 0 && y + 4.0 < front {
+                c.dot(xf, y + 4.0, soft);
+            }
+            // The moon on the water.
+            if (xf - mx).abs() < mr * (0.5 + k as f32 * 0.16) && (x + k) % 3 < 2 && y + 2.0 < front {
+                c.dot(xf, y + 2.0, moon);
+            }
+            last = y;
+        }
+        if k == 2 {
+            // The boat leans with the wave it is on.
+            let (x, l) = (w * (0.3 + 0.06 * (a.t / 5200.0).sin()), (h * 0.11).max(3.0));
+            let (y, lean) = (wave(k, x) - 1.0, (wave(k, x + l) - wave(k, x - l)) / (l * 2.0));
+            let at = |u: f32, v: f32| (x + u * l + v * l * lean, y + u * l * lean - v * l);
+            let sail = c.hue(0).bold();
+            let mut join = |p: (f32, f32), q: (f32, f32), pen: Pen| {
+                let (p, q) = (at(p.0, p.1), at(q.0, q.1));
+                c.line(p.0, p.1, q.0, q.1, pen);
+            };
+            for o in 0..4 {
+                let o = o as f32 * 0.12;
+                join((-1.0 + o, 0.35 - o), (1.0 - o, 0.35 - o), white);
+            }
+            join((0.0, 0.35), (0.0, 2.3), white);
+            for i in 0..=8 {
+                let f = i as f32 / 8.0;
+                join((0.12, 0.6 + 1.6 * f), (0.12 + 0.9 * (1.0 - f), 0.6 + 1.6 * f), sail);
+            }
+        }
+    }
+}
+
+fn galaxy(c: &mut Canvas, a: &Scene) {
+    let (cx, cy) = (c.w as f32, c.h as f32 * 2.0);
+    let (rx, ry) = (cx.min(cy * 1.9) * 0.97, cy.min(cx) * 0.9);
+    let n = (c.w * c.h).clamp(120, 1500);
+    let (dim, white) = (c.th.pen(Track), c.th.pen(Fg).bold());
+    for near in [false, true] {
+        for i in 0..n {
+            let id = i as f32;
+            let f = rnd(id + 0.1).sqrt();
+            let v = sample(a.band, f * 0.9);
+            let on = rnd(id + 0.7) < 0.18 + v * 1.3;
+            if on != near {
+                continue;
+            }
+            // Three arms: most stars stay near one, more loosely further out.
+            let off = (rnd(id + 0.3) + rnd(id + 0.5) - 1.0) * (0.35 + 0.4 * f);
+            let g = (i % 3) as f32 * TAU / 3.0 + f * 4.6 + off - a.travel / 3800.0;
+            let r = f * (1.0 + 0.07 * a.parts.kick);
+            let (x, y) = (cx + g.cos() * rx * r, cy + g.sin() * ry * r);
+            let p = if !on { dim } else if a.parts.hat > 0.35 && rnd(id + 0.9) < 0.1 { white } else { c.th.rainbow(f) };
+            c.dot(x, y, p);
+            if on && v > 0.45 {
+                c.dot(x + 1.0, y, p.bold());
+            }
+        }
+    }
+    let core = c.hue(1).bold();
+    let mut q = ry * (0.07 + 0.11 * a.parts.kick);
+    while q > 0.0 {
+        c.ring(cx, cy, q, core);
+        q -= 0.9;
+    }
+    // A snare sends a wave of light through the arms.
+    for &(_, ago) in a.hits.iter().filter(|x| x.0 == 1 && x.1 < 900.0) {
+        let k = ago / 900.0;
+        for i in 0..(70.0 * (1.0 - k)) as usize {
+            let g = rnd(i as f32 + 0.35) * TAU;
+            c.dot(cx + g.cos() * rx * k, cy + g.sin() * ry * k, white);
+        }
+    }
+}
+
+fn piano(c: &mut Canvas, a: &Scene) {
+    let keys = (c.w / 3).max(1);
+    let tall = (c.h / 4).clamp(1, 4);
+    let roll = c.h - tall;
+    let side = (c.w - (keys * 3).min(c.w)) / 2;
+    // A key sounds when its notes are louder than the ones beside it.
+    let heard = |b: &[f32; BANDS], i: usize| {
+        let at = |i: usize| sample(b, i as f32 / keys as f32 * 0.95);
+        let v = at(i);
+        if v > 0.22 && v >= at(i.saturating_sub(1)) && v >= at((i + 1).min(keys - 1)) { v } else { 0.0 }
+    };
+    let (ivory, gap) = (c.th.pen(Dim), c.th.pen(Line));
+    for i in 0..keys {
+        let (x, pen) = ((side + i * 3) as i32, c.th.rainbow(i as f32 / (keys.max(2) - 1) as f32));
+        for y in 0..roll {
+            let Some(b) = a.past.get(y) else { break };
+            let (v, row) = (heard(b, i), (roll - 1 - y) as i32);
+            if v > 0.0 {
+                // Notes fade as they rise.
+                let ink = if y * 2 < roll { pen.bold() } else { pen };
+                let sign = SHADE[3 - (y * 4 / roll).min(3)];
+                (0..2).for_each(|k| c.sign(x + k, row, sign, ink));
+            } else if y % 4 == 3 {
+                c.sign(x, row, '·', gap);
+            }
+        }
+        let down = heard(a.band, i) > 0.0;
+        for y in 0..tall {
+            (0..2).for_each(|k| c.sign(x + k, (roll + y) as i32, '█', if down { pen.bold() } else { ivory }));
+            // Black keys: in groups of two and three.
+            if y * 2 < tall && ![2, 6].contains(&(i % 7)) && i + 1 < keys {
+                c.sign(x + 1, (roll + y) as i32, '▌', if down { pen.bold() } else { ivory });
+            }
+        }
+    }
+}
+
+fn sunset(c: &mut Canvas, a: &Scene) {
+    let (w, h) = (c.w as f32 * 2.0, c.h as f32 * 4.0);
+    let (cx, far) = (w / 2.0, (h * 0.56).round());
+    let r = (h * 0.4).min(w * 0.3) * (1.0 + 0.08 * a.parts.kick);
+    for i in 0..c.w / 3 {
+        let i = i as f32;
+        let p = if a.parts.hat > 0.3 && rnd(i + 0.7) < 0.5 { c.th.pen(Fg) } else { c.th.pen(Track) };
+        c.dot(rnd(i + 0.1) * w, rnd(i + 0.2) * far * 0.8, p);
+    }
+    // The sun, with gaps that widen towards the road.
+    for y in 0..r as usize {
+        let (y, down) = (y as f32, 1.0 - y as f32 / r);
+        if down > 0.45 && (y / (r * 0.13)).fract() < (down - 0.35) * 0.7 {
+            continue;
+        }
+        let half = (r * r - y * y).sqrt();
+        let p = c.th.mix(H1, H2, y / r).bold();
+        c.line(cx - half, far - y, cx + half, far - y, p);
+    }
+    // Hills on both sides are the notes: low ones in the middle.
+    let hill = c.hue(5);
+    let mut last = far;
+    for x in 0..c.w * 2 {
+        let u = (x as f32 - cx).abs() / cx;
+        let y = far - sample(a.band, (1.0 - u) * 0.8) * h * 0.3 * ((u - 0.25) * 2.2).clamp(0.0, 1.0);
+        c.line(x as f32 - 1.0, last, x as f32, y, hill);
+        last = y;
+    }
+    let (road, edge) = (c.hue(4), c.hue(3).bold());
+    c.line(0.0, far, w, far, edge);
+    for i in -12..=12 {
+        let i = i as f32;
+        c.line(cx + i * w * 0.035, far, cx + i * w * 0.24, h, if a.parts.snare > 0.4 { edge } else { road });
+    }
+    for k in 0..9 {
+        let z = (k as f32 + (a.travel / 420.0).fract()) / 9.0;
+        let y = far + (h - far) * z.powi(3);
+        c.line(0.0, y, w, y, if z > 0.6 { road.bold() } else { road });
     }
 }
 

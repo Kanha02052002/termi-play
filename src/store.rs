@@ -25,6 +25,8 @@ pub fn tools_dir() -> PathBuf {
 pub struct Settings {
     pub theme: String,
     pub visualizer: String,
+    /// When the visualizer changes by itself: never, song or time.
+    pub visualizer_turns: String,
     /// full, calm or off
     pub effects: String,
     pub roomy: bool,
@@ -52,7 +54,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: "Festival".into(), visualizer: "Bars".into(), effects: "full".into(), roomy: false, folded: [false; 2], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), youtube: None, saving: Default::default(), fade: 0, endless: true, skip: true, lyrics: true, folders: Vec::new() }
+        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), youtube: None, saving: Default::default(), fade: 0, endless: true, skip: true, lyrics: true, folders: Vec::new() }
     }
 }
 
