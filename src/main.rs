@@ -482,7 +482,7 @@ impl Main {
                 want = [0.0; ui::vis::BANDS];
             }
             if let Some(t) = self.app.now() {
-                beats.song(&t.id);
+                beats.song(&t.id, self.app.pending.is_some() || self.engine.out.fading());
             }
             let (parts, hit) = beats.step(&want, ms as f32);
             beats.stretch(&mut want);

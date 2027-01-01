@@ -1,7 +1,7 @@
 //! The visualizers with made-up music, through the same analysis and the same screen as in the program.
 use super::*;
 use crate::audio::RATE;
-use crate::dsp::{Beats, FFT, Levels, wave};
+use crate::dsp::{Beats, FFT, Levels, Parts, wave};
 use crate::model::{Service, Track};
 use crate::store::{Library, Settings};
 use crate::ui::app::{App, Cmd, Event, Key};
@@ -225,6 +225,170 @@ fn silence_and_pause_come_to_rest() {
         assert!(!pause || p.app.rate() < 30, "still drawing at full speed");
     }
     assert!(bad.is_empty(), "no rest: {bad:?}");
+}
+
+/// Drawings take their place from the moment of the hit, so that moment may not move.
+#[test]
+fn drums_keep_their_place_after_a_pause() {
+    let song = secs(6.0, band);
+    let mut p = Play::new();
+    p.run(&song, 4050.0);
+    let which = [4, 10, 19];
+    let see = |p: &mut Play, n: usize| {
+        let mut last = which.map(|i| p.shot(i));
+        let mut sum = [0.0; 3];
+        for _ in 0..n {
+            p.step(&song);
+            let now = which.map(|i| p.shot(i));
+            (0..3).for_each(|i| sum[i] += apart(&now[i], &last[i]) / n as f32);
+            last = now;
+        }
+        sum
+    };
+    let plays = see(&mut p, 15);
+    let hits: Vec<f64> = p.app.hits.iter().map(|h| h.1).collect();
+    p.app.key(Key::Char(' '));
+    let mut rest = [0.0; 3];
+    for _ in 0..4 {
+        let now = see(&mut p, 3);
+        (0..3).for_each(|i| rest[i] += now[i] / 4.0);
+        assert!(p.app.hits.iter().map(|h| h.1).eq(hits.iter().copied()), "the hits moved");
+    }
+    println!("changes from picture to picture: {plays:?}, after the pause {rest:?}");
+    assert!((0..3).all(|i| rest[i] <= plays[i] * 1.2), "{plays:?} {rest:?}");
+    p.run(&song, 1500.0);
+    assert!(p.app.hits.is_empty() && p.app.rate() < 30);
+}
+
+#[test]
+fn the_last_seconds_fade_at_a_pause_and_come_back_after_it() {
+    let song = secs(20.0, band);
+    let mut p = Play::new();
+    p.run(&song, 6000.0);
+    let light = |s: Shot| s.iter().map(|c| c.0).sum::<f32>();
+    let before = p.watch(&song, 1000.0);
+    let history = [8, 14, 22].map(|i| light(p.shot(i)));
+    let travel = p.app.travel;
+    p.app.key(Key::Char(' '));
+    p.run(&song, 130.0);
+    for (i, was) in [8, 14, 22].into_iter().zip(history) {
+        let now = light(p.shot(i));
+        assert!(now > was * 0.25 && now < was, "{} empties at once: {was} to {now}", NAMES[i].0);
+    }
+    p.run(&song, 3000.0);
+    p.app.key(Key::Char(' '));
+    assert!(p.app.sounding() && p.app.travel >= travel && p.app.travel < travel + 1.0);
+    // The first second: the music is there again at once, and its drums are counted once.
+    p.run(&song, 200.0);
+    assert!(p.app.parts.level > 0.5, "{:?}", p.app.parts);
+    p.run(&song, 800.0);
+    let kicks = p.app.hits.iter().filter(|h| h.0 == 0).count();
+    assert!((1..=3).contains(&kicks), "{kicks} kicks in a second");
+    let after = p.watch(&song, 1000.0);
+    for i in (0..ALL).filter(|i| ![8, 14, 22].contains(i)) {
+        assert!(after[i].0 > before[i].0 * 0.6 && after[i].1 > before[i].1 * 0.5, "{} isn't back: {:?} {:?}", NAMES[i].0, before[i], after[i]);
+    }
+}
+
+#[test]
+fn a_jump_shows_the_new_place() {
+    let song = secs(30.0, |t, n| band(t, n) * if t > 15.0 { QUIET } else { 1.0 });
+    let mut p = Play::new();
+    p.run(&song, 8000.0);
+    let loud = p.app.parts.level;
+    p.at = 20_000.0;
+    p.run(&song, 1200.0);
+    let quiet = p.app.parts.level;
+    p.at = 5000.0;
+    p.run(&song, 200.0);
+    let again = p.app.parts.level;
+    assert!(quiet < loud * 0.5 && again > loud * 0.7, "{loud} {quiet} {again}");
+}
+
+/// The brightness of the whole picture must not follow single chords.
+#[test]
+fn separate_chords_do_not_make_the_picture_shimmer() {
+    let mut bad = Vec::new();
+    for calm in [false, true] {
+        for every in [0.25f32, 0.33, 0.5, 0.8] {
+            let song = secs(14.0, |t, _| pad(t) * 2.0 * (-(t % every) * 14.0).exp());
+            let mut p = Play::new();
+            p.app.set.effects = if calm { "calm" } else { "full" }.into();
+            p.run(&song, 8000.0);
+            // The edge of the cassette changes only with the light of the whole picture.
+            let edge = |p: &mut Play| p.shot(3).iter().find(|c| c.0 > 0.0).unwrap().0;
+            let (mut last, mut up) = (edge(&mut p), 0);
+            for _ in 0..90 {
+                p.step(&song);
+                let now = edge(&mut p);
+                up += (now > last + 0.001) as usize;
+                last = now;
+            }
+            println!("a chord every {every} s, calm {calm}: {up} rises in 3 seconds");
+            if up > 2 {
+                bad.push((every, calm, up));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// One made-up moment, which a test can change.
+fn moment(change: impl FnOnce(&mut [f32; BANDS], &mut Parts, &mut [f32; WAVE])) -> Vec<Shot> {
+    let mut band = [0.35; BANDS];
+    // Some notes stand out, as in music.
+    (0..BANDS).step_by(5).for_each(|i| band[i] = 0.5);
+    let mut parts = Parts { kick: 0.2, snare: 0.2, hat: 0.2, voice: 0.4, level: 0.6, low: 0.4, mid: 0.4, high: 0.4, light: 0.8 };
+    let mut wave = std::array::from_fn(|i| (i as f32 * 0.3).sin() * 0.5);
+    let past: VecDeque<_> = (0..80).map(|_| band).collect();
+    change(&mut band, &mut parts, &mut wave);
+    let hits = [(0, 300.0, 0.6), (1, 550.0, 0.6), (2, 200.0, 0.6)];
+    let th = &crate::ui::theme::THEMES[0];
+    (0..ALL).map(|which| {
+        let mut s = Screen::new(60, 20, Default::default(), false);
+        draw(which, &mut s, 0, 0, 60, 20, th, th.get(Bg), &Scene { t: 9000.0, band: &band, peak: &band, vu: parts.needles(), past: &past, title: "", artist: "", done: 0.4, parts, hits: &hits, wave: &wave, travel: 9000.0 });
+        s.cells.iter().map(|c| (c.pen.fg.map_or(0.0, |c| c.iter().map(|v| *v as f32).sum::<f32>()) + c.pen.bold as u8 as f32, if let Glyph::Ch(g) = c.glyph { g } else { '?' })).collect()
+    }).collect()
+}
+
+/// All else stays the same, the loudness of the whole as well.
+#[test]
+fn bass_middle_treble_and_kick_each_do_something() {
+    let more = |b: &mut [f32; BANDS], r: std::ops::Range<usize>| r.for_each(|i| b[i] = (b[i] * 1.7).min(1.0));
+    // The scope draws the sound itself.
+    let add = |w: &mut [f32; WAVE], step: f32| w.iter_mut().enumerate().for_each(|(i, v)| *v = (*v + (i as f32 * step).sin() * 0.4).clamp(-1.0, 1.0));
+    let same = moment(|_, _, _| {});
+    let seen = [
+        ("bass", moment(|b, p, w| { more(b, 0..17); p.low = 0.8; add(w, 0.06) })),
+        ("middle", moment(|b, p, w| { more(b, 20..46); p.mid = 0.8; add(w, 0.9) })),
+        ("treble", moment(|b, p, _| { more(b, 46..64); p.high = 0.8 })),
+        ("kick", moment(|_, p, _| p.kick = 0.9)),
+        ("only the field low", moment(|_, p, _| p.low = 0.8)),
+        ("only the field high", moment(|_, p, _| p.high = 0.8)),
+    ];
+    let mut bad = Vec::new();
+    for (k, (what, now)) in seen.iter().enumerate() {
+        for i in 0..ALL {
+            let n = now[i].iter().zip(&same[i]).filter(|(a, b)| a != b).count();
+            print!("{} {n}, ", NAMES[i].0);
+            if n < 3 && k < 4 {
+                bad.push((*what, NAMES[i].0, n));
+            }
+        }
+        println!(": cells changed by {what}");
+    }
+    assert!(bad.is_empty(), "no effect: {bad:?}");
+}
+
+#[test]
+fn the_scope_keeps_its_peaks() {
+    for up in [1.0, -1.0] {
+        let scope = &moment(|_, p, w| { *w = [up; WAVE]; (p.level, p.high, p.hat) = (1.0, 0.0, 0.0) })[1];
+        // The echo is only half as high.
+        let rows = if up > 0.0 { 0..3 } else { 17..20 };
+        let gone: Vec<usize> = (20..40).filter(|x| rows.clone().all(|y| scope[y * 60 + x].1 == ' ')).collect();
+        assert!(gone.is_empty(), "no line in columns {gone:?}");
+    }
 }
 
 /// Large areas may not flash more than three times a second, however fast the drums are.

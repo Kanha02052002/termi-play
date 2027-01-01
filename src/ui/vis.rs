@@ -112,8 +112,7 @@ impl Canvas<'_> {
         self.th.mix(Line, HUES[i % 6], 0.5)
     }
     fn show(self, s: &mut Screen, x: usize, y: usize) {
-        // In steps: otherwise every cell would change in every picture, and all of them be sent to the terminal.
-        let (k, blank) = (((1.0 - self.light) * 10.0).round() / 10.0, self.th.pen(Fg).on(self.bg));
+        let (k, blank) = (0.6f32.min(1.0 - self.light), self.th.pen(Fg).on(self.bg));
         for r in 0..self.h {
             for c in 0..self.w {
                 let i = r * self.w + c;
@@ -176,8 +175,7 @@ pub fn draw(which: usize, s: &mut Screen, x: usize, y: usize, w: usize, h: usize
         return;
     }
     let n = w * h;
-    // Quiet moments are dim. The level falls slowly, so this doesn't flicker with the drums.
-    let light = 0.4 + 0.6 * a.parts.level.sqrt().min(1.0);
+    let light = a.parts.light;
     let mut c = Canvas { w, h, dots: vec![0; n], ink: vec![th.pen(Fg); n], signs: vec!['\0'; n], words: Vec::new(), light, th, bg };
     [bars, scope, meters, cassette, rain, mirror, sunburst, ripples, waterfall, stars, fire, vinyl, skyline, stage, ridges, tunnel, globe, aurora, helix, fireworks, sea, galaxy, piano, sunset][which % NAMES.len()](&mut c, a);
     c.show(s, x, y);
@@ -213,7 +211,8 @@ fn scope(c: &mut Canvas, a: &Scene) {
     let (w, h) = (c.w as f32 * 2.0, c.h as f32);
     let (mid, amp) = (h * 2.0, h * 1.85);
     // `wave` is as high for quiet sound as for loud sound.
-    let loud = a.parts.level * 1.2;
+    // The line may be 2 high, and `amp` is 1.85.
+    let loud = (a.parts.level * 1.2).min(1.05);
     let wave = |x: f32, size: f32| {
         let p = (x / w).clamp(0.0, 1.0);
         let (i, k) = ((p * (WAVE - 1) as f32) as usize, (p * (WAVE - 1) as f32).fract());
@@ -305,7 +304,7 @@ fn cassette(c: &mut Canvas, a: &Scene) {
         let r = (least + (most * most - least).max(0.0) * left).sqrt();
         let mut q = hub + 2.0;
         // The tape lights up from the hub outwards: bass on the left reel, the middle and treble on the right one.
-        let lit = hub + 2.0 + (most - hub) * if hue == 0 { a.parts.low + a.parts.kick * 0.3 } else { a.parts.mid.max(a.parts.high) };
+        let lit = hub + 2.0 + (r - hub - 2.0) * if hue == 0 { a.parts.low + a.parts.kick * 0.3 } else { (a.parts.mid + a.parts.high) * 0.7 };
         while q < r {
             let p = if q < lit { c.hue(hue).bold() } else { c.th.pen(Line) };
             c.ring(cx, ry, q, p);
@@ -353,7 +352,7 @@ fn rain(c: &mut Canvas, a: &Scene) {
     let n = c.w / 9;
     for i in 0..n {
         let v = a.lv(i as f32, n);
-        let (cx, r) = (9.0 + i as f32 * 18.0, 1.0 + v * 8.0);
+        let (cx, r) = (9.0 + i as f32 * 18.0, 1.0 + v * 8.0 + a.parts.kick * 3.0 * (1.0 - i as f32 / n as f32));
         let p = if v > 0.45 { c.th.rainbow(cx / w).bold() } else { c.soft(i) };
         for g in 0..24 {
             let g = g as f32 / 24.0 * TAU;
@@ -467,6 +466,9 @@ fn waterfall(c: &mut Canvas, a: &Scene) {
             }
         }
     }
+    // The kick drum pushes in from the left while it sounds.
+    let push = c.th.pen(Accent).bold();
+    (0..(a.parts.kick * c.w as f32 / 8.0) as i32).for_each(|x| c.sign(x, c.h as i32 - 1, '█', push));
     // Kicks are marked on the left edge, where the low notes are, and snares on the right.
     for &(drum, ago, force) in a.hits.iter().filter(|h| h.0 < 2) {
         let y = c.h as i32 - 1 - (ago / 60.0) as i32;
@@ -887,7 +889,7 @@ fn fireworks(c: &mut Canvas, a: &Scene) {
     // The town below is as tall as the notes.
     for x in 0..c.w {
         let v = a.lv((x / 2) as f32, c.w.div_ceil(2));
-        let (p, tall) = (if v > 0.5 { c.soft(1) } else { c.th.pen(Line) }, v * (1.0 + c.h as f32 / 8.0));
+        let (p, tall) = (if v > 0.5 { c.soft(1) } else { c.th.pen(Line) }, v * (1.0 + c.h as f32 / 8.0) + a.parts.kick * (1.0 - x as f32 / c.w as f32));
         for y in 0..=tall as usize {
             c.sign(x as i32, c.h as i32 - 1 - y as i32, EIGHTH[(((tall - y as f32) * 8.0) as usize).min(7)], p);
         }
@@ -933,8 +935,12 @@ fn sea(c: &mut Canvas, a: &Scene) {
                 continue;
             }
             c.line(xf - 1.0, last, xf, y, p.bold());
-            if (x + k * 3) % 4 == 0 && y + 4.0 < front {
-                c.dot(xf, y + 4.0, soft);
+            // The louder, the more the water glitters below the crests.
+            for q in 1..4 {
+                let (at, id) = (y + 3.0 * q as f32 + 1.0, (x * 5 + k * 31 + q) as f32);
+                if (x + k * 3 + q) % 2 == 0 && at < front && rnd(id) < a.parts.level * 1.1 - 0.15 * q as f32 {
+                    c.dot(xf, at, soft);
+                }
             }
             // Treble is foam on the waves.
             if rnd(xf + k as f32 * 0.13 + (a.travel / 90.0).floor() * 0.37) < a.parts.high * 0.6 {
@@ -1077,12 +1083,12 @@ fn sunset(c: &mut Canvas, a: &Scene) {
         let p = c.th.mix(H1, H2, y / r).bold();
         c.line(cx - half, far - y, cx + half, far - y, p);
     }
-    // Hills on both sides are the notes: low ones in the middle.
+    // Hills on both sides are the notes: low ones at the edges, high ones beside the sun.
     let hill = c.hue(5);
     let mut last = far;
     for x in 0..c.w * 2 {
         let u = (x as f32 - cx).abs() / cx;
-        let y = far - sample(a.band, (1.0 - u) * 0.95) * h * 0.4 * ((u - 0.25) * 2.2).clamp(0.0, 1.0);
+        let y = far - sample(a.band, (1.0 - u) * 1.25) * h * 0.4 * ((u - 0.22) * 4.0).clamp(0.0, 1.0);
         c.line(x as f32 - 1.0, last, x as f32, y, hill);
         last = y;
     }

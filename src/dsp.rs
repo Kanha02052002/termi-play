@@ -273,6 +273,8 @@ pub struct Parts {
     pub voice: f32,
     /// How loud this moment is beside the loud parts of this song. Rises fast, falls slower.
     pub level: f32,
+    /// How bright the whole picture is, 0 to 1. Very slow, see `Glow`.
+    pub light: f32,
     /// Bass, the middle and treble, as loud as they are now.
     pub low: f32,
     pub mid: f32,
@@ -280,6 +282,11 @@ pub struct Parts {
 }
 
 impl Parts {
+    /// Where the needles of two meters belong. Bass moves the left one more, treble the right one.
+    pub fn needles(&self) -> [f32; 2] {
+        [0.0, 1.0].map(|f| self.mid * 0.6 + self.low * (0.55 - f * 0.4) + self.high * (0.15 + f * 0.6))
+    }
+
     /// How fast pictures move: nearly still in silence, faster when it is loud, with a push from the kick drum.
     pub fn speed(&self) -> f32 {
         0.03 + 0.85 * self.level + 0.35 * self.voice + 1.5 * self.kick * self.kick
@@ -300,11 +307,34 @@ pub struct Beats {
     /// Milliseconds of this song that were heard.
     age: f32,
     song: Option<std::sync::Arc<str>>,
+    /// Another song was heard together with this one.
+    mixed: bool,
     level: f32,
     /// Bass, middle, treble.
     thirds: [f32; 3],
     /// Milliseconds since drums were last looked for.
     wait: f32,
+}
+
+/// The brightness of the whole picture. It follows the parts of a song, not its chords, or the picture would shimmer.
+#[derive(Default)]
+pub struct Glow {
+    level: f32,
+    shown: f32,
+}
+
+impl Glow {
+    /// `ms` later, with the level of now. In rest it goes down with the rest of the picture.
+    pub fn step(&mut self, level: f32, ms: f32, rest: bool) -> f32 {
+        let slow = if rest { 300.0 } else if level > self.level { 1000.0 } else { 2000.0 };
+        self.level += (level - self.level) * (1.0 - (-ms / slow).exp());
+        // In steps: otherwise every cell would change in every picture. Only clearly past the edge of one is the next one taken.
+        let to = 0.4 + 0.6 * self.level.sqrt().min(1.0);
+        if (to - self.shown).abs() > 0.08 {
+            self.shown = (to * 10.0).round() / 10.0;
+        }
+        self.shown
+    }
 }
 
 /// The loudest band of a song that isn't known yet, and its loud parts in dB.
@@ -315,13 +345,18 @@ const DRUMS: [(std::ops::Range<usize>, f32, f32); 3] = [(1..13, 190.0, 170.0), (
 
 impl Beats {
     pub fn new() -> Beats {
-        Beats { last: [0.0; 64], usual: [0.03; 3], since: [1e4; 3], env: [0.0; 3], voice: 0.0, voice_top: 0.3, top: FIRST.0, full: FIRST.1, age: 0.0, song: None, level: 0.0, thirds: [0.0; 3], wait: 0.0 }
+        Beats { last: [0.0; 64], usual: [0.03; 3], since: [1e4; 3], env: [0.0; 3], voice: 0.0, voice_top: 0.3, top: FIRST.0, full: FIRST.1, age: 0.0, song: None, mixed: false, level: 0.0, thirds: [0.0; 3], wait: 0.0 }
     }
 
-    /// Which song this is. Another one has its own loud and quiet parts.
-    pub fn song(&mut self, id: &std::sync::Arc<str>) {
-        if self.song.as_ref() != Some(id) {
+    /// Which song this is, and whether another one is still heard: it loads, or one fades into the other. Another song has its own loud and quiet parts.
+    /// While both are heard the new one would learn the loudness of the old one, so it waits.
+    pub fn song(&mut self, id: &std::sync::Arc<str>, both: bool) {
+        let other = self.song.as_ref() != Some(id);
+        if both {
+            self.mixed |= other;
+        } else if other || self.mixed {
             self.song = Some(id.clone());
+            self.mixed = false;
             (self.top, self.full, self.age, self.voice_top) = (FIRST.0, FIRST.1, 0.0, 0.3);
         }
     }
@@ -345,7 +380,7 @@ impl Beats {
         self.voice += (goal - self.voice) * (1.0 - (-ms / if goal > self.voice { 45.0 } else { 150.0 }).exp());
         // A hit in a quiet part is a small one.
         let (k, [low, mid, high]) = (self.gain(), self.thirds);
-        (Parts { kick: self.env[0] * k, snare: self.env[1] * k, hat: self.env[2] * k, voice: self.voice * k, level: self.level, low, mid, high }, hit)
+        (Parts { kick: self.env[0] * k, snare: self.env[1] * k, hat: self.env[2] * k, voice: self.voice * k, level: self.level, light: 0.0, low, mid, high }, hit)
     }
 
     fn gain(&self) -> f32 {
@@ -672,15 +707,45 @@ mod tests {
     #[test]
     fn the_level_is_beside_the_loud_parts_of_the_same_song() {
         let mut b = Beats::new();
-        b.song(&"one".into());
+        b.song(&"one".into(), false);
         let loud = hear(&mut b, 0.0, 8.0, &[33.3], 0.0).0;
         let quiet = hear(&mut b, 8.0, 30.0, &[33.3], -15.0).0;
         let again = hear(&mut b, 38.0, 4.0, &[33.3], 0.0).0;
         assert!(loud > 0.6 && quiet < loud * 0.6 && quiet > 0.05 && again > 0.6, "{loud} {quiet} {again}");
         // A song that is quiet from start to end is not a quiet part.
-        b.song(&"two".into());
+        b.song(&"two".into(), false);
         let soft = hear(&mut b, 0.0, 12.0, &[33.3], -15.0).0;
         assert!(soft > 0.5, "{soft}");
+    }
+
+    #[test]
+    fn a_soft_song_after_a_fade_is_not_a_quiet_part() {
+        let ids: [std::sync::Arc<str>; 3] = ["one".into(), "two".into(), "three".into()];
+        // The last one: chosen again during the fade, stopped by a jump, and back to the first song.
+        for (then, to) in [(1, 6.0), (2, 6.0), (1, 0.5), (0, 6.0)] {
+            let mut b = Beats::new();
+            b.song(&ids[0], false);
+            hear(&mut b, 0.0, 10.0, &[33.3], 0.0);
+            // The new song is the one that plays from the first moment of the fade.
+            b.song(&ids[1], true);
+            hear(&mut b, 10.0, to, &[33.3], 0.0);
+            b.song(&ids[then], true);
+            hear(&mut b, 16.0, 1.0, &[33.3], -8.0);
+            b.song(&ids[then], false);
+            let soft = hear(&mut b, 17.0, 8.0, &[33.3], -18.0).0;
+            assert!(soft > 0.5, "song {then} after {to} s: {soft}");
+            // And it is not forgotten again and again.
+            let full = b.full;
+            b.song(&ids[then], false);
+            assert_eq!(full, b.full);
+        }
+        // A song that fades into itself is still the same song.
+        let mut b = Beats::new();
+        b.song(&ids[0], false);
+        hear(&mut b, 0.0, 10.0, &[33.3], 0.0);
+        b.song(&ids[0], true);
+        b.song(&ids[0], false);
+        assert!(hear(&mut b, 10.0, 6.0, &[33.3], -18.0).0 < 0.4);
     }
 
     #[test]

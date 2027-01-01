@@ -701,6 +701,7 @@ pub struct App {
     pub past: VecDeque<[f32; BANDS]>,
     pub past_at: f64,
     pub parts: Parts,
+    glow: crate::dsp::Glow,
     /// Drum hits of the last seconds: which drum (0 kick, 1 snare, 2 hi-hat), when, and how strong, newest first.
     pub hits: VecDeque<(u8, f64, f32)>,
     /// The outline of the sound.
@@ -838,6 +839,7 @@ impl App {
             past: VecDeque::new(),
             past_at: 0.0,
             parts: Parts::default(),
+            glow: Default::default(),
             hits: VecDeque::new(),
             wave: [0.0; crate::dsp::WAVE],
             travel: 0.0,
@@ -3547,8 +3549,7 @@ impl App {
         if sounding {
             self.hits.retain(|h| self.vt - h.1 < 6000.0);
         } else {
-            // What was hit before the pause still runs out, and the picture of the last seconds fades.
-            self.hits.iter_mut().for_each(|h| h.1 -= ms as f64);
+            // The picture of the last seconds fades.
             self.past.iter_mut().flatten().for_each(|v| *v *= 1.0 - k * 4.0);
         }
         for i in 0..BANDS {
@@ -3564,9 +3565,7 @@ impl App {
             }
         }
         for c in 0..2 {
-            let f = c as f32;
-            // Bass moves the left needle more, treble the right one.
-            let goal = self.parts.mid * 0.6 + self.parts.low * (0.55 - f * 0.4) + self.parts.high * (0.15 + f * 0.6);
+            let goal = self.parts.needles()[c];
             self.swing[c] += ((goal - self.vu[c]) * 190.0 - self.swing[c] * 21.0) * k;
             self.vu[c] = (self.vu[c] + self.swing[c] * k).max(0.0);
         }
@@ -3581,8 +3580,10 @@ impl App {
     /// What the drums and the voice did since the last frame.
     pub fn beat(&mut self, parts: Parts, hit: [bool; 3], ms: f64) {
         self.parts = parts;
+        self.parts.light = self.glow.step(parts.level, (ms.min(200.0) * self.tempo()) as f32, !self.sounding());
         for (i, _) in hit.iter().enumerate().filter(|h| *h.1) {
-            self.hits.push_front((i as u8, self.vt, [parts.kick, parts.snare, parts.hat][i]));
+            // Drawings take a random place from this moment, in steps of 40 ms. Between two steps they would jump.
+            self.hits.push_front((i as u8, (self.vt / 40.0).floor() * 40.0, [parts.kick, parts.snare, parts.hat][i]));
         }
         self.hits.truncate(48);
         if self.sounding() {
@@ -3605,7 +3606,8 @@ impl App {
             while left > 0.0 {
                 let d = left.min(8.0);
                 left -= 8.0;
-                if self.sounding() {
+                // After a pause time runs on until the picture has come to rest, so what was hit before it still runs out.
+                if self.sounding() || self.loud() > 0.0 {
                     self.vt += d * tempo;
                 }
                 self.physics((d * tempo) as f32, want);
