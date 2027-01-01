@@ -61,8 +61,12 @@ pub struct Engine {
     twins: Twins,
     /// The song that Spotify got ready.
     next: Option<Arc<str>>,
-    /// The playing song starts once more from another place, so a pause stays one.
+    /// The song that plays for the screen but was refused, and where it was: it starts once more, from YouTube.
+    owed: Option<(Track, f64)>,
+    /// The wanted song is that one, so a pause stays one.
     again: bool,
+    /// What should get ready after it.
+    later: Option<Track>,
 }
 
 /// Whether Spotify has the same song as one of Apple Music's.
@@ -208,12 +212,12 @@ impl Engine {
     pub fn new(tx: Sender<Msg>, eq: Equalizer, around: Surround, volume: u16) -> Engine {
         let out = Output::new();
         out.set_volume(volume);
-        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), asked: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, twins: Twins::default(), next: None, again: false }
+        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), asked: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, twins: Twins::default(), next: None, owed: None, again: false, later: None }
     }
 
     /// What plays or is about to must be found again.
     fn hold(&self) {
-        let ids = [self.now.as_ref().map(|n| &n.0), self.wanted.as_ref().map(|w| &w.0), self.ready.as_ref().map(|r| &r.0), self.job.as_ref().map(|j| &j.track)];
+        let ids = [self.now.as_ref().map(|n| &n.0), self.wanted.as_ref().map(|w| &w.0), self.owed.as_ref().map(|o| &o.0), self.ready.as_ref().map(|r| &r.0), self.job.as_ref().map(|j| &j.track)];
         self.twins.lock().unwrap().held = ids.into_iter().flatten().map(|t| t.id.clone()).chain(self.next.clone()).collect();
     }
 
@@ -236,6 +240,9 @@ impl Engine {
             if n == t {
                 return Some(if matches!(p, Player::Spotify) { Service::Spotify } else { Service::YouTube });
             }
+        }
+        if self.owed.as_ref().is_some_and(|o| o.0 == *t) {
+            return None;
         }
         match t.service {
             Service::Apple if self.spotify_id(t).is_some() => Some(Service::Spotify),
@@ -284,7 +291,45 @@ impl Engine {
         self.get(t);
     }
 
+    /// The refused song, from YouTube this time.
+    fn restart(&mut self) {
+        let Some((t, at)) = self.owed.clone() else { return };
+        self.wanted = Some((t.clone(), at));
+        self.again = true;
+        self.hold();
+        if self.ready.as_ref().is_some_and(|r| r.0 == t) {
+            return self.begin_ready();
+        }
+        self.get(t);
+    }
+
+    /// Nothing is wanted any more: now it is the turn of what had to wait.
+    fn settle(&mut self) {
+        if self.wanted.is_some() {
+        } else if self.owed.is_some() {
+            self.restart();
+        } else if let Some(t) = self.later.take() {
+            self.prepare(t);
+        }
+    }
+
+    /// This song began. True when it was the refused one.
+    fn began(&mut self) -> bool {
+        self.owed = None;
+        let again = std::mem::take(&mut self.again);
+        if !again {
+            // The screen asks anew after every other start.
+            self.later = None;
+        }
+        again
+    }
+
     pub fn prepare(&mut self, t: Track) {
+        // There is one lookup at a time, and the song that should be heard comes first.
+        if self.wanted.is_some() || self.owed.is_some() {
+            self.later = Some(t);
+            return;
+        }
         if let Some(id) = self.spotify_id(&t) {
             self.drop_job();
             self.ready = None;
@@ -303,7 +348,9 @@ impl Engine {
 
     pub fn cancel(&mut self) {
         self.wanted = None;
+        self.again = false;
         self.drop_job();
+        self.settle();
     }
 
     fn drop_job(&mut self) {
@@ -323,7 +370,7 @@ impl Engine {
         self.job = Some(Job { track: t.clone(), number, stop: stop.clone() });
         self.hold();
         let (tx, file, twins) = (self.tx.clone(), self.files.get(&*t.id).cloned(), self.twins.clone());
-        let session = self.spotify.as_ref().filter(|_| t.service == Service::Apple && file.is_none()).map(|s| s.session.clone());
+        let session = self.spotify.as_ref().filter(|_| t.service == Service::Apple && file.is_none() && !self.again).map(|s| s.session.clone());
         std::thread::spawn(move || {
             // Found on Spotify: no sound comes from here then, and `opened` starts it there.
             let there = session.is_some_and(|s| on_spotify(&t, |words| crate::spotify::search(&s, words), &twins));
@@ -345,6 +392,8 @@ impl Engine {
                 if wanted { self.begin_ready() } else { self.news.push(News::Prepared(j.track)) }
             }
             Err((e, _)) if e.is_empty() && self.spotify_id(&j.track).is_some() => match self.wanted.clone().filter(|_| wanted) {
+                // This lookup was for later, before Spotify refused the song.
+                Some(_) if self.again => self.restart(),
                 Some((t, at)) => self.start(t, at),
                 None => self.prepare(j.track),
             },
@@ -355,10 +404,18 @@ impl Engine {
                 if wanted {
                     self.wanted = None;
                     self.fade = 0.0;
+                    self.lost(&j.track);
                 }
                 self.news.push(News::Failed(j.track, e, gone));
+                self.settle();
             }
         }
+    }
+
+    /// This song didn't start. The refused one isn't tried for ever.
+    fn lost(&mut self, t: &Track) {
+        self.owed.take_if(|o| o.0 == *t);
+        self.again = false;
     }
 
     fn quiet(&mut self) {
@@ -369,6 +426,7 @@ impl Engine {
 
     /// Nothing plays or gets ready any more, and nothing of it is heard later.
     pub fn stop(&mut self) {
+        (self.owed, self.later) = (None, None);
         self.cancel();
         self.fade = 0.0;
         self.quiet();
@@ -401,6 +459,7 @@ impl Engine {
         if let Err(e) = self.out.open(&self.eq, &self.around) {
             self.wanted = None;
             self.fade = 0.0;
+            self.lost(t);
             self.news.push(News::Failed(t.clone(), e, false));
             return false;
         }
@@ -411,7 +470,7 @@ impl Engine {
         let Some((t, song, stop)) = self.ready.take() else { return };
         let at = self.wanted.as_ref().map_or(0.0, |w| w.1);
         if !self.device(&t) {
-            return;
+            return self.settle();
         }
         self.wanted = None;
         self.turn = self.change(at);
@@ -428,24 +487,29 @@ impl Engine {
             self.out.energy().read(&t, f);
         }
         self.told = false;
-        self.out.set_paused(std::mem::take(&mut self.again) && self.out.paused());
+        let again = self.began();
+        self.out.set_paused(again && self.out.paused());
         let (tx, rx) = channel();
         let (feed, turn, msgs) = (self.out.feed(), self.turn, self.tx.clone());
         std::thread::spawn(move || decode(song, feed, turn, at, rx, msgs));
         self.now = Some((t.clone(), Player::YouTube(tx, stop)));
         self.news.push(News::Started(t));
+        self.settle();
     }
 
     fn begin_spotify(&mut self, t: Track, at: f64) {
         let id = self.spotify_id(&t).unwrap_or_else(|| t.id.clone());
         if self.spotify.is_none() {
             self.wanted = None;
-            return self.news.push(News::Failed(t, "Sign in to Spotify first. Press i.".into(), false));
+            self.lost(&t);
+            self.news.push(News::Failed(t, "Sign in to Spotify first. Press i.".into(), false));
+            return self.settle();
         }
         if !self.device(&t) {
-            return;
+            return self.settle();
         }
         self.wanted = None;
+        self.began();
         // Moving from one Spotify song to the next keeps its player running.
         // It has only one player, so its own songs fade only as far as their sound is here: about two seconds.
         self.turn = if matches!(self.now, Some((_, Player::Spotify))) || matches!(self.last, Some(Player::Spotify)) {
@@ -471,8 +535,11 @@ impl Engine {
         }
         let Some((t, p)) = &self.now else {
             // It is on its way from another place.
-            if let Some(w) = self.wanted.as_mut().filter(|_| self.again) {
-                w.1 = at;
+            if let Some(o) = &mut self.owed {
+                o.1 = at;
+                if let Some(w) = self.wanted.as_mut().filter(|_| self.again) {
+                    w.1 = at;
+                }
             }
             return;
         };
@@ -500,13 +567,17 @@ impl Engine {
                 // Spotify refused one of Apple Music's songs: YouTube has it too. A song that was chosen meanwhile comes first.
                 if let (Service::Apple, Player::Spotify) = (t.service, p) {
                     let (t, at) = (t.clone(), self.out.position());
-                    self.twins.lock().unwrap().change(&t.id, |w| w.spotify = There::No);
-                    self.quiet();
-                    if self.wanted.is_none() {
-                        self.start(t, at);
-                        self.again = true;
+                    // A song that only couldn't be sent this time may come from Spotify the next time.
+                    if gone {
+                        self.twins.lock().unwrap().change(&t.id, |w| w.spotify = There::No);
                     }
-                    return;
+                    // The next song was getting ready, or is: that is done again afterwards.
+                    if self.wanted.is_none() {
+                        self.later = self.job.as_ref().map(|j| &j.track).or(self.ready.as_ref().map(|r| &r.0)).filter(|n| **n != t).cloned();
+                    }
+                    self.quiet();
+                    self.owed = Some((t, at));
+                    return self.settle();
                 }
                 self.news.push(News::Failed(t.clone(), e, gone));
             }
@@ -649,7 +720,93 @@ mod tests {
         e.turn = e.out.start(at);
         e.now = Some((t.clone(), Player::Spotify));
         e.job = Some(Job { track: t.clone(), number: 7, stop: Arc::default() });
+        // Should it be looked up after all, there is a silent copy of it.
+        let wav = std::env::temp_dir().join(format!("tp-silent-{}-{:?}.wav", std::process::id(), std::thread::current().id()));
+        let n = 44_100u32 * 4;
+        let head = [b"RIFF", &(36 + n).to_le_bytes()[..], b"WAVEfmt ", &16u32.to_le_bytes(), &[1, 0, 2, 0], &44_100u32.to_le_bytes(), &(44_100u32 * 4).to_le_bytes(), &[4, 0, 16, 0], b"data", &n.to_le_bytes()].concat();
+        std::fs::write(&wav, [head, vec![0; n as usize]].concat()).unwrap();
+        e.files.insert("apple:1".into(), wav);
+        e.out.set_volume(0);
+        e.out.set_paused(true);
         (e, t, rx)
+    }
+
+    /// Another song, which fails at once without asking the web.
+    fn other() -> Track {
+        Track { service: Service::Local, id: "C:\\nowhere\\next.mp3".into(), title: "Next".into(), artist: "".into(), secs: 9, cover: None }
+    }
+
+    /// Hand over the next answer of a lookup.
+    fn answer(e: &mut Engine, rx: &Receiver<Msg>) {
+        while let Ok(m) = rx.recv_timeout(Duration::from_secs(20)) {
+            if let Msg::Opened(n, r) = m {
+                return e.opened(n, r);
+            }
+        }
+        panic!("no answer");
+    }
+
+    fn silent(e: &Engine) {
+        e.files.values().for_each(|f| _ = std::fs::remove_file(f));
+    }
+
+    #[test]
+    fn the_next_song_waits_for_the_refused_one() {
+        // The screen asks for the next song while the refused one is looked up. It fails, or starts.
+        for fails in [true, false] {
+            let (mut e, t, rx) = refused(30.0);
+            e.broke(e.turn, "no".into(), true);
+            e.prepare(other());
+            assert!(e.job.as_ref().is_some_and(|j| j.track == t && j.number == 7 && !j.stop.load(Relaxed)), "its lookup goes on");
+            assert!(e.news.is_empty());
+            let r = if fails { Err(("no".into(), true)) } else { Song::open_file(&e.files["apple:1"]).map(Box::new).map_err(|e| (e, false)) };
+            e.opened(7, r);
+            // Without speakers it can't start; that is told like any failure.
+            assert!(matches!(&e.news[..], [News::Failed(f, ..) | News::Started(f)] if *f == t));
+            assert!(e.job.as_ref().is_some_and(|j| j.track == other()) && e.wanted.is_none() && e.owed.is_none() && e.later.is_none());
+            answer(&mut e, &rx);
+            assert!(matches!(e.news.last(), Some(News::Failed(f, ..)) if *f == other()), "the screen hears of it");
+            silent(&e);
+        }
+    }
+
+    #[test]
+    fn a_lookup_for_the_next_song_comes_back_after_a_refusal() {
+        let (mut e, t, rx) = refused(0.0);
+        e.job = Some(Job { track: other(), number: 8, stop: Arc::default() });
+        e.broke(e.turn, "no".into(), true);
+        assert!(e.job.as_ref().is_some_and(|j| j.track == t) && e.later == Some(other()));
+        answer(&mut e, &rx);
+        assert!(e.job.as_ref().is_some_and(|j| j.track == other()) && e.out.paused(), "a pause stays one");
+        silent(&e);
+    }
+
+    #[test]
+    fn the_refused_song_is_owed_until_another_one_plays() {
+        // Another song was chosen meanwhile, and is called off or fails: the screen still shows the refused one.
+        for cancel in [true, false] {
+            let (mut e, t, _rx) = refused(30.0);
+            e.broke(e.turn, "no".into(), true);
+            e.job = Some(Job { track: other(), number: 9, stop: Arc::default() });
+            e.start(other(), 0.0);
+            e.seek(50.0);
+            if cancel { e.cancel() } else { e.opened(9, Err(("no".into(), true))) }
+            assert!(e.wanted.as_ref().is_some_and(|w| w.0 == t && w.1 == 50.0) && e.again);
+            e.stop();
+            assert!(e.wanted.is_none() && e.job.is_none() && e.owed.is_none(), "a stop is a stop");
+            silent(&e);
+        }
+    }
+
+    #[test]
+    fn only_a_song_that_spotify_lacks_is_remembered_so() {
+        for (gone, want) in [(true, There::No), (false, There::Yes("spotify:track:x".into()))] {
+            let (mut e, t, _rx) = refused(0.0);
+            e.broke(e.turn, "no".into(), gone);
+            assert_eq!(e.twins.lock().unwrap().get(&t.id).unwrap().spotify, want);
+            assert!(e.again && e.job.is_some() && e.source(&t).is_none());
+            silent(&e);
+        }
     }
 
     #[test]
@@ -660,7 +817,7 @@ mod tests {
             e.broke(e.turn, "no".into(), gone);
             assert!(e.news.is_empty(), "nothing failed");
             assert_eq!(e.wanted.as_ref().map(|w| (w.0.id.to_string(), w.1)), Some(("apple:1".into(), 30.0)), "from the same place");
-            assert!(e.again && e.now.is_none() && e.twins.lock().unwrap().get(&t.id).unwrap().spotify == There::No);
+            assert!(e.again && e.now.is_none());
             assert_eq!(e.source(&t), None, "not before it is found");
             // A jump meanwhile counts for the start.
             e.seek(80.0);
@@ -668,6 +825,7 @@ mod tests {
             // YouTube doesn't have it either: now it is said, once.
             e.opened(7, Err(("YouTube doesn't have this song".into(), true)));
             assert!(matches!(&e.news[..], [News::Failed(f, _, true)] if *f == t) && e.wanted.is_none());
+            silent(&e);
         }
         // Another song was chosen meanwhile.
         let (mut e, t, _rx) = refused(0.0);
@@ -675,6 +833,7 @@ mod tests {
         e.wanted = Some((other.clone(), 0.0));
         e.broke(e.turn, "no".into(), true);
         assert!(e.wanted.as_ref().unwrap().0 == other && e.news.is_empty());
+        silent(&e);
     }
 
     #[test]

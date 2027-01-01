@@ -117,7 +117,7 @@ fn number(id: &str) -> Option<(&str, &str)> {
     (c.len() == 2 && c.bytes().all(|b| b.is_ascii_lowercase()) && digits(n)).then_some((c, n))
 }
 
-/// A cover of the size that the other services give. Only Apple's own picture servers are ever asked.
+/// A cover of the size that the other services give. Only the first address is surely one of Apple's picture servers: redirects are followed, as for all covers.
 fn cover(url: &str) -> Option<Arc<str>> {
     let u = match url.strip_suffix("/100x100bb.jpg") {
         Some(u) => format!("{u}/300x300bb.jpg"),

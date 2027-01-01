@@ -229,6 +229,8 @@ fn read<T: DeserializeOwned>(name: &str, b: &[u8]) -> Option<T> {
 /// Takes the songs of unknown services out of this. True when it can't stay itself.
 fn leave_out(v: &mut Value) -> bool {
     match v {
+        // A song with what belongs to it, such as a download and its file: one is nothing without the other.
+        Value::Array(a) if a.iter().any(Value::is_object) && !a.iter().all(Value::is_object) => a.iter_mut().any(leave_out),
         Value::Array(a) => {
             a.retain_mut(|x| !leave_out(x));
             false
@@ -281,7 +283,7 @@ fn save_in<T: Serialize>(dir: &Path, name: &str, v: &T) -> Result<(), String> {
     let copy = path.with_extension("before-apple.json");
     if ["playlists.json", "library.json"].contains(&name) && !copy.exists() && apple(&new) {
         if let Some(old) = bytes(&path).map_err(failed)?.filter(|b| !apple(b)) {
-            write_new(&copy, &old).map_err(failed)?;
+            copy_once(&copy, &old).map_err(failed)?;
         }
     }
     replace(&path, &new)
@@ -292,6 +294,11 @@ fn apple(b: &[u8]) -> bool {
     b.windows(SONG.len()).any(|w| w == SONG)
 }
 
+/// Another window may have made the copy in the same moment: then it is there, and that is enough.
+fn copy_once(path: &Path, b: &[u8]) -> std::io::Result<()> {
+    write_new(path, b).or_else(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) })
+}
+
 /// Keeps these bytes beside the file, under a name that is free. Nothing is done when they are there already.
 fn put_by(path: &Path, why: &str, b: &[u8]) -> std::io::Result<()> {
     for n in 1..100 {
@@ -299,7 +306,11 @@ fn put_by(path: &Path, why: &str, b: &[u8]) -> std::io::Result<()> {
         match std::fs::read(&to) {
             Ok(old) if old == b => return Ok(()),
             Ok(_) => {}
-            Err(_) => return write_new(&to, b),
+            Err(_) => match write_new(&to, b) {
+                // Another window was faster.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                r => return r,
+            },
         }
     }
     Err(std::io::ErrorKind::AlreadyExists.into())
@@ -423,6 +434,8 @@ mod tests {
         for s in [&["Spotify"][..], &["Spotify", "Apple"]] {
             save_in(&d, "library.json", &lib(s)).unwrap();
         }
+        // Another window made it a moment ago.
+        copy_once(&d.join("library.before-apple.json"), b"later").unwrap();
         assert_eq!(std::fs::read(d.join("library.before-apple.json")).unwrap(), was);
         let _ = std::fs::remove_dir_all(d);
     }
@@ -450,6 +463,11 @@ mod tests {
             save_in(&d, "strange-lists.json", &l).unwrap();
             assert_eq!(names(&d).len(), n);
         }
+        // A download goes with its path, and the others stay.
+        let p = d.join("strange-downloads.json");
+        std::fs::write(&p, format!(r#"[[{a},"C:\\a.m4a"],[{z},"C:\\z.m4a"],[{b},"C:\\b.m4a"]]"#)).unwrap();
+        let v: Vec<(Track, PathBuf)> = load_from(&p);
+        assert_eq!(v.iter().map(|d| (&*d.0.id, d.1.to_str().unwrap())).collect::<Vec<_>>(), [("a", "C:\\a.m4a"), ("b", "C:\\b.m4a")]);
         // The queue keeps its place among the songs that stay.
         let p = d.join("strange-session.json");
         for (pos, now, want) in [(3, &b, 1), (2, &z, 0), (0, &z, 0)] {
