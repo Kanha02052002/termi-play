@@ -7,6 +7,8 @@ pub enum Service {
     YouTube,
     /// A file on this PC; the song's id is its path.
     Local,
+    /// Only ever a song of a list: its sound comes from YouTube or Spotify.
+    Apple,
 }
 
 impl Service {
@@ -15,6 +17,7 @@ impl Service {
             Service::Spotify => "Spotify",
             Service::YouTube => "YouTube",
             Service::Local => "this PC",
+            Service::Apple => "Apple Music",
         }
     }
 }

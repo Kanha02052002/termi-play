@@ -143,7 +143,10 @@ fn many_actions(pics: bool, w: usize, h: usize) {
     let mut a = app();
     let id = a.own.create("Road trip 夜");
     (0..9).for_each(|i| assert!(a.own.add(id, &t(if i % 2 == 0 { Service::Spotify } else { Service::YouTube }, i))));
+    assert!(a.own.add(id, &t(Service::Apple, 9)));
     a.show_own();
+    a.apple.can = w % 2 == 0;
+    a.hear(Event::Shelves(Service::Apple, Ok(vec![(ListId::Apple("apple:me/loved".into()), "Loved songs 夜".into())])));
     a.resize(w, h);
     a.key(Key::Enter);
     answer(&mut a);
@@ -2406,4 +2409,93 @@ fn look_at_the_visualizers() {
         }
     }
     std::fs::write(std::env::var("LOOK").unwrap(), json!(all).to_string()).unwrap();
+}
+
+/// Everything the left and the middle say.
+fn words(a: &App) -> String {
+    (0..2).flat_map(|p| a.rows(p)).map(|r| match r {
+        Row::Do(_, t, _) | Row::Note(t) | Row::Warn(t) | Row::Service(_, t) | Row::Head(t, _) => t + "\n",
+        Row::Account(_, a, b) => format!("{a} {b}\n"),
+        _ => String::new(),
+    }).collect()
+}
+
+#[test]
+fn a_list_of_apple_music_opens_from_its_link_and_is_kept() {
+    let mut a = app();
+    let key = "apple:us/album/1440783617";
+    a.paste("https://music.apple.com/us/album/nevermind/1440783617");
+    assert!(a.is_link() && words(&a).contains("Open this Apple Music album"), "{}", words(&a));
+    a.key(Key::Enter);
+    assert!(a.cmds.contains(&Cmd::Load(ListId::Apple(key.into()))) && a.mode == Mode::List);
+    let songs: Vec<Track> = (0..3).map(|i| t(Service::Apple, i)).collect();
+    a.hear(Event::Loaded(ListId::Apple(key.into()), Ok(List { from: String::new(), name: "Nevermind".into(), tracks: songs })));
+    assert!(a.library.playlists.contains(&(key.into(), "Nevermind".into())) && a.list.tracks.len() == 3);
+    // It has a group of its own, which folds and is kept folded.
+    let at = left(&a, |r| matches!(r, Row::Fold(3))).unwrap();
+    assert!(matches!(a.rows(0)[at + 1], Row::Shelf(i) if a.shelves[i].name == "Nevermind"));
+    a.click(Act::Focus(0), 0.0);
+    a.sel[0] = at;
+    a.key(Key::Left);
+    assert!(a.set.closed_apple && a.set.closed == [false; 3] && !a.rows(0).iter().any(|r| matches!(r, Row::Shelf(i) if a.shelves[*i].name == "Nevermind")));
+    a.key(Key::Right);
+    // After a start it is there again.
+    let b = App::new(Settings::default(), a.library.clone(), 1);
+    assert!(left(&b, |r| matches!(r, Row::Fold(3))).is_some());
+    // Its songs are heard from YouTube, and the screen says so.
+    a.click(Act::Focus(1), 0.0);
+    a.key(Key::Enter);
+    answer(&mut a);
+    a.borrow(true);
+    assert!(a.now().unwrap().service == Service::Apple && a.msg.contains("Apple's own sound") && a.heard_from(a.now().unwrap()) == Service::YouTube);
+}
+
+#[test]
+fn a_song_of_apple_music_is_found_by_its_link() {
+    for premium in [false, true] {
+        let mut a = app();
+        if premium {
+            a.hear(Event::Account(Service::Spotify, Account::In("me".into())));
+        }
+        a.paste("https://music.apple.com/us/album/nevermind/1440783617?i=1440783625");
+        let cmds = asked(&mut a, 400.0);
+        let n = cmds.iter().find_map(|c| if let Cmd::Search(n, _) = c { Some(*n) } else { None }).unwrap();
+        assert!(words(&a).contains("SONG FROM YOUR LINK") && words(&a).contains("Open the album it belongs to") && a.waiting());
+        a.hear(Event::Found(n, Service::YouTube, Ok(vec![t(Service::Apple, 1)])));
+        a.key(Key::Enter);
+        assert!(a.cmds.iter().any(|c| matches!(c, Cmd::Start(s, _) if s.service == Service::Apple)), "{:?}", a.cmds);
+    }
+}
+
+#[test]
+fn without_a_token_nothing_speaks_of_signing_in_to_apple_music() {
+    let mut a = app();
+    let pages = |a: &mut App| {
+        let mut all = String::new();
+        for p in [Page::Home, Page::Playlists, Page::Settings] {
+            a.show_page(p);
+            all += &words(a);
+        }
+        keys(a, "i");
+        all + &words(a)
+    };
+    let all = pages(&mut a);
+    assert!(all.contains("Apple Music links and library files") && all.contains("Export Library"));
+    for l in all.lines().filter(|l| l.contains("Apple")) {
+        assert!(!l.contains("ign in") && !l.contains("signed") && !l.contains("login") && !l.contains("untested"), "{l}");
+    }
+    assert!(left(&a, |r| matches!(r, Row::Fold(3))).is_none());
+    // With one it is there, and called untested.
+    a.apple.can = true;
+    assert!(pages(&mut a).contains("Sign in to Apple Music (untested)") && left(&a, |r| matches!(r, Row::Do(Job::SignIn(3), ..))).is_some());
+    press(&mut a, Job::AppleIn);
+    assert!(a.cmds.contains(&Cmd::SignIn(Service::Apple, None)) && words(&a).contains("Finish in the browser"));
+    a.hear(Event::Account(Service::Apple, Account::Failed("The window was closed.".into())));
+    assert!(a.bad && a.msg == "Apple Music: The window was closed." && words(&a).contains("Sign in to Apple Music (untested)"));
+    press(&mut a, Job::AppleIn);
+    a.hear(Event::Shelves(Service::Apple, Ok(vec![(ListId::Apple("apple:me/loved".into()), "Loved songs".into())])));
+    a.hear(Event::Account(Service::Apple, Account::In(String::new())));
+    assert!(a.msg == "Signed in to Apple Music." && a.group(3).count() == 1);
+    press(&mut a, Job::AppleOut);
+    assert!(a.cmds.contains(&Cmd::SignOut(Service::Apple)) && a.group(3).count() == 0);
 }

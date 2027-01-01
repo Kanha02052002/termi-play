@@ -58,7 +58,19 @@ pub struct Engine {
     pub fade: f32,
     /// The song that is fading out.
     last: Option<Player>,
+    twins: Twins,
 }
+
+/// The same song as one of Apple Music's, on a service that plays here.
+#[derive(Clone, Default)]
+struct Twin {
+    /// Its address on Spotify; None when it comes from YouTube.
+    spotify: Option<Arc<str>>,
+    cover: Option<Arc<str>>,
+}
+
+/// By the id of Apple's song.
+type Twins = Arc<Mutex<HashMap<Arc<str>, Twin>>>;
 
 /// One lookup at a time, so yt-dlp's memory is only ever used once.
 pub static HELPER: Mutex<()> = Mutex::new(());
@@ -69,13 +81,34 @@ fn hopeless(e: &str) -> bool {
 }
 
 /// The same song on YouTube. Spotify plays only Premium accounts in other programs, so without one its songs come from there.
-fn elsewhere(t: &Track) -> Result<String, (String, bool)> {
+fn elsewhere(t: &Track) -> Result<Track, (String, bool)> {
     let w = playlist::Wanted { title: t.title.to_string(), artist: t.artist.to_string(), secs: t.secs, track: None };
     let found = youtube::search(&playlist::words(&w)).map_err(|e| (e, false))?;
-    playlist::best(&w, &found).map(|i| found[i].id.to_string()).ok_or_else(|| ("YouTube doesn't have this song, and Spotify only plays here with Premium.".into(), true))
+    let none = if t.service == Service::Apple { "YouTube doesn't have this song, and Apple's own sound can't play here." } else { "YouTube doesn't have this song, and Spotify only plays here with Premium." };
+    playlist::best(&w, &found).map(|i| found[i].clone()).ok_or_else(|| (none.into(), true))
 }
 
-fn open(t: &Track, file: Option<PathBuf>, stop: &Arc<AtomicBool>) -> Opened {
+/// The same song as Apple's on Spotify, looked for once. True when it was found there.
+fn on_spotify(t: &Track, search: impl FnOnce(&str) -> Result<Vec<Track>, String>, twins: &Twins) -> bool {
+    if let Some(w) = twins.lock().unwrap().get(&t.id) {
+        return w.spotify.is_some();
+    }
+    let w = playlist::Wanted { title: t.title.to_string(), artist: t.artist.to_string(), secs: t.secs, track: None };
+    let found = search(&playlist::words(&w)).unwrap_or_default();
+    let Some(i) = playlist::best(&w, &found) else { return false };
+    remember(twins, t, Twin { spotify: Some(found[i].id.clone()), cover: found[i].cover.clone() });
+    true
+}
+
+fn remember(twins: &Twins, t: &Track, w: Twin) {
+    let mut all = twins.lock().unwrap();
+    if all.len() >= 500 {
+        all.clear();
+    }
+    all.insert(t.id.clone(), w);
+}
+
+fn open(t: &Track, file: Option<PathBuf>, stop: &Arc<AtomicBool>, twins: &Twins) -> Opened {
     if t.service == Service::Local {
         return Song::open_file(Path::new(&*t.id)).map(Box::new).map_err(|e| (e, true));
     }
@@ -83,8 +116,11 @@ fn open(t: &Track, file: Option<PathBuf>, stop: &Arc<AtomicBool>) -> Opened {
     if let Some(s) = file.and_then(|f| Song::open_file(&f).ok()) {
         return Ok(Box::new(s));
     }
-    let other = if t.service == Service::Spotify { Some(elsewhere(t)?) } else { None };
-    let id = other.as_deref().unwrap_or(&t.id);
+    let other = if matches!(t.service, Service::Spotify | Service::Apple) { Some(elsewhere(t)?) } else { None };
+    if let (Service::Apple, Some(o)) = (t.service, &other) {
+        remember(twins, t, Twin { spotify: None, cover: o.cover.clone() });
+    }
+    let id = other.as_ref().map_or(&*t.id, |o| &*o.id);
     let _one = HELPER.lock().unwrap_or_else(|e| e.into_inner());
     let link = youtube::lookup(id, stop).map_err(|e| {
         let gone = hopeless(&e);
@@ -124,7 +160,22 @@ impl Engine {
     pub fn new(tx: Sender<Msg>, eq: Equalizer, around: Surround, volume: u16) -> Engine {
         let out = Output::new();
         out.set_volume(volume);
-        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), asked: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None }
+        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), asked: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, twins: Twins::default() }
+    }
+
+    /// The address by which Spotify plays this song, if it does.
+    fn spotify_id(&self, t: &Track) -> Option<Arc<str>> {
+        self.spotify.as_ref()?;
+        match t.service {
+            Service::Spotify => Some(t.id.clone()),
+            Service::Apple => self.twins.lock().unwrap().get(&t.id)?.spotify.clone(),
+            _ => None,
+        }
+    }
+
+    /// The cover of the song that plays in place of Apple's.
+    pub fn cover_of(&self, t: &Track) -> Option<Arc<str>> {
+        self.twins.lock().unwrap().get(&t.id)?.cover.clone()
     }
 
     pub fn set_equalizer(&mut self, eq: &Equalizer) {
@@ -140,7 +191,7 @@ impl Engine {
     /// Play this song as soon as it is ready. The playing song carries on until then.
     pub fn start(&mut self, t: Track, at: f64) {
         self.wanted = Some((t.clone(), at));
-        if t.service == Service::Spotify && self.spotify.is_some() {
+        if self.spotify_id(&t).is_some() {
             self.drop_job();
             return self.begin_spotify(t, at);
         }
@@ -151,11 +202,11 @@ impl Engine {
     }
 
     pub fn prepare(&mut self, t: Track) {
-        if t.service == Service::Spotify && self.spotify.is_some() {
+        if let Some(id) = self.spotify_id(&t) {
             self.drop_job();
             self.ready = None;
             if let Some(s) = &self.spotify {
-                s.preload(&t.id);
+                s.preload(&id);
             }
             return self.news.push(News::Prepared(t));
         }
@@ -185,9 +236,12 @@ impl Engine {
         self.jobs += 1;
         let (number, stop) = (self.jobs, Arc::new(AtomicBool::new(false)));
         self.job = Some(Job { track: t.clone(), number, stop: stop.clone() });
-        let (tx, file) = (self.tx.clone(), self.files.get(&*t.id).cloned());
+        let (tx, file, twins) = (self.tx.clone(), self.files.get(&*t.id).cloned(), self.twins.clone());
+        let session = self.spotify.as_ref().filter(|_| t.service == Service::Apple && file.is_none()).map(|s| s.session.clone());
         std::thread::spawn(move || {
-            let r = open(&t, file, &stop);
+            // Found on Spotify: no sound comes from here then, and `opened` starts it there.
+            let there = session.is_some_and(|s| on_spotify(&t, |words| crate::spotify::search(&s, words), &twins));
+            let r = if there { Err((String::new(), false)) } else { open(&t, file, &stop, &twins) };
             let _ = tx.send(Msg::Opened(number, r));
         });
     }
@@ -204,7 +258,13 @@ impl Engine {
                 self.ready = Some((j.track.clone(), song, j.stop));
                 if wanted { self.begin_ready() } else { self.news.push(News::Prepared(j.track)) }
             }
+            Err((e, _)) if e.is_empty() && self.spotify_id(&j.track).is_some() => match self.wanted.clone().filter(|_| wanted) {
+                Some((t, at)) => self.start(t, at),
+                None => self.prepare(j.track),
+            },
             Err((e, gone)) => {
+                // Spotify was left while it was asked.
+                let e = if e.is_empty() { "The Spotify connection was lost.".to_string() } else { e };
                 store::log(&format!("youtube song failed: {e}"));
                 if wanted {
                     self.wanted = None;
@@ -264,7 +324,7 @@ impl Engine {
         // The same song can come from another file than before, and a Spotify song from YouTube isn't the same recording.
         let other = match t.service {
             Service::Local => song.stamp,
-            Service::Spotify => 1,
+            Service::Spotify | Service::Apple => 1,
             Service::YouTube => 0,
         };
         self.out.energy().begin(self.turn, &t, at, other);
@@ -283,6 +343,7 @@ impl Engine {
     }
 
     fn begin_spotify(&mut self, t: Track, at: f64) {
+        let id = self.spotify_id(&t).unwrap_or_else(|| t.id.clone());
         if self.spotify.is_none() {
             self.wanted = None;
             return self.news.push(News::Failed(t, "Sign in to Spotify first. Press i.".into(), false));
@@ -304,7 +365,7 @@ impl Engine {
         self.told = false;
         self.out.set_paused(false);
         if let Some(s) = &self.spotify {
-            s.load(&t.id, at, self.turn);
+            s.load(&id, at, self.turn);
         }
         self.now = Some((t.clone(), Player::Spotify));
         self.news.push(News::Started(t));
@@ -323,8 +384,9 @@ impl Engine {
                 let _ = tx.send((self.turn, at));
             }
             Player::Spotify => {
+                let id = self.spotify_id(t).unwrap_or_else(|| t.id.clone());
                 if let Some(s) = &self.spotify {
-                    s.seek(&t.id, at, self.turn);
+                    s.seek(&id, at, self.turn);
                 }
             }
         }
@@ -333,8 +395,14 @@ impl Engine {
     /// The sound of the playing song broke off.
     pub fn broke(&mut self, turn: u64, e: String, gone: bool) {
         if turn == self.turn {
-            if let Some((t, _)) = &self.now {
+            if let Some((t, p)) = &self.now {
                 store::log(&format!("playback stopped: {e}"));
+                // The same song may still be on YouTube.
+                let (mut e, mut gone) = (e, gone);
+                if let (true, Service::Apple, Player::Spotify) = (gone, t.service, p) {
+                    remember(&self.twins, t, Twin::default());
+                    (e, gone) = ("Spotify can't play this song. Start it again to hear it from YouTube.".into(), false);
+                }
                 self.news.push(News::Failed(t.clone(), e, gone));
             }
             self.quiet();
@@ -393,9 +461,9 @@ impl Engine {
         }
     }
 
-    /// A Spotify song is playing from YouTube.
+    /// A song of Spotify or Apple Music is playing from YouTube.
     pub fn borrowed(&self) -> bool {
-        matches!(&self.now, Some((t, Player::YouTube(..))) if t.service == Service::Spotify)
+        matches!(&self.now, Some((t, Player::YouTube(..))) if matches!(t.service, Service::Spotify | Service::Apple))
     }
 
     pub fn playing(&self) -> bool {
@@ -417,9 +485,27 @@ mod tests {
     fn live_spotify_songs_are_found_on_youtube() {
         for (title, artist, secs) in [("Come As You Are", "Nirvana", 219), ("Kesariya (From \"Brahmastra\")", "Pritam, Arijit Singh, Amitabh Bhattacharya", 268), ("Blinding Lights", "The Weeknd", 200)] {
             let t = Track { service: Service::Spotify, id: "spotify:track:x".into(), title: title.into(), artist: artist.into(), secs, cover: None };
-            let id = elsewhere(&t).unwrap();
+            let id = elsewhere(&t).unwrap().id;
             println!("{title}: {:?}", youtube::one(&id).map(|v| format!("{} by {}, {} s", v[0].title, v[0].artist, v[0].secs)));
         }
+    }
+
+    #[test]
+    fn songs_of_apple_music_are_looked_for_on_spotify_once() {
+        let t = |service, id: &str, title: &str| Track { service, id: id.into(), title: title.into(), artist: "Nirvana".into(), secs: 219, cover: Some("c".into()) };
+        let (twins, asked) = (Twins::default(), std::cell::Cell::new(0));
+        let search = |_: &str| {
+            asked.set(asked.get() + 1);
+            Ok(vec![t(Service::Spotify, "spotify:track:live", "Come As You Are (Live)"), t(Service::Spotify, "spotify:track:x", "Come As You Are")])
+        };
+        let a = t(Service::Apple, "apple:1", "Come As You Are");
+        assert!(on_spotify(&a, search, &twins) && on_spotify(&a, search, &twins));
+        assert_eq!((twins.lock().unwrap()[&a.id].spotify.as_deref(), asked.get()), (Some("spotify:track:x"), 1));
+        // Not there, or no answer: YouTube is next. After a refusal it isn't asked again.
+        let b = t(Service::Apple, "apple:2", "Lithium");
+        assert!(!on_spotify(&b, search, &twins) && !on_spotify(&b, |_| Err("away".into()), &twins));
+        remember(&twins, &a, Twin::default());
+        assert!(!on_spotify(&a, |_| panic!("asked"), &twins));
     }
 
     #[test]

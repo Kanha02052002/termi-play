@@ -1,0 +1,16 @@
+{
+ "resultCount": 1,
+ "results": [
+  {
+   "wrapperType": "track",
+   "kind": "song",
+   "trackId": 1440783625,
+   "artistName": "Nirvana",
+   "collectionName": "Nevermind",
+   "trackName": "Smells Like Teen Spirit",
+   "trackTimeMillis": 301096,
+   "trackNumber": 1,
+   "country": "USA"
+  }
+ ]
+}

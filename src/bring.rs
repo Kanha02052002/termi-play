@@ -218,13 +218,26 @@ impl<'a> Out<'a> {
     /// Reads a zip, a table from Exportify or one of Spotify's own files. False when it is an ordinary playlist file.
     fn read(&self, path: &Path) -> Result<bool, String> {
         let is = |k: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(k));
-        if !is("zip") && !is("json") && !is("csv") {
+        if !is("zip") && !is("json") && !is("csv") && !is("xml") {
             return Ok(false);
         }
         (self.over.set(false), self.found.set(false));
         let mut f = std::fs::File::open(path).map_err(|_| "This file can't be opened. Check its path.")?;
         if is("zip") {
             return read_zip(&mut f, self).map(|_| true);
+        }
+        if is("xml") {
+            let mut r = Ok(());
+            self.whole(|| {
+                r = crate::apple::library(f, self.stop, &mut |name, all, left| {
+                    let mut songs = Vec::new();
+                    all.into_iter().for_each(|w| self.song(&mut songs, Some(w)));
+                    self.skip(left);
+                    self.list(name, songs);
+                });
+                r.is_ok()
+            });
+            return r.map(|_| true);
         }
         if is("csv") {
             let mut b = Vec::new();
@@ -637,7 +650,7 @@ pub fn find(r: Found, pasted: bool, ask: &Ask) -> Result<Brought, String> {
     let one = |w: &Wanted| match &w.track {
         Some(t) => match t.service {
             Service::Spotify | Service::YouTube => (ask.title)(t).map(Some),
-            Service::Local => Ok(None),
+            Service::Local | Service::Apple => Ok(None),
         },
         None => (ask.search)(&playlist::words(w)).map(|v| playlist::best(w, &v).map(|i| v[i].clone())),
     };
@@ -974,6 +987,31 @@ mod tests {
         let many: String = (0..6000).map(|n| link(n) + "\n").collect();
         let (v, left) = links(&many).unwrap();
         assert_eq!((v.len(), left), (playlist::MAX_SONGS, 6000 - playlist::MAX_SONGS));
+    }
+
+    /// A library of Apple Music comes in once, and a broken one not by half.
+    #[test]
+    fn a_library_of_apple_music_comes_in_like_the_others() {
+        let dir = std::env::temp_dir().join(format!("tp-apple-library-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("Library.XML");
+        let list = |n: &str| format!("<dict><key>Name</key><string>{n}</string><key>Playlist Items</key><array><dict><key>Track ID</key><integer>7</integer></dict></array></dict>");
+        let all = format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Tracks</key><dict><key>7</key><dict><key>Track ID</key><integer>7</integer><key>Name</key><string>Zombie</string><key>Artist</key><string>The Cranberries</string><key>Total Time</key><integer>306000</integer><key>Persistent ID</key><string>00000000000000FF</string></dict></dict><key>Playlists</key><array>{}{}</array></dict></plist>", list("Rock"), list("Rain"));
+        let other = |_: &Path| -> Result<playlist::Import, String> { Err("asked the wrong reader".into()) };
+        let read = || read_all(&[p.clone()], &GO, &other);
+        std::fs::write(&p, &all).unwrap();
+        let f = read().unwrap();
+        assert_eq!(f.lists.iter().map(|l| (l.name.as_str(), l.songs.len())).collect::<Vec<_>>(), [("Rock", 1), ("Rain", 1)]);
+        let never = |_: &Track| -> Result<Track, String> { panic!("asked") };
+        let ask = Ask { stop: &GO, tell: &|_| (), title: &never, search: &|_| panic!("asked"), rest: Duration::ZERO };
+        let mut own = Playlists::default();
+        let k = keep(&mut own, find(f, false, &ask).unwrap());
+        assert!(k.made.len() == 2 && own.all[0].tracks[0].service == Service::Apple && own.all[0].from.is_some());
+        let k = keep(&mut own, find(read().unwrap(), false, &ask).unwrap());
+        assert!(own.all.len() == 2 && k.songs == 0, "the second time nothing is new");
+        std::fs::write(&p, &all[..all.len() - 40]).unwrap();
+        assert!(read().unwrap_err().contains("damaged"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

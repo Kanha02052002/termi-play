@@ -159,6 +159,7 @@ if ($Uninstall) {
     Remove-Item -LiteralPath (Join-Path $fragment 'termi-play.json') -Force -ErrorAction SilentlyContinue
     if ((Test-Path -LiteralPath $fragment) -and -not (Get-ChildItem -LiteralPath $fragment -Force)) { Remove-Item -LiteralPath $fragment }
     Remove-Item -LiteralPath (Join-Path $data 'youtube.login') -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $data 'apple.login') -Force -ErrorAction SilentlyContinue
     Get-ChildItem -LiteralPath $data -Directory -Filter 'sign-in*' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     'spotify', 'link-spotify', 'link-youtube' | ForEach-Object { cmd /c "cmdkey /delete:termi-play/$_ >nul 2>nul" }
     Write-Host 'TermiPlay has been removed, and its logins forgotten.'

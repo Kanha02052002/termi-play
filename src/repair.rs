@@ -448,7 +448,7 @@ pub fn rank(t: &Track, own: Kind, found: Vec<(Track, Kind)>, premium: bool) -> V
     }
     let mut all: Vec<((u8, u8, u8), Copy)> = all.into_iter().map(|(c, k)| {
         let yours = c == *t;
-        let borrowed = c.service == Service::Spotify && !premium;
+        let borrowed = c.service == Service::Apple || c.service == Service::Spotify && !premium;
         let (source, what) = match k {
             _ if borrowed => (1, "plays from YouTube"),
             Kind::Official => (3, "official audio"),
@@ -493,7 +493,7 @@ fn copies_from(t: &Track, about: &dyn Fn(&str) -> Result<Value, String>, search:
     let w = Wanted { title: t.title.to_string(), artist: t.artist.to_string(), secs: t.secs, track: None };
     let own = match t.service {
         Service::Local => Kind::File,
-        Service::Spotify => Kind::Official,
+        Service::Spotify | Service::Apple => Kind::Official,
         Service::YouTube => {
             let r = about(&t.id);
             let word = r.as_ref().ok().and_then(|v| v["videoDetails"]["musicVideoType"].as_str()).unwrap_or("").to_string();
