@@ -1411,6 +1411,140 @@ fn a_finished_import_does_not_end_typing() {
     assert_eq!(a.own.all[1].tracks.len(), 5);
 }
 
+fn links(v: std::ops::Range<usize>) -> String {
+    v.map(|i| format!("https://open.spotify.com/track/{i:022}\n")).collect()
+}
+
+/// What the program would find for these links.
+fn brought(songs: &[Track], note: &str) -> Event {
+    let songs = songs.iter().map(|t| Track { title: format!("Song {}", t.id).into(), ..t.clone() }).collect();
+    Event::Brought(crate::bring::Brought { lists: vec![("Spotify songs".into(), songs)], pasted: true, note: note.into(), ..Default::default() })
+}
+
+#[test]
+fn many_spotify_links_become_a_playlist() {
+    let (mut a, _) = with_list();
+    a.paste(&links(0..3));
+    let Some(Cmd::Links(v, 0)) = a.cmds.pop() else { panic!("no links") };
+    assert!(v.len() == 3 && v.iter().all(|t| t.title.is_empty()) && a.work.is_some() && a.mode == Mode::List);
+    // A second paste waits, and the work can be stopped.
+    a.paste(&links(5..9));
+    assert!(!a.cmds.iter().any(|c| matches!(c, Cmd::Links(..))) && a.msg.contains("Press O"));
+    a.hear(Event::Work(None));
+    a.hear(brought(&v, ""));
+    assert!(a.own.all.len() == 2 && a.own.all[1].tracks.len() == 3 && a.list.name == "Spotify songs" && !a.bad, "{}", a.msg);
+    // The same links and two more: only those two are unknown, and only they are added.
+    a.paste(&links(0..5));
+    let Some(Cmd::Links(v, 0)) = a.cmds.pop() else { panic!("no links") };
+    assert_eq!(v.iter().filter(|t| t.title.is_empty()).count(), 2);
+    a.hear(Event::Work(None));
+    a.hear(brought(&v, "Spotify answers no more for now."));
+    assert!(a.own.all.len() == 2 && a.own.all[1].tracks.len() == 5 && a.msg.starts_with("2 new songs in Spotify songs.") && a.bad, "{}", a.msg);
+    keys(&mut a, "u");
+    assert_eq!(a.own.all[1].tracks.len(), 3);
+    keys(&mut a, "u");
+    assert_eq!(a.own.all.len(), 1);
+}
+
+#[test]
+fn a_song_taken_out_of_an_import_stays_out_until_undo() {
+    let mut a = app();
+    let v: Vec<Track> = (0..3).map(|i| t(Service::Spotify, i)).collect();
+    a.hear(brought(&v, ""));
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Song(..))).unwrap();
+    keys(&mut a, "x");
+    assert_eq!(a.own.all[0].tracks.len(), 2);
+    a.hear(brought(&v, ""));
+    assert!(a.own.all[0].tracks.len() == 2 && a.msg.starts_with("Nothing new"), "{}", a.msg);
+    keys(&mut a, "u");
+    assert!(a.own.all[0].tracks.len() == 3 && a.own.all[0].from.as_ref().unwrap().gone.is_empty());
+}
+
+#[test]
+fn quitting_asks_while_a_lookup_runs() {
+    for (work, says) in [("Looking up songs: 3 of 90", "running import is lost, but can start again"), ("Checking songs...", "running check is lost, but can start again"), ("Finding songs: 1 of 2", "running search is lost, but can start again"), ("Saving to YouTube: 3 of 9", "Only part is saved so far. It can be started again")] {
+        let mut a = app();
+        // Nothing plays, so only the work is in the way.
+        a.paused = true;
+        a.work = Some(work.into());
+        keys(&mut a, "q");
+        assert!(!a.quit && a.msg.contains(says) && a.msg.contains("Press q again") && a.msg.chars().count() <= 76, "{}", a.msg);
+        // Another key takes the question back.
+        keys(&mut a, "jq");
+        assert!(!a.quit);
+        keys(&mut a, "q");
+        assert!(a.quit);
+    }
+    let mut a = app();
+    a.paused = true;
+    keys(&mut a, "q");
+    assert!(a.quit);
+}
+
+/// The repair and the best version put another copy in; the next import must not bring the old one back beside it.
+#[test]
+fn a_replaced_song_of_an_import_does_not_come_back() {
+    let mut a = app();
+    let v: Vec<Track> = (0..3).map(|i| t(Service::Spotify, i)).collect();
+    a.hear(brought(&v, ""));
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Song(..))).unwrap();
+    keys(&mut a, "B");
+    let Some(Cmd::Best(song)) = a.cmds.iter().find(|c| matches!(c, Cmd::Best(_))).cloned() else { panic!("nothing asked") };
+    let copy = |t: Track, yours| crate::repair::Copy { track: t, yours, why: String::new() };
+    a.hear(Event::Best(song.clone(), Ok(crate::repair::Copies { all: vec![copy(t(Service::YouTube, 70), false), copy(song, true)], note: None })));
+    // Enter counts only once the rows have been there for a moment.
+    pass(&mut a, 2000.0);
+    choose(&mut a, "Use this one in");
+    a.key(Key::Enter);
+    let ids = |a: &App| a.own.all[0].tracks.iter().map(|t| t.id.to_string()).collect::<Vec<_>>();
+    assert_eq!(ids(&a)[0], "YouTube70");
+    a.hear(brought(&v, ""));
+    assert!(a.own.all.len() == 1 && ids(&a).len() == 3 && a.msg.starts_with("Nothing new"), "{}", a.msg);
+    keys(&mut a, "u");
+    assert!(ids(&a)[0] == "Spotify0" && a.own.all[0].from.as_ref().unwrap().gone.is_empty());
+}
+
+#[test]
+fn one_link_and_a_name_stay_what_they_were() {
+    let mut a = app();
+    a.paste(links(0..1).trim());
+    assert!(a.mode == Mode::Search && a.is_link() && a.work.is_none());
+    // The same song twice is one song, and albums alone are no playlist.
+    let mut a = app();
+    a.paste(&links(0..1).repeat(2));
+    assert!(a.mode == Mode::Search && a.is_link() && a.work.is_none());
+    let mut a = app();
+    a.paste(&"https://open.spotify.com/album/2UJcKiJxNryhL050F5Z1Fk\n".repeat(3));
+    assert!(a.mode != Mode::Search && a.work.is_none() && a.msg.contains("one link at a time"));
+    a.paste(&(links(0..3) + "https://open.spotify.com/album/2UJcKiJxNryhL050F5Z1Fk"));
+    assert!(matches!(a.cmds.last(), Some(Cmd::Links(v, 1)) if v.len() == 3));
+    let mut a = app();
+    a.show_page(Page::Playlists);
+    choose(&mut a, "New playlist");
+    a.key(Key::Enter);
+    a.paste(&links(0..3));
+    assert!(a.work.is_none() && !a.cmds.iter().any(|c| matches!(c, Cmd::Links(..))), "the line asks for a name");
+}
+
+#[test]
+fn many_playlists_come_in_at_once() {
+    let mut a = app();
+    let lists = || (0..40).map(|n| (format!("List {}", (b'a' + n as u8 % 26) as char), (0..3).map(|i| t(Service::Spotify, n * 3 + i)).collect())).collect();
+    let b = |missing| Event::Brought(crate::bring::Brought { lists: lists(), missing, skipped: 2, files: 1, ..Default::default() });
+    a.hear(b(1));
+    assert_eq!(a.msg, "120 new songs in 40 playlists. 1 song could not be found. 2 items left out. 1 file held no playlist.");
+    assert!(a.own.all.len() == 40 && a.mode == Mode::Page(Page::Playlists));
+    a.hear(b(0));
+    assert!(a.own.all.len() == 40 && a.msg.starts_with("Nothing new"), "{}", a.msg);
+    keys(&mut a, "u");
+    assert!(a.own.all.is_empty());
+    // Typing goes on.
+    keys(&mut a, "/ab");
+    a.hear(b(0));
+    keys(&mut a, "c");
+    assert_eq!(a.text, "abc");
+}
+
 #[test]
 fn a_song_that_was_not_put_anywhere_is_forgotten() {
     let (mut a, _) = with_list();
