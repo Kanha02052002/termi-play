@@ -7,7 +7,10 @@ mod dsp;
 mod energy;
 mod engine;
 mod explore;
+mod focus;
 mod history;
+mod hearing;
+mod karaoke;
 mod limiter;
 mod link;
 mod local;
@@ -215,8 +218,13 @@ fn run() -> Result<(), String> {
     app.linked = [Service::Spotify, Service::YouTube].map(link::linked);
     app.apple.can = apple::ready();
     app.restore(store::load::<Session>("session.json"));
+    let mut rounds = focus::Keeper::new(store::data_dir());
+    if let Some(r) = rounds.last(seconds()) {
+        app.focus_go_on(r);
+    }
     if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
         app.theme = ui::theme::find("Terminal");
+        app.ambient.never = true;
     }
 
     // Windows Terminal always understands these codes; the older console window has to be told.
@@ -272,6 +280,7 @@ fn run() -> Result<(), String> {
         words: None,
         stopped: Arc::default(),
         scan: Arc::default(),
+        rounds,
         flood: None,
     };
     main.engine.out.energy().load();
@@ -286,6 +295,8 @@ fn run() -> Result<(), String> {
     }
     std::thread::spawn(browser::sweep);
     main.app.dots = main.pictures.cell.0;
+    main.app.hear.desk = main.engine.out.desk();
+    main.command(Cmd::Hearing);
     let keys = Mutex::new(main.tx.clone());
     main.panel = media::Panel::new(move |p| {
         let _ = keys.lock().unwrap().send(Msg::Press(p));
@@ -402,12 +413,15 @@ fn gather(first: Option<Msg>, rx: &Receiver<Msg>) -> Vec<Msg> {
     batch
 }
 
-/// The rest of a long paste may still come after a longer pause. For a moment after it, text is neither keys nor a search.
+/// The rest of a long paste may still come after a longer pause. For a moment after it, text that comes in one go is neither keys nor a search.
+/// Somebody who types sends a letter or two at a time. That counts, and it doesn't make the moment longer.
 fn after_flood(flood: Option<Instant>, now: Instant, typed: &mut Vec<Key>) -> Option<Instant> {
     let since = flood.filter(|f| now.saturating_duration_since(*f) < Duration::from_secs(1))?;
-    let n = typed.len();
+    if typed.iter().filter(|k| matches!(k, Key::Char(_))).count() <= 3 {
+        return Some(since);
+    }
     typed.retain(|k| !matches!(k, Key::Char(_) | Key::Enter | Key::Tab));
-    Some(if typed.len() < n { now } else { since })
+    Some(now)
 }
 
 struct Main {
@@ -452,6 +466,8 @@ struct Main {
     writer: Option<std::thread::JoinHandle<()>>,
     /// The settings couldn't be saved, and that was said.
     unkept: bool,
+    /// Keeps the round of work that runs in this window.
+    rounds: focus::Keeper,
 }
 
 fn seconds() -> u64 {
@@ -551,7 +567,7 @@ impl Main {
             if self.engine.playing() && self.app.pending.is_none() {
                 self.app.at = self.engine.out.position();
             }
-            if self.app.stage_seen() && self.app.sounding() && self.app.set.effects != "off" {
+            if (self.app.stage_seen() || self.app.glowing()) && self.app.sounding() && self.app.set.effects != "off" {
                 self.engine.heard(&mut sound);
                 levels.bands(&sound[..], &mut want);
                 dsp::wave(&sound, &mut self.app.wave);
@@ -565,8 +581,11 @@ impl Main {
             beats.stretch(&mut want);
             self.app.beat(parts, hit, ms);
             self.app.room_clock = self.engine.out.surround_clock();
+            self.app.karaoke_found(self.engine.out.karaoke_found());
             self.app.clock = seconds();
+            self.app.second = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.subsec_millis() as f64);
             self.app.advance(ms, &want);
+            self.rounds.keep(self.app.focus_now());
             if self.app.mode == ui::app::Mode::Accounts && memory.elapsed() > Duration::from_secs(1) {
                 memory = Instant::now();
                 self.app.memory = win::memory_mb();
@@ -606,6 +625,7 @@ impl Main {
                     }
                     Msg::YouTube(l) => self.app.set.youtube = Some(l),
                     Msg::Cover(t, b) => {
+                        self.app.hear(ui::ambient::news(&t, &b));
                         let id = self.pictures.add(b);
                         self.app.hear(Event::Cover(t, id));
                     }
@@ -659,6 +679,7 @@ impl Main {
                     pace.step("drawing");
                     let mut bytes = painter.paint(&s, &mut self.pictures).to_string();
                     pace.step("painting");
+                    tab.part = self.app.focus_word();
                     bytes += &tab.update(self.app.now().filter(|_| !self.app.ended), !self.app.sounding(), self.app.colours().get(ui::theme::Role::Bg));
                     if !bytes.is_empty() {
                         let mut o = std::io::stdout().lock();
@@ -668,9 +689,11 @@ impl Main {
                     pace.step("terminal");
                     self.hits = Some(s);
                 }
-                win::fine(fps >= 15);
+                win::fine(fps > 15);
                 due = if fps > 0 {
-                    next_frame(due, now, Duration::from_micros(1_000_000 / fps as u64))
+                    let next = next_frame(due, now, Duration::from_micros(1_000_000 / fps as u64));
+                    // Few pictures a second would show a new second too late.
+                    if fps < 12 { next.min(now + Duration::from_secs_f64(self.app.focus_due() / 1000.0)) } else { next }
                 } else {
                     // Wake when the clock on screen changes.
                     let tick = if self.app.sounding() { 1000.0 - (self.app.at.fract() * 1000.0) } else { 1000.0 };
@@ -708,6 +731,12 @@ impl Main {
 
     fn mouse(&mut self, m: event::MouseEvent) {
         let (x, y) = (m.column as usize, m.row as usize);
+        if matches!(m.kind, MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+            let on = self.hits.as_ref().filter(|_| m.kind == MouseEventKind::Down(MouseButton::Left)).and_then(|s| s.act_at(x, y)).map(|h| h.0);
+            if self.app.hear_mouse(on) {
+                return;
+            }
+        }
         match m.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.app.wheel(x, y, m.kind == MouseEventKind::ScrollDown),
             MouseEventKind::Down(MouseButton::Left) => {
@@ -795,6 +824,13 @@ impl Main {
                 }
             }),
             Cmd::Surround => self.engine.set_surround(&self.app.set.surround.clone()),
+            Cmd::Karaoke => self.engine.out.set_karaoke(self.app.set.karaoke),
+            Cmd::Hearing => self.engine.out.set_hearing(self.app.set.hearing.curves(audio::RATE)),
+            Cmd::HearingTest => {
+                if let Err(e) = self.engine.test() {
+                    self.app.test_lost(e);
+                }
+            }
             Cmd::SaveLists => self.save_lists(),
             Cmd::Export(p, f) => match export(&p, f) {
                 Ok(to) => self.app.say(format!("Saved as {}", to.display())),
@@ -826,6 +862,7 @@ impl Main {
                 let _ = w.tx.send(Msg::App(Event::Say(m, r.added == 0)));
                 Ok(None)
             }),
+            Cmd::Stop => self.engine.stop(),
             Cmd::StopWork => {
                 self.work.store(true, Relaxed);
                 self.work_number += 1;
@@ -846,7 +883,7 @@ impl Main {
             Cmd::Search(seq, text) => self.search(seq, text),
             Cmd::Load(id) => self.load(id),
             Cmd::Cover(t) => {
-                if t.service == Service::Local && self.pics {
+                if t.service == Service::Local && (self.pics || self.app.wants_tones()) {
                     self.aside(move |tx| {
                         // A picture in the file that can't be shown may have a better one beside it.
                         let p = std::path::Path::new(&*t.id);
@@ -854,7 +891,7 @@ impl Main {
                             let _ = tx.send(Msg::Cover(t, b));
                         }
                     });
-                } else if let Some(url) = t.cover.clone().or_else(|| self.engine.cover_of(&t)).filter(|_| self.pics) {
+                } else if let Some(url) = t.cover.clone().or_else(|| self.engine.cover_of(&t)).filter(|_| self.pics || self.app.wants_tones()) {
                     self.aside(move |tx| {
                         if let Some(b) = net::bytes(&url, 600_000).ok().and_then(|b| ui::pic::read(&b)) {
                             let _ = tx.send(Msg::Cover(t, b));
@@ -1357,9 +1394,9 @@ impl Main {
     fn save_settings(&mut self) {
         if self.app.set != self.kept.0 {
             // Another window may have signed in or out since; only a change made here counts.
-            if self.app.set.youtube == self.kept.0.youtube {
-                if let Some(s) = store::news("config.json", &self.kept.0) {
-                    self.app.set.youtube = s.youtube;
+            if let Some(s) = store::news("config.json", &self.kept.0) {
+                if self.app.set.theirs(&self.kept.0, s) {
+                    self.app.cmds.push(Cmd::Hearing);
                 }
             }
             match store::save("config.json", &self.app.set) {
@@ -1591,12 +1628,22 @@ mod pastes {
     #[test]
     fn a_late_rest_is_neither_keys_nor_a_search() {
         let now = Instant::now();
-        let rest = || vec![Key::Char('q'), Key::Enter, Key::Esc];
+        let soon = now + Duration::from_millis(900);
+        let rest = || "3Sk0".chars().map(Key::Char).chain([Key::Enter, Key::Esc]).collect::<Vec<_>>();
         let mut v = rest();
-        let f = after_flood(Some(now), now + Duration::from_millis(900), &mut v);
-        assert_eq!((v, f), (vec![Key::Esc], Some(now + Duration::from_millis(900))));
+        assert_eq!((after_flood(Some(now), soon, &mut v), v), (Some(soon), vec![Key::Esc]), "the Enter in it is dropped too");
         let mut v = rest();
         assert!(after_flood(Some(now), now + Duration::from_secs(2), &mut v).is_none() && v == rest());
+    }
+
+    #[test]
+    fn somebody_who_types_on_after_a_paste_is_heard() {
+        let now = Instant::now();
+        for typed in [vec![Key::Char('q')], vec![Key::Enter], vec![Key::Tab], vec![Key::Char('a'), Key::Char('b'), Key::Enter]] {
+            let mut v = typed.clone();
+            // It is over when it would have been without these keys.
+            assert_eq!((after_flood(Some(now), now + Duration::from_millis(900), &mut v), v), (Some(now), typed));
+        }
     }
 }
 

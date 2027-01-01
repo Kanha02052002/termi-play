@@ -40,6 +40,7 @@ pub struct Settings {
     pub cubed: bool,
     pub equalizer: Equalizer,
     pub surround: crate::spatial::Surround,
+    pub karaoke: crate::karaoke::Settings,
     pub youtube: Option<Login>,
     /// Everything about saving songs to the PC.
     pub saving: crate::save::Saving,
@@ -54,13 +55,36 @@ pub struct Settings {
     pub lyrics: bool,
     /// Folders with the user's own music.
     pub folders: Vec<PathBuf>,
+    /// Ambient light: off, soft or full. Empty until it is chosen: then it comes with the theme "Cover".
+    pub ambient: String,
+    /// What each ear gets a little more of.
+    pub hearing: crate::hearing::Hearing,
+    /// Lengths of work and break, and what plays in the break.
+    pub focus: crate::focus::Plan,
     /// The group of Apple Music's lists on the left is folded in.
     pub closed_apple: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), closed_apple: false }
+        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), karaoke: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), focus: Default::default(), ambient: String::new(), hearing: Default::default(), closed_apple: false }
+    }
+}
+
+impl Settings {
+    /// Take in what another window changed, where this one didn't. True when the hearing profile is another one now.
+    pub fn theirs(&mut self, kept: &Settings, file: Settings) -> bool {
+        if self.youtube == kept.youtube {
+            self.youtube = file.youtube;
+        }
+        let was = self.hearing.clone();
+        if self.hearing == kept.hearing {
+            self.hearing = file.hearing;
+        } else if self.hearing.made == kept.hearing.made {
+            // Only switched on or off here. A profile that was deleted there doesn't come back.
+            self.hearing = crate::hearing::Hearing { on: self.hearing.on && file.hearing.made.is_some(), made: file.hearing.made };
+        }
+        self.hearing != was
     }
 }
 
@@ -83,6 +107,8 @@ pub struct Session {
     pub repeat: Repeat,
     /// False in a session from before lists started again by themselves.
     pub looped: bool,
+    /// The queue of the work, when something chosen in a break plays on.
+    pub work: Option<Box<Session>>,
 }
 
 /// A file was damaged and has been put aside.
@@ -229,6 +255,31 @@ mod tests {
         assert_eq!(m(&[(1, 0), (2, 0), (3, 0)], &base, &[(1, 7), (3, 0)]), [(1, 7), (3, 0)], "their change and removal");
         assert_eq!(m(&[(1, 9), (3, 0)], &base, &[(1, 7), (2, 0), (3, 0)]), [(1, 9), (3, 0)], "my change and removal");
         assert_eq!(m(&[(1, 9), (2, 0), (3, 0)], &base, &[(2, 0), (3, 0)]), [(1, 9), (2, 0), (3, 0)], "changed here, removed there");
+    }
+
+    #[test]
+    fn a_hearing_profile_is_the_same_in_both_windows() {
+        use crate::hearing::{Hearing, Profile};
+        let with = |g: f32| Settings { hearing: Hearing { on: true, made: Some(Profile { gain: [[g; 6]; 2], ..Default::default() }) }, ..Default::default() };
+        // Deleted in the other window, or made there: this one, which changed only its volume, takes it over.
+        for (kept, file) in [(with(3.0), Settings::default()), (Settings::default(), with(3.0))] {
+            let mut mine = Settings { volume: 55, ..kept.clone() };
+            assert!(mine.theirs(&kept, file.clone()) && mine.hearing == file.hearing && mine.volume == 55);
+            assert!(!mine.theirs(&mine.clone(), file), "nothing new");
+        }
+        // Only switched here, and deleted or made again there.
+        let off = |mut s: Settings| { s.hearing.on = false; s };
+        let mut mine = off(with(3.0));
+        assert!(mine.theirs(&with(3.0), Settings::default()) && mine.hearing == Hearing::default(), "deleted stays deleted");
+        let mut mine = with(3.0);
+        assert!(mine.theirs(&off(with(3.0)), Settings::default()) && mine.hearing == Hearing::default());
+        let mut mine = off(with(3.0));
+        assert!(mine.theirs(&with(3.0), with(5.0)) && mine.hearing == off(with(5.0)).hearing, "the new one, and off");
+        let mut mine = off(with(3.0));
+        assert!(!mine.theirs(&with(3.0), with(3.0)) && !mine.hearing.on);
+        // What was changed here stays.
+        let mut mine = Settings::default();
+        assert!(!mine.theirs(&with(3.0), with(5.0)) && mine.hearing == Hearing::default());
     }
 
     #[test]

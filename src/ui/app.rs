@@ -4,8 +4,10 @@ use super::paint::{cut, width};
 use super::theme::{self, THEMES};
 use super::vis::{self, BANDS};
 mod apple;
+mod hearing;
 mod mend;
 mod pages;
+mod focus;
 use crate::bring;
 use crate::explore;
 use crate::history::{self, History};
@@ -25,6 +27,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 pub use pages::{busy, track_of};
+pub use hearing::{Hear, HearJob};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -119,6 +122,7 @@ pub enum Cmd {
     SignOut(Service),
     Save,
     Surround,
+    Karaoke,
     /// Keep the playlists made here.
     SaveLists,
     Export(Playlist, Format),
@@ -158,6 +162,12 @@ pub enum Cmd {
     Dropped(Vec<PathBuf>),
     SaveHistory,
     SaveDownloads,
+    /// The hearing profile changed.
+    Hearing,
+    /// Get the speakers ready for the tones.
+    HearingTest,
+    /// Nothing plays or gets ready any more.
+    Stop,
 }
 
 #[derive(Clone, Debug)]
@@ -208,6 +218,8 @@ pub enum Event {
     Music(Vec<local::Song>),
     /// Songs from outside, with a name for them, and whether they should play at once.
     Bring(String, Vec<Track>, bool),
+    /// The colours of a song's cover.
+    Tones(Track, super::ambient::Tones),
 }
 
 /// The pages of the middle pane.
@@ -244,6 +256,7 @@ pub enum SetRow {
     Endless,
     Skip,
     Lyrics,
+    Singer,
     Dir,
     Name,
     Folders,
@@ -256,6 +269,8 @@ pub enum SetRow {
     Density,
     Effects,
     Turns,
+    Ambient,
+    Focus(crate::focus::Length),
 }
 
 /// A song held by the mouse.
@@ -301,6 +316,9 @@ pub enum Mode {
     Broken,
     /// The copies of a song, best first.
     Best,
+    Hearing,
+    /// Work and breaks in turns.
+    Focus,
 }
 
 /// What the line at the top asks for when it isn't a search.
@@ -436,6 +454,8 @@ pub enum Job {
     ClearDone,
     AppleIn,
     AppleOut,
+    Hearing(HearJob),
+    Focus(focus::FocusJob),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -647,6 +667,9 @@ pub struct App {
     /// The lyrics couldn't be asked for.
     pub no_answer: bool,
     told: bool,
+    /// The song that the user knows karaoke can't do much for, and whether karaoke opened the lyrics.
+    karaoke_told: Option<Arc<str>>,
+    karaoke_opened: bool,
     /// The song ended while the next one was still getting ready.
     over: bool,
 
@@ -709,6 +732,8 @@ pub struct App {
     pub carry: Option<Carry>,
     /// Seconds since 1970, told by the main loop.
     pub clock: u64,
+    /// Milliseconds since that second began.
+    pub second: f64,
     pub cmds: Vec<Cmd>,
 
     // ---- motion ----
@@ -746,6 +771,11 @@ pub struct App {
     /// Runs faster the more the music does.
     pub travel: f64,
     pub apple: apple::Apple,
+    /// The colours of the cover, and the light around the edges.
+    pub ambient: super::ambient::Ambient,
+    pub hear: Hear,
+    /// The focus timer, and what it did to the music.
+    rounds: focus::Rounds,
 }
 
 fn count(n: usize, one: &str) -> String {
@@ -852,6 +882,7 @@ impl App {
             scanning: None,
             carry: None,
             clock: 0,
+            second: 0.0,
             cmds: Vec::new(),
             t: 0.0,
             vt: 0.0,
@@ -882,6 +913,7 @@ impl App {
             hits: VecDeque::new(),
             wave: [0.0; crate::dsp::WAVE],
             travel: 0.0,
+            ambient: Default::default(),
             own: Playlists::default(),
             adding: Vec::new(),
             start_all: None,
@@ -899,7 +931,11 @@ impl App {
             sleep: None,
             borrowed: false,
             told: false,
+            karaoke_told: None,
+            karaoke_opened: false,
             over: false,
+            hear: Hear::default(),
+            rounds: Default::default(),
             set,
             library,
             apple: Default::default(),
@@ -921,6 +957,7 @@ impl App {
             Arc::make_mut(&mut c.list).from = crate::queue::SIMILAR.into();
         }
         self.queue.restore(s.added, context, s.now);
+        self.focus_restore(s.work);
         if let Some(t) = self.now().cloned() {
             // A song that was all but over starts again.
             self.at = if t.secs > 0 && s.at > t.secs as f64 - 5.0 { 0.0 } else { s.at.max(0.0) };
@@ -934,7 +971,7 @@ impl App {
     }
 
     pub fn session(&self) -> Session {
-        Session { added: self.queue.added.clone(), context: self.queue.context.clone(), now: self.now().cloned(), at: self.at, shuffle: self.queue.shuffle, repeat: self.queue.repeat, looped: true }
+        self.focus_session()
     }
 
     pub fn now(&self) -> Option<&Track> {
@@ -1113,6 +1150,8 @@ impl App {
                 Mode::Link(s) => self.link_rows(s),
                 Mode::Broken => self.broken_rows(),
                 Mode::Best => self.best_rows(),
+                Mode::Hearing => self.hear_rows(),
+                Mode::Focus => self.focus_rows(),
             }),
         }
     }
@@ -1356,6 +1395,7 @@ impl App {
         let mut o = vec![Row::Eq(On), Row::Eq(Preset), Row::Blank];
         o.extend((0..10).map(|b| Row::Eq(Band(b))));
         o.push(Row::Blank);
+        o.extend([self.hear_line(), Row::Blank]);
         o.push(Row::Head("ADVANCED".into(), String::new()));
         o.extend([Preamp, Headroom, BandWidth, Width, Balance, Limiter].map(Row::Eq));
         o.push(Row::Blank);
@@ -1784,7 +1824,7 @@ impl App {
             self.start_all = None;
         }
         self.whole = None;
-        self.pending = Some(Pending { track: track.clone(), pick, at, hold: false, since: self.t, auto });
+        self.pending = Some(Pending { track: track.clone(), pick, at, hold: auto && self.focus_holds(), since: self.t, auto });
         self.cmds.push(Cmd::Start(track, at));
     }
 
@@ -1863,6 +1903,9 @@ impl App {
         let stop = self.sleep.take_if(|s| *s == Sleep::AfterSong).is_some();
         if hold || stop || self.paused {
             (self.ended, self.paused, self.over) = (true, true, false);
+            if stop {
+                self.sleep_won();
+            }
             return false;
         }
         if self.queue.repeat == Repeat::Song {
@@ -1921,7 +1964,7 @@ impl App {
         }
         self.muted = false;
         self.set.volume = v;
-        self.cmds.push(Cmd::Volume(v));
+        self.send_volume();
         if was <= 100 && v > 100 {
             self.say("Louder than 100%. Loud songs may distort.");
         }
@@ -2098,6 +2141,7 @@ impl App {
         if i != self.theme {
             self.fade = (self.set.effects != "off").then_some((self.theme, self.t));
             self.theme = i;
+            self.tint_wanted();
         }
     }
     fn show_vis(&mut self, i: usize) {
@@ -2143,6 +2187,9 @@ impl App {
     fn close_overlay(&mut self) {
         if self.mode == Mode::AddTo {
             self.adding.clear();
+        }
+        if self.mode == Mode::Lyrics {
+            self.karaoke_opened = false;
         }
         self.untry();
         self.turn();
@@ -2741,6 +2788,7 @@ impl App {
                 (0..3).for_each(|p| self.fix(p));
             }
             Job::AppleIn | Job::AppleOut => self.apple_job(j == Job::AppleIn),
+            Job::Hearing(j) => self.hear_job(j),
             j => self.page_job(j),
         }
         self.fix(1);
@@ -2803,6 +2851,9 @@ impl App {
 
     /// Text that arrived all at once. It never runs commands: outside the search box it becomes a search.
     pub fn paste(&mut self, s: &str) {
+        if self.end_test() {
+            return;
+        }
         self.hush();
         // A file dropped on the window arrives as its path.
         if let Some(v) = pages::paths(s).filter(|_| !matches!(self.typing, Typing::Line(_)) && !self.small()) {
@@ -2901,6 +2952,7 @@ impl App {
 
     /// A media key works whatever is on screen, even while typing.
     pub fn media_key(&mut self, c: char) {
+        self.end_test();
         match c {
             'n' => {
                 self.misses = 0;
@@ -2912,9 +2964,11 @@ impl App {
 
     /// Play or pause for certain, also for a song that is still getting ready.
     pub fn set_playing(&mut self, on: bool) {
+        self.end_test();
         if !on {
             // Similar songs that are still looked for don't start the music again.
             self.more = false;
+            self.focus_stopped();
         }
         if let Some(p) = &mut self.pending {
             p.hold = !on;
@@ -2934,10 +2988,14 @@ impl App {
     }
 
     pub fn jump(&mut self, at: f64) {
+        self.end_test();
         self.seek(at);
     }
 
     pub fn key(&mut self, k: Key) {
+        if self.hear_key(k) {
+            return;
+        }
         if k == Key::Ctrl('c') {
             self.quit = true;
             return;
@@ -2954,7 +3012,7 @@ impl App {
             return;
         }
         // The second enter of two, on a row that wasn't there for the first. What the first one did stays told.
-        if k == Key::Enter && self.focus == 1 && self.settling() {
+        if k == Key::Enter && (self.focus == 1 && self.settling() || self.focus_twice()) {
             return;
         }
         let asked = self.ask == Some(k);
@@ -3071,8 +3129,10 @@ impl App {
             Key::Char('i') => self.overlay(Mode::Accounts),
             Key::Char('E') => self.overlay(Mode::Equalizer),
             Key::Char('S') => self.overlay(Mode::Surround),
+            Key::Char('y') => self.karaoke(),
             Key::Char('O') => self.overlay(Mode::Manage),
             Key::Char('B') => self.find_best(),
+            Key::Char('N') => self.overlay(Mode::Focus),
             Key::Char('o') => match self.song() {
                 Some((t, _)) => {
                     self.adding = vec![t];
@@ -3136,7 +3196,7 @@ impl App {
             Key::Char('=') => self.volume(self.set.volume as i32 + 5),
             Key::Char('m') => {
                 self.muted = !self.muted;
-                self.cmds.push(Cmd::Volume(if self.muted { 0 } else { self.set.volume }));
+                self.send_volume();
                 let m = if self.muted { "Muted. Press m for sound.".into() } else { format!("Volume {}%.", self.set.volume) };
                 self.say(m);
             }
@@ -3201,8 +3261,23 @@ impl App {
             }
             Key::Char('q') => {
                 let saving = self.items.iter().filter(|i| busy(&i.state)).count();
-                if asked || (self.paused && saving == 0) {
+                let work = self.work.as_deref().map(|w| match w.split(' ').next() {
+                    Some("Saving") => "",
+                    Some("Checking") => "check",
+                    Some("Reading" | "Bringing") => "import",
+                    _ if w.starts_with("Looking up") => "import",
+                    _ if w.starts_with("Looking for") => "check",
+                    _ => "search",
+                });
+                if asked || (self.paused && saving == 0 && work.is_none()) {
                     self.quit = true;
+                } else if let Some(w) = work {
+                    self.say(match w {
+                        _ if saving > 0 => "Songs are still being saved, and other work runs. Press q again to quit.".into(),
+                        "" => "Only part is saved so far. It can be started again. Press q again to quit.".into(),
+                        w => format!("The running {w} is lost, but can start again. Press q again to quit."),
+                    });
+                    self.ask = Some(k);
                 } else if saving > 0 {
                     self.say(format!("{} still being saved. Press q again to quit anyway.", if saving == 1 { "A song is".into() } else { format!("{saving} songs are") }));
                     self.ask = Some(k);
@@ -3243,6 +3318,9 @@ impl App {
 
     /// A click on something: what, and how far along it from 0 to 1.
     pub fn click(&mut self, act: Act, along: f32) {
+        if self.hear_click(act) {
+            return;
+        }
         if matches!(act, Act::Pick(1, _) | Act::Start(1, _) | Act::Button(1, _)) && self.settling() {
             return;
         }
@@ -3337,6 +3415,9 @@ impl App {
 
     /// The wheel: volume over the player, otherwise the pane under the pointer.
     pub fn wheel(&mut self, x: usize, y: usize, down: bool) {
+        if self.end_test() {
+            return;
+        }
         if self.small() {
             return;
         }
@@ -3391,6 +3472,7 @@ impl App {
                 if p.at == 0.0 || self.lyrics.is_none() {
                     self.fresh_song(&t);
                 }
+                self.tint_song(&t);
                 self.cmds.push(Cmd::Cover(t));
             }
             Event::Failed(t, why, gone) => {
@@ -3413,11 +3495,13 @@ impl App {
                 let title = cut(&t.title, 30);
                 if let Some(l) = self.whole.take().filter(|_| gone && self.misses < 4) {
                     self.play_all(l);
+                    self.still_held(p.hold);
                     return self.warn(format!("Skipped {title}. {why}"));
                 }
                 // Carry on past a broken song, but not for ever.
                 if p.auto && gone && self.misses < 4 {
                     self.advance_song(true);
+                    self.still_held(p.hold);
                     return self.warn(format!("Skipped {title}. {why}"));
                 }
                 // While songs fade into each other the one before still plays, and ends by itself.
@@ -3440,13 +3524,18 @@ impl App {
                     self.over = true;
                     return;
                 }
+                // The end of a song that was put away in the same moment.
+                if !self.loaded {
+                    return;
+                }
                 if self.sleep == Some(Sleep::AfterSong) {
                     self.sleep = None;
                     self.ended = true;
                     self.paused = true;
                     // With a skipped ending the sound isn't over yet.
                     self.cmds.push(Cmd::Pause(true));
-                    return self.say("Stopped after this song, as you asked.");
+                    self.say("Stopped after this song, as you asked.");
+                    return self.sleep_won();
                 }
                 if self.queue.repeat == Repeat::Song {
                     self.at = 0.0;
@@ -3597,6 +3686,7 @@ impl App {
             Event::Say(m, bad) => {
                 if bad { self.warn(m) } else { self.say(m) }
             }
+            Event::Tones(t, c) => self.tint_news(&t, c),
             e => self.page_news(e),
         }
     }
@@ -3620,6 +3710,7 @@ impl App {
     fn moving(&self) -> bool {
         let soon = |from: f64, ms: f64| self.t - from < ms;
         self.fade.is_some_and(|f| soon(f.1, 400.0))
+            || self.tinting()
             || soon(self.changed, 700.0)
             || self.flash.is_some_and(|f| soon(f.1, 900.0))
             || soon(self.view, 120.0)
@@ -3632,12 +3723,16 @@ impl App {
             || (0..3).any(|p| (self.glide[p] - self.off[p] as f32).abs() > 0.4)
             || (!self.msg.is_empty() && (soon(self.msg_at, 250.0) || (!self.bad && !soon(self.msg_at, NOTE_MS - 350.0))))
             || (self.at - self.shown).abs() > 0.4
+            || self.focus_fades()
     }
 
     /// Frames a second this moment needs. 0 means the clock is enough.
     pub fn rate(&self) -> u32 {
         if self.small() {
             return 0;
+        }
+        if self.testing() {
+            return 30;
         }
         if self.set.effects == "off" {
             return if self.waiting() { 4 } else { 0 };
@@ -3654,6 +3749,7 @@ impl App {
         // The progress line moves one dot at a time.
         let secs = self.now().map_or(0, |t| t.secs).max(1);
         let line = if self.sounding() { ((self.w * self.dots) as u32).div_ceil(secs).clamp(1, 30) } else { 0 };
+        let line = if self.breathing() { line.max(15) } else { line };
         if self.pending.is_some() || self.waiting() { line.max(12) } else { line }
     }
 
@@ -3701,6 +3797,7 @@ impl App {
     pub fn beat(&mut self, parts: Parts, hit: [bool; 3], ms: f64) {
         self.parts = parts;
         self.parts.light = self.glow.step(parts.level, (ms.min(200.0) * self.tempo()) as f32, !self.sounding());
+        self.tint_time(parts, ms);
         for (i, _) in hit.iter().enumerate().filter(|h| *h.1) {
             // Drawings take a random place from this moment, in steps of 40 ms. Between two steps they would jump.
             self.hits.push_front((i as u8, (self.vt / 40.0).floor() * 40.0, [parts.kick, parts.snare, parts.hat][i]));
@@ -3719,6 +3816,7 @@ impl App {
     /// Time passes. `want` is how loud each band is now.
     pub fn advance(&mut self, ms: f64, want: &[f32; BANDS]) {
         self.t += ms;
+        self.hear_tick(ms);
         let (still, seen) = (self.set.effects == "off", self.stage_seen());
         let (part, tempo) = (ms.min(400.0), self.tempo());
         if !still && seen {
@@ -3771,8 +3869,10 @@ impl App {
                     self.set_playing(false);
                     self.say("The sleep timer stopped the music.");
                 }
+                self.sleep_won();
             }
         }
+        self.focus_tick();
         if let Some(a) = self.asked {
             let (text, link) = (self.text.trim().to_string(), self.is_link());
             let ask = !text.is_empty() && (!link || self.link_song().is_some());
@@ -3843,13 +3943,13 @@ impl App {
             Some(Lyrics::Timed(v)) if self.sounding() => v.iter().find(|l| l.at as f64 > self.at).map_or(1000.0, |l| (l.at as f64 - self.at) * 1000.0 + 5.0),
             _ => 1000.0,
         };
-        note.min(ask).min(line).min(if rest > 0.0 { rest } else { 1000.0 }).clamp(10.0, 1000.0)
+        note.min(self.focus_due()).min(ask).min(line).min(if rest > 0.0 { rest } else { 1000.0 }).clamp(10.0, 1000.0)
     }
 
     pub fn colours(&self) -> super::theme::Theme {
         match self.fade {
-            Some((from, t)) => THEMES[from].between(&THEMES[self.theme], self.ease(t, 400.0)),
-            None => THEMES[self.theme].clone(),
+            Some((from, t)) => self.look(from).between(&self.look(self.theme), self.ease(t, 400.0)),
+            None => self.look(self.theme),
         }
     }
 
@@ -3884,8 +3984,11 @@ const HELP_A: &[(&str, &str)] = &[
     (",  .", "back or forward 10 seconds"),
     ("-  =  m", "volume (up to 200%), mute"),
     ("E  S", "equalizer, surround sound"),
+    ("y", "karaoke: turn the singer down"),
     ("T", "stop after this song, or a sleep timer"),
     ("s  r", "shuffle, repeat"),
+    ("in E", "hearing profile, for each ear"),
+    ("N", "focus: work and breaks in turns"),
 ];
 const HELP_B: &[(&str, &str)] = &[
     ("QUEUE", ""),
