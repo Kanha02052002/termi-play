@@ -120,31 +120,46 @@ pub fn join(to: &mut Vec<Entry>, new: Vec<Entry>) -> usize {
     to[was..].iter().filter(|e| e.id().is_some()).count()
 }
 
-/// A playlist opened from All of YouTube. YouTube Music, which reads the others, finds nothing in one of Shorts.
-pub fn playlist(id: &str, shorts: bool, login: Option<&Cookies>) -> Result<List, String> {
+/// Pages of a playlist that are asked for at most, whatever is on them.
+const PAGES: usize = 100;
+
+/// A playlist opened from All of YouTube, and whether it goes on after what came. YouTube Music, which reads the others, finds nothing in one of Shorts.
+pub fn playlist(id: &str, shorts: bool, login: Option<&Cookies>) -> Result<(List, bool), String> {
     // It also makes the mixes, and it knows the account's own lists.
-    let other = || youtube::playlist(id, login);
+    let other = || youtube::playlist(id, login).map(|l| (l, false));
     if id.starts_with("RD") {
         return other();
     }
     let what = What::List(id.into());
     let Ok(mut a) = get(&what, None, None) else { return other() };
-    let (name, mut some, mut tracks) = (std::mem::take(&mut a.name), false, Vec::new());
-    loop {
+    let name = std::mem::take(&mut a.name);
+    let (mut tracks, some, cut) = gather(a, shorts, |key| get(&what, Some(key), None))?;
+    if tracks.is_empty() {
+        return if some && !shorts { Err("Only Shorts are in this playlist, and they are hidden. All of YouTube shows them again.".into()) } else { other() };
+    }
+    tracks.shrink_to_fit();
+    Ok((List { from: String::new(), name: if name.is_empty() { "YouTube playlist".into() } else { name }, tracks }, cut))
+}
+
+/// Everything that can be played of a list, page by page; whether there was anything at all, and whether it goes on.
+fn gather(mut a: Answer, shorts: bool, mut next: impl FnMut(&str) -> Result<Answer, String>) -> Result<(Vec<Track>, bool, bool), String> {
+    let (mut some, mut tracks) = (false, Vec::new());
+    for page in 1.. {
         some |= !a.entries.is_empty();
         tracks.extend(heard(a.entries, shorts));
-        let Some(key) = a.more.filter(|_| tracks.len() < youtube::MAX_LIST) else { break };
-        a = get(&what, Some(&key), None)?;
+        let Some(key) = a.more else { break };
+        if tracks.len() >= youtube::MAX_LIST || page == PAGES {
+            tracks.truncate(youtube::MAX_LIST);
+            return Ok((tracks, some, true));
+        }
+        a = next(&key)?;
         if a.entries.is_empty() || a.more.as_ref() == Some(&key) {
             a.more = None;
         }
     }
-    if tracks.is_empty() {
-        return if some && !shorts { Err("Only Shorts are in this playlist, and they are hidden. All of YouTube shows them again.".into()) } else { other() };
-    }
+    let cut = tracks.len() > youtube::MAX_LIST;
     tracks.truncate(youtube::MAX_LIST);
-    tracks.shrink_to_fit();
-    Ok(List { from: String::new(), name: if name.is_empty() { "YouTube playlist".into() } else { name }, tracks })
+    Ok((tracks, some, cut))
 }
 
 /// What can be played of these. In a mixed playlist YouTube doesn't say which are Shorts; only some titles do.
@@ -455,7 +470,7 @@ struct Walk<'a> {
     heads: bool,
     out: Vec<Entry>,
     more: Option<String>,
-    /// In a section.
+    /// In a section, or on a later page: that one has no sections.
     inside: bool,
 }
 
@@ -518,7 +533,7 @@ fn read(v: &Value, what: &What, more: bool, login: bool) -> Result<Answer, Strin
         return Err("YouTube didn't accept this login. Sign in again.".into());
     }
     let name = clean(["channelMetadataRenderer", "playlistMetadataRenderer"].iter().find_map(|k| v["metadata"][k]["title"].as_str()).unwrap_or(""));
-    let mut w = Walk { by: if matches!(what, What::List(_)) { "" } else { &name }, heads: !matches!(what, What::Search(_) | What::Later | What::List(_)), out: Vec::new(), more: None, inside: false };
+    let mut w = Walk { by: if matches!(what, What::List(_)) { "" } else { &name }, heads: !matches!(what, What::Search(_) | What::Later | What::List(_)), out: Vec::new(), more: None, inside: more };
     w.go(v);
     let Walk { out, more: next, .. } = w;
     let mut a = Answer { more: next, ..Answer::default() };
@@ -603,6 +618,44 @@ mod tests {
         assert!(t.len() == 3 && &*t[0].artist == "Veritasium" && t[0].secs == 2025);
         let one = |title: &str| heard(vec![Entry::Video(Video { track: track("aaaaaaaaaaa", title.into(), "A".into(), 50), age: String::new(), views: String::new(), mark: Mark::None })], false).len();
         assert_eq!((one("Wow #Shorts"), one("A short film"), one("#shortstory")), (0, 1, 1));
+    }
+
+    /// A later page is bare: its rows and the key for the next one stand directly in the list that is appended.
+    fn later(from: usize, n: usize, key: Option<&str>, mark: &str) -> Value {
+        let row = |i: usize| json!({"lockupViewModel": {"contentId": format!("v{i:010}"), "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "contentImage": {"thumbnailViewModel": {"overlays": [{"thumbnailBottomOverlayViewModel": {"badges": [{"thumbnailBadgeViewModel": {"text": if mark.is_empty() { "3:05" } else { "LIVE" }, "badgeStyle": format!("THUMBNAIL_OVERLAY_BADGE_STYLE_{}", if mark.is_empty() { "DEFAULT" } else { mark })}}]}}]}},
+            "metadata": {"lockupMetadataViewModel": {"title": {"content": format!("Song {i}")}, "metadata": {"contentMetadataViewModel": {"metadataRows": [{"metadataParts": [{"text": {"content": "Someone"}}]}]}}}}}});
+        let mut rows: Vec<Value> = (from..from + n).map(row).collect();
+        rows.extend(key.map(|k| json!({"continuationItemViewModel": {"trigger": "CONTINUATION_TRIGGER_ON_ITEM_SHOWN", "continuationCommand": {"innertubeCommand": {"continuationCommand": {"token": k, "request": "CONTINUATION_REQUEST_TYPE_BROWSE"}}}}})));
+        json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {"continuationItems": rows}}]})
+    }
+
+    #[test]
+    fn a_long_playlist_comes_whole_or_says_that_it_does_not() {
+        let what = What::List("PLx".into());
+        let page = |v: Value| read(&v, &what, true, false).unwrap();
+        let first = || read(&kept(include_str!("../tests/data/tube_playlist.json")), &what, false, false).unwrap();
+        let mut asked = Vec::new();
+        let (t, some, cut) = gather(first(), false, |key| {
+            asked.push(key.to_string());
+            Ok(page(match key {
+                "TOKEN4" => later(0, 100, Some("third"), ""),
+                "third" => later(100, 40, None, ""),
+                _ => panic!("{key}"),
+            }))
+        }).unwrap();
+        assert_eq!((t.len(), some, cut, &asked[..]), (143, true, false, &["TOKEN4".to_string(), "third".into()][..]));
+        // Pages without anything that plays, and always another key.
+        let mut n = 0;
+        let (t, some, cut) = gather(first(), false, |_| {
+            n += 1;
+            assert!(n < 300, "it never ends");
+            Ok(page(later(n * 5, 5, Some(&format!("key {n}")), "LIVE")))
+        }).unwrap();
+        assert!(t.len() == 3 && some && cut && n == PAGES - 1, "{n}");
+        // More than a list holds.
+        let (t, _, cut) = gather(first(), false, |k| Ok(page(later(t.len(), 1000, Some(&format!("{k}x")), "")))).unwrap();
+        assert!(t.len() == youtube::MAX_LIST && cut);
     }
 
     #[test]

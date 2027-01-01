@@ -390,11 +390,23 @@ impl App {
         self.cmds.push(c);
     }
 
+    /// The account goes, or another one is chosen: its lists leave the queues as well. Not when the saved login comes back at a start.
+    pub(super) fn tube_forget(&mut self) {
+        self.held(0, |a| {
+            a.queue.forget(MINE);
+            if let Some(p) = a.pending.as_mut().and_then(|p| p.pick.as_mut()) {
+                a.queue.forget_pick(p, MINE);
+            }
+            a.focus_forget(MINE);
+        });
+        (self.homes[slot(Service::YouTube)], self.homing[slot(Service::YouTube)]) = (None, false);
+        self.tube_account();
+    }
+
     /// Another account: what belonged to the one before goes, also answers still on their way.
     pub(super) fn tube_account(&mut self) {
         self.tube.views.retain(|v| !v.what.mine());
         self.tube.views.insert(0, View::new(What::Home, "All of YouTube".into()));
-        self.queue.forget(MINE);
         if self.tube_open() {
             self.fix(1);
             self.tube_show();
@@ -647,7 +659,7 @@ mod tests {
         assert!(a.queue.upcoming().count() > 5);
         a.key(Key::Down);
         a.key(Key::Char('a'));
-        a.hear(Event::Account(Service::YouTube, Account::Out));
+        a.job(Job::YouTubeOut);
         let s = serde_json::to_string(&a.session()).unwrap();
         assert!(a.queue.upcoming().count() == 0 && a.queue.added.len() == 1 && a.now().is_some() && !s.contains("v0000000004"), "{s}");
         // A list from elsewhere stays.
@@ -660,8 +672,82 @@ mod tests {
         a.key(Key::Enter);
         let Some(Cmd::Start(t, _)) = a.cmds.iter().rev().find(|c| matches!(c, Cmd::Start(..))).cloned() else { panic!() };
         a.hear(Event::Started(t));
-        a.hear(Event::Account(Service::YouTube, Account::Out));
+        a.job(Job::YouTubeOut);
         assert!(a.queue.upcoming().count() > 5);
+    }
+
+    /// An account whose home page plays, as far as its session goes.
+    fn from_home() -> App {
+        let mut a = all();
+        a.hear(Event::Account(Service::YouTube, Account::In(String::new())));
+        answer(&mut a);
+        a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Song(..))).unwrap();
+        a.key(Key::Enter);
+        let Some(Cmd::Start(t, _)) = a.cmds.iter().rev().find(|c| matches!(c, Cmd::Start(..))).cloned() else { panic!() };
+        a.hear(Event::Started(t));
+        assert!(a.queue.upcoming().count() > 5);
+        a
+    }
+
+    /// Signing out is a job of this program; nothing is heard from outside after it.
+    #[test]
+    fn signing_out_leaves_nothing_of_the_account() {
+        for page in ["History", "Watch later", ""] {
+            let mut a = from_home();
+            a.homes[slot(Service::YouTube)] = Some(Ok(Vec::new()));
+            if !page.is_empty() {
+                choose(&mut a, page);
+                answer(&mut a);
+            }
+            assert!(a.rows(1).iter().any(|r| matches!(r, Row::Song(..))));
+            a.job(Job::YouTubeOut);
+            assert!(!a.rows(1).iter().any(|r| matches!(r, Row::Song(_, From::Tube(_)))) && a.tube.views.len() == 1, "{page}");
+            assert!(a.queue.upcoming().count() == 0 && a.session().context.is_none() && a.homes[slot(Service::YouTube)].is_none());
+        }
+        // A song that is about to start brings its list no more.
+        let mut a = from_home();
+        a.key(Key::Down);
+        a.key(Key::Enter);
+        let Some(Cmd::Start(t, _)) = a.cmds.iter().rev().find(|c| matches!(c, Cmd::Start(..))).cloned() else { panic!() };
+        a.job(Job::YouTubeOut);
+        a.hear(Event::Started(t.clone()));
+        assert!(a.now() == Some(&t) && a.queue.upcoming().count() == 0 && a.session().context.is_none());
+        // Nor does one that is gone back to.
+        let mut a = from_home();
+        a.key(Key::Char('n'));
+        let Some(Cmd::Start(t, _)) = a.cmds.iter().rev().find(|c| matches!(c, Cmd::Start(..))).cloned() else { panic!() };
+        a.hear(Event::Started(t));
+        let back = a.queue.back().unwrap();
+        let t = back.track.clone();
+        a.launch(Some(back), t.clone(), 0.0, false);
+        a.job(Job::YouTubeOut);
+        a.hear(Event::Started(t.clone()));
+        assert!(a.now() == Some(&t) && a.session().context.is_none());
+        // The queues that wait for the end of a break.
+        let s = from_home().session();
+        let mut a = all();
+        a.hear(Event::Account(Service::YouTube, Account::In(String::new())));
+        a.restore(Session { work: Some(Box::new(s)), ..Session::default() });
+        assert!(a.session().work.is_some_and(|w| w.context.is_some()));
+        a.job(Job::YouTubeOut);
+        assert!(a.session().work.is_some_and(|w| w.context.is_none() && w.now.is_some()));
+    }
+
+    /// At every start the program signs in again by itself.
+    #[test]
+    fn a_list_of_the_account_is_still_there_after_a_restart() {
+        let s = serde_json::to_string(&from_home().session()).unwrap();
+        let mut a = all();
+        a.restore(serde_json::from_str(&s).unwrap());
+        a.hear(Event::Account(Service::YouTube, Account::Busy));
+        a.hear(Event::Account(Service::YouTube, Account::In(String::new())));
+        assert!(a.queue.upcoming().count() > 5);
+        // Without a connection too.
+        a.hear(Event::Account(Service::YouTube, Account::Failed("No connection.".into())));
+        assert!(a.queue.upcoming().count() > 5);
+        // Another login is somebody else, perhaps.
+        a.youtube_in(Login::File(PathBuf::from("other.txt")));
+        assert!(a.queue.upcoming().count() == 0);
     }
 
     #[test]
@@ -801,7 +887,7 @@ mod tests {
         a.cmds.clear();
         choose(&mut a, "History");
         let Some(Cmd::Tube(n, ..)) = a.cmds.last().cloned() else { panic!() };
-        a.hear(Event::Account(Service::YouTube, Account::Out));
+        a.job(Job::YouTubeOut);
         a.hear(Event::Tube(n, made_up(&What::History, None)));
         assert!(!has(&a, "FOR YOU") && a.tube.views.len() == 1 && a.tube.view().entries.is_empty());
     }

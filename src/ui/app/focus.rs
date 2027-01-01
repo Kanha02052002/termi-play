@@ -544,6 +544,16 @@ impl App {
         s
     }
 
+    /// Let go of lists from there in the queues that wait, too.
+    pub(super) fn focus_forget(&mut self, from: &str) {
+        for a in &mut self.rounds.aside {
+            a.queue.forget(from);
+            if let Some(p) = a.next.as_mut().and_then(|n| n.pick.as_mut()) {
+                a.queue.forget_pick(p, from);
+            }
+        }
+    }
+
     /// The queues that waited when the program was closed.
     pub(super) fn focus_restore(&mut self, mut work: Option<Box<Session>>) {
         while let Some(s) = work.filter(|_| self.rounds.aside.len() < MOST) {

@@ -2786,6 +2786,7 @@ impl App {
             }
             Job::YouTubeIn => {
                 self.accounts[1] = Account::Busy;
+                self.tube_forget();
                 self.cmds.push(Cmd::SignIn(Service::YouTube, None));
                 self.say("A browser window is opening. Sign in there, then close that window.");
             }
@@ -2796,6 +2797,11 @@ impl App {
                 self.accounts[1] = Account::Out;
                 self.set.youtube = None;
                 self.shelve(Service::YouTube, Vec::new());
+                self.tube_forget();
+                // The accounts lie over the page that was open, and it waits for its songs again.
+                if self.page == Page::YouTube && !self.set.tube.all {
+                    self.ask_front(Service::YouTube);
+                }
                 self.cmds.extend([Cmd::SignOut(Service::YouTube), Cmd::Save]);
                 self.say("YouTube account disconnected. Search and playing still work.");
             }
@@ -2812,6 +2818,7 @@ impl App {
 
     fn youtube_in(&mut self, l: Login) {
         self.accounts[1] = Account::Busy;
+        self.tube_forget();
         self.cmds.push(Cmd::SignIn(Service::YouTube, Some(l)));
         self.say("Reading your YouTube login...");
     }

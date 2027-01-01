@@ -1276,13 +1276,20 @@ impl Main {
         let session = self.engine.spotify.as_ref().map(|s| s.session.clone());
         let shorts = if let ListId::YouTube(l) = &id { self.app.tube_shorts(l) } else { None };
         self.aside(move |tx| {
+            let mut cut = None;
             let r: Result<List, String> = match &id {
-                ListId::YouTube(l) if shorts.is_some() => tube::playlist(l, shorts == Some(true), login.as_deref()),
+                ListId::YouTube(l) if shorts.is_some() => tube::playlist(l, shorts == Some(true), login.as_deref()).map(|(l, more)| {
+                    cut = more.then_some(l.tracks.len());
+                    l
+                }),
                 ListId::YouTube(l) => youtube::playlist(l, login.as_deref()),
                 ListId::Spotify(l) if session.is_some() => spotify::list(session.as_ref().unwrap(), l),
                 _ => Err("Spotify only opens this with Premium. Without it: in the Spotify app, press ctrl+A and ctrl+C in the playlist, then ctrl+V here.".into()),
             };
             let _ = tx.send(Msg::App(Event::Loaded(id, r)));
+            if let Some(n) = cut {
+                let _ = tx.send(Msg::App(Event::Say(format!("This playlist is longer. These are its first {n} songs."), false)));
+            }
         });
     }
 

@@ -324,6 +324,20 @@ impl Queue {
         n
     }
 
+    /// The same for a song that is about to start: it starts alone.
+    pub fn forget_pick(&self, pick: &mut Pick, from: &str) {
+        // Going back or forward names no song, only the last one there, and that may be another one now.
+        let gone = match &pick.how {
+            How::List(l, _) => l.from == from,
+            How::Back => self.history.last().is_none_or(|p| p.track != pick.track),
+            How::Forward => self.forward.last().is_none_or(|p| p.track != pick.track),
+            _ => false,
+        };
+        if gone {
+            pick.how = How::Single;
+        }
+    }
+
     /// Let go of every list from there. The playing song and those added one by one stay.
     pub fn forget(&mut self, from: &str) {
         let of = |p: &Played| p.context.as_ref().is_some_and(|c| c.0.from == from);

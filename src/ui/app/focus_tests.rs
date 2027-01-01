@@ -38,7 +38,7 @@ struct Desk {
 impl Desk {
     /// The third song of the saved ones plays, at 1:17, with one song added to the queue.
     fn new() -> Desk {
-        let mut a = App::new(Settings::default(), Library { saved: songs("own", 8), playlists: vec![] }, 7);
+        let mut a = App::new(Settings::default(), Library { saved: songs("own", 8), playlists: vec![], ..Library::default() }, 7);
         a.clock = T;
         a.resize(120, 30);
         a.open_list(0);
