@@ -9,6 +9,8 @@ use std::path::PathBuf;
 pub struct Tab {
     title: String,
     colour: Option<Rgb>,
+    /// Work or Break while the focus timer runs, otherwise empty.
+    pub part: &'static str,
 }
 
 /// Windows Terminal keeps the colour of the frame, which the tab wears, at this place among the colours.
@@ -29,7 +31,10 @@ impl Tab {
     /// The codes that bring the tab up to date; empty when it already is.
     pub fn update(&mut self, playing: Option<&Track>, paused: bool, colour: Option<Rgb>) -> String {
         let mut o = String::new();
-        let t = title(playing, paused);
+        let mut t = title(playing, paused);
+        if !self.part.is_empty() {
+            t = format!("{} · {t}", self.part);
+        }
         if t != self.title {
             o += &format!("\x1b]0;{t}\x07");
             self.title = t;
@@ -132,6 +137,9 @@ mod tests {
         assert_eq!(tab.update(Some(&t), false, Some([1, 2, 255])), "");
         assert_eq!(tab.update(Some(&t), true, Some([1, 2, 255])), "\x1b]0;Paused · Come As You Are · Nirvana\x07");
         assert_eq!(tab.update(None, true, None), "\x1b]0;TermiPlay\x07\x1b]104;262\x07");
+        tab.part = "Break";
+        assert_eq!(tab.update(Some(&t), true, None), "\x1b]0;Break · Paused · Come As You Are · Nirvana\x07");
+        assert_eq!(tab.update(Some(&t), true, None), "");
     }
 
     /// cargo test -- --ignored the_icon_file

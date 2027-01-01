@@ -12,6 +12,8 @@ use crate::dsp::{BandWidth, MAX_VOLUME};
 use crate::model::{Service, Track, clock};
 use crate::queue::Repeat;
 
+mod focus;
+
 const TAB: [super::theme::Role; 3] = [H4, H2, H6];
 const HZ: [&str; 10] = ["31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz"];
 
@@ -225,6 +227,7 @@ impl Draw<'_> {
             Mode::Link(_) => "Link an account",
             Mode::Visualizers => "Visualizers",
             Mode::Lyrics => "Lyrics",
+            Mode::Focus => "Focus",
             _ => "",
         };
         // The pages side by side, where there is room for their names.
@@ -898,6 +901,7 @@ impl Draw<'_> {
         let find = Act::Key(Key::Char('w'));
         match a.now() {
             Some(t) => {
+                let w = w - self.focus_room();
                 if self.s.pics {
                     let (id, old, from) = a.cover;
                     let pic = if id > 0 { Pic::Cover(id, old, (a.ease(from, 500.0) * 24.0).round() as u8) } else { Pic::Logo(t.service) };
@@ -938,6 +942,7 @@ impl Draw<'_> {
         } else {
             self.controls(cw + 4, top + if p == 5 { 3 } else { 2 }, secs);
         }
+        self.focus_time(top);
     }
 
     /// Where the song ends, the buttons start, and the sound starts.
@@ -1195,6 +1200,7 @@ impl Draw<'_> {
                 (_, Mode::Equalizer) => vec![("left/right", "change", None, true), ("enter", "back to normal", Some(Enter), true), ("up/down", "next line", None, true), esc],
                 (_, Mode::Surround) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("drag", "place a sound", None, true), esc],
                 (_, Mode::AddTo | Mode::Reuse | Mode::Manage | Mode::Link(_)) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
+                (_, Mode::Focus) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("up/down", "move", None, true), esc],
                 (_, Mode::Accounts) => vec![("enter", "choose", Some(Enter), true), esc],
                 (_, m) => vec![("enter", "play", Some(Enter), song), ("a", "add", Some(Char('a')), song), ("A", "play next", Some(Char('A')), song), ("f", "keep", Some(Char('f')), song), ("d", "save", Some(Char('d')), song), ("o", "to playlist", Some(Char('o')), song), ("O", "copy, export", Some(Char('O')), m == Mode::List), if m == Mode::Search { esc } else { tab }],
             }

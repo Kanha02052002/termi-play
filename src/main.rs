@@ -4,6 +4,7 @@ mod browser;
 mod dsp;
 mod engine;
 mod explore;
+mod focus;
 mod history;
 mod limiter;
 mod link;
@@ -568,6 +569,7 @@ impl Main {
                     pace.step("drawing");
                     let mut bytes = painter.paint(&s, &mut self.pictures).to_string();
                     pace.step("painting");
+                    tab.part = self.app.focus_word();
                     bytes += &tab.update(self.app.now().filter(|_| !self.app.ended), !self.app.sounding(), self.app.colours().get(ui::theme::Role::Bg));
                     if !bytes.is_empty() {
                         let mut o = std::io::stdout().lock();
@@ -734,6 +736,7 @@ impl Main {
                 let _ = w.tx.send(Msg::App(Event::Say(m, r.added == 0)));
                 Ok(None)
             }),
+            Cmd::Stop => self.engine.stop(),
             Cmd::StopWork => self.work.store(true, Relaxed),
             Cmd::Link(s, app) => {
                 self.link_try.store(true, Relaxed);

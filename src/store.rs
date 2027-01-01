@@ -54,11 +54,13 @@ pub struct Settings {
     pub lyrics: bool,
     /// Folders with the user's own music.
     pub folders: Vec<PathBuf>,
+    /// Lengths of work and break, and what plays in the break.
+    pub focus: crate::focus::Plan,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new() }
+        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), focus: Default::default() }
     }
 }
 
@@ -81,6 +83,8 @@ pub struct Session {
     pub repeat: Repeat,
     /// False in a session from before lists started again by themselves.
     pub looped: bool,
+    /// The round of work or the break that was under way.
+    pub focus: Option<crate::focus::Run>,
 }
 
 /// A file was damaged and has been put aside.

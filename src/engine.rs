@@ -221,6 +221,14 @@ impl Engine {
         }
     }
 
+    /// Nothing plays or gets ready any more, and nothing of it is heard later.
+    pub fn stop(&mut self) {
+        self.cancel();
+        self.fade = 0.0;
+        self.quiet();
+        self.turn = self.out.start(0.0);
+    }
+
     fn end(&self, p: Player) {
         match p {
             Player::YouTube(_, stop) => stop.store(true, Relaxed),

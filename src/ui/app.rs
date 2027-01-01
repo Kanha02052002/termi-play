@@ -4,6 +4,7 @@ use super::paint::{cut, width};
 use super::theme::{self, THEMES};
 use super::vis::{self, BANDS};
 mod pages;
+mod focus;
 use crate::explore;
 use crate::history::{self, History};
 use crate::link;
@@ -146,6 +147,8 @@ pub enum Cmd {
     Dropped(Vec<PathBuf>),
     SaveHistory,
     SaveDownloads,
+    /// Nothing plays or gets ready any more.
+    Stop,
 }
 
 #[derive(Clone, Debug)]
@@ -239,6 +242,7 @@ pub enum SetRow {
     Density,
     Effects,
     Turns,
+    Focus(crate::focus::Length),
 }
 
 /// A song held by the mouse.
@@ -280,6 +284,8 @@ pub enum Mode {
     /// What to do with the open playlist.
     Manage,
     Link(Service),
+    /// Work and breaks in turns.
+    Focus,
 }
 
 /// What the line at the top asks for when it isn't a search.
@@ -406,6 +412,7 @@ pub enum Job {
     KeepList,
     StopSaving,
     ClearDone,
+    Focus(focus::FocusJob),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -708,6 +715,8 @@ pub struct App {
     pub wave: [f32; crate::dsp::WAVE],
     /// Runs faster the more the music does.
     pub travel: f64,
+    /// The focus timer, and what it did to the music.
+    rounds: focus::Rounds,
 }
 
 fn count(n: usize, one: &str) -> String {
@@ -860,6 +869,7 @@ impl App {
             borrowed: false,
             told: false,
             over: false,
+            rounds: Default::default(),
             set,
             library,
         };
@@ -880,6 +890,7 @@ impl App {
             Arc::make_mut(&mut c.list).from = crate::queue::SIMILAR.into();
         }
         self.queue.restore(s.added, context, s.now);
+        self.rounds.run = s.focus.filter(|r| r.holds(self.clock));
         if let Some(t) = self.now().cloned() {
             // A song that was all but over starts again.
             self.at = if t.secs > 0 && s.at > t.secs as f64 - 5.0 { 0.0 } else { s.at.max(0.0) };
@@ -893,7 +904,7 @@ impl App {
     }
 
     pub fn session(&self) -> Session {
-        Session { added: self.queue.added.clone(), context: self.queue.context.clone(), now: self.now().cloned(), at: self.at, shuffle: self.queue.shuffle, repeat: self.queue.repeat, looped: true }
+        self.own_session()
     }
 
     pub fn now(&self) -> Option<&Track> {
@@ -1070,6 +1081,7 @@ impl App {
                 Mode::Reuse => self.reuse_rows(),
                 Mode::Manage => self.manage_rows(),
                 Mode::Link(s) => self.link_rows(s),
+                Mode::Focus => self.focus_rows(),
             }),
         }
     }
@@ -1780,6 +1792,9 @@ impl App {
         let stop = self.sleep.take_if(|s| *s == Sleep::AfterSong).is_some();
         if hold || stop || self.paused {
             (self.ended, self.paused, self.over) = (true, true, false);
+            if stop {
+                self.sleep_won();
+            }
             return false;
         }
         if self.queue.repeat == Repeat::Song {
@@ -2963,6 +2978,7 @@ impl App {
             Key::Char('E') => self.overlay(Mode::Equalizer),
             Key::Char('S') => self.overlay(Mode::Surround),
             Key::Char('O') => self.overlay(Mode::Manage),
+            Key::Char('N') => self.overlay(Mode::Focus),
             Key::Char('o') => match self.song() {
                 Some((t, _)) => {
                     self.adding = vec![t];
@@ -3326,13 +3342,18 @@ impl App {
                     self.over = true;
                     return;
                 }
+                // The end of a song that was put away in the same moment.
+                if !self.loaded {
+                    return;
+                }
                 if self.sleep == Some(Sleep::AfterSong) {
                     self.sleep = None;
                     self.ended = true;
                     self.paused = true;
                     // With a skipped ending the sound isn't over yet.
                     self.cmds.push(Cmd::Pause(true));
-                    return self.say("Stopped after this song, as you asked.");
+                    self.say("Stopped after this song, as you asked.");
+                    return self.sleep_won();
                 }
                 if self.queue.repeat == Repeat::Song {
                     self.at = 0.0;
@@ -3512,6 +3533,7 @@ impl App {
             || (0..3).any(|p| (self.glide[p] - self.off[p] as f32).abs() > 0.4)
             || (!self.msg.is_empty() && (soon(self.msg_at, 250.0) || (!self.bad && !soon(self.msg_at, NOTE_MS - 350.0))))
             || (self.at - self.shown).abs() > 0.4
+            || self.focus_fades()
     }
 
     /// Frames a second this moment needs. 0 means the clock is enough.
@@ -3534,6 +3556,7 @@ impl App {
         // The progress line moves one dot at a time.
         let secs = self.now().map_or(0, |t| t.secs).max(1);
         let line = if self.sounding() { ((self.w * self.dots) as u32).div_ceil(secs).clamp(1, 30) } else { 0 };
+        let line = if line > 0 && self.rounds.run.is_some() { line.max(4) } else { line };
         if self.pending.is_some() || self.waiting() { line.max(12) } else { line }
     }
 
@@ -3651,8 +3674,10 @@ impl App {
                     self.set_playing(false);
                     self.say("The sleep timer stopped the music.");
                 }
+                self.sleep_won();
             }
         }
+        self.focus_tick();
         if let Some(a) = self.asked {
             let (text, link) = (self.text.trim().to_string(), self.is_link());
             let ask = !text.is_empty() && (!link || self.link_song().is_some());
@@ -3723,7 +3748,7 @@ impl App {
             Some(Lyrics::Timed(v)) if self.sounding() => v.iter().find(|l| l.at as f64 > self.at).map_or(1000.0, |l| (l.at as f64 - self.at) * 1000.0 + 5.0),
             _ => 1000.0,
         };
-        note.min(ask).min(line).min(if rest > 0.0 { rest } else { 1000.0 }).clamp(10.0, 1000.0)
+        note.min(self.focus_due()).min(ask).min(line).min(if rest > 0.0 { rest } else { 1000.0 }).clamp(10.0, 1000.0)
     }
 
     pub fn colours(&self) -> super::theme::Theme {
@@ -3766,6 +3791,7 @@ const HELP_A: &[(&str, &str)] = &[
     ("E  S", "equalizer, surround sound"),
     ("T", "stop after this song, or a sleep timer"),
     ("s  r", "shuffle, repeat"),
+    ("N", "focus: work and breaks in turns"),
 ];
 const HELP_B: &[(&str, &str)] = &[
     ("QUEUE", ""),
