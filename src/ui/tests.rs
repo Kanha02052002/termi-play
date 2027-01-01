@@ -6,6 +6,7 @@ use super::vis::{self, BANDS};
 use crate::explore;
 use crate::lyrics::{Line, Lyrics};
 use crate::queue::Repeat;
+use crate::repair::{Copy, Found, Swap};
 use crate::save::State;
 use crate::skip::Part;
 use crate::model::{List, Service, Track};
@@ -75,11 +76,22 @@ fn answer(a: &mut App) {
                 }
             }
             Cmd::Versions(v, list) => a.hear(Event::Versions((0..v.len()).map(|i| t(Service::YouTube, 70 + i)).collect(), list, 1)),
+            Cmd::Repair(p) => a.hear(Event::Repaired(broken(&p))),
+            Cmd::Best(s) => {
+                let found = (40..44).map(|i| Copy { track: t(Service::YouTube, i), yours: false, why: "official audio, same length, AAC 128 kbps".into() }).chain([Copy { track: s.clone(), yours: true, why: "someone's upload, AAC 128 kbps".into() }]).collect();
+                a.hear(Event::Best(s, Ok(found)));
+            }
             Cmd::Scan => a.hear(Event::Music(vec![])),
             Cmd::Load(id) => a.hear(Event::Loaded(id, Ok(List { from: String::new(), name: "Mix".into(), tracks: (60..80).map(|i| t(Service::YouTube, i)).collect() }))),
             _ => {}
         }
     }
+}
+
+/// Every YouTube song of a playlist is gone; each second one has a copy.
+fn broken(p: &crate::playlist::Playlist) -> Found {
+    let swaps: Vec<Swap> = p.tracks.iter().filter(|t| t.service == Service::YouTube).enumerate().map(|(i, s)| Swap { was: s.clone(), why: "it is private now", now: (i % 2 == 0).then(|| t(Service::YouTube, 80 + i)) }).collect();
+    Found { id: p.id, checked: swaps.len() + 2, unsure: 1, swaps }
 }
 
 fn keys(a: &mut App, s: &str) {
@@ -127,7 +139,7 @@ fn nothing_breaks_or_moves_over_many_actions() {
 }
 
 fn many_actions(pics: bool, w: usize, h: usize) {
-    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGP/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}R";
+    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGPB/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}R";
     let mut a = app();
     let id = a.own.create("Road trip 夜");
     (0..9).for_each(|i| assert!(a.own.add(id, &t(if i % 2 == 0 { Service::Spotify } else { Service::YouTube }, i))));
@@ -179,6 +191,129 @@ fn many_actions(pics: bool, w: usize, h: usize) {
             assert!(a.rows(p).is_empty() || a.sel[p] < a.rows(p).len(), "pane {p} {:?} sel {} of {} step {step} r {r} {w}x{h} {:?} {}", a.mode, a.sel[p], a.rows(p).len(), LETTERS[r / 10 % LETTERS.len()] as char, r % 10);
         }
     }
+}
+
+/// Choose the row that does this, and press enter.
+fn press(a: &mut App, j: Job) {
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Do(k, ..) if *k == j)).unwrap_or_else(|| panic!("no row for {j:?}"));
+    a.key(Key::Enter);
+}
+
+fn says(a: &App, t: &str) -> bool {
+    // Long notes stand in several rows.
+    a.rows(1).iter().filter_map(|r| if let Row::Note(n) | Row::Warn(n) = r { Some(n.as_str()) } else { None }).collect::<Vec<_>>().join(" ").contains(t)
+}
+
+fn mended() -> (App, u64) {
+    let mut a = app();
+    let id = a.own.create("Road trip");
+    (0..6).for_each(|i| assert!(a.own.add(id, &t(if i < 2 { Service::Spotify } else { Service::YouTube }, i))));
+    a.show_own();
+    open(&mut a, 1);
+    a.cmds.clear();
+    (a, id)
+}
+
+#[test]
+fn a_playlist_is_repaired_after_a_yes_and_undone() {
+    let (mut a, id) = mended();
+    let was = a.own.get(id).unwrap().tracks.clone();
+    a.key(Key::Char('O'));
+    press(&mut a, Job::Repair);
+    assert!(a.work.is_some() && matches!(&a.cmds[..], [Cmd::Repair(p)] if p.id == id));
+    press(&mut a, Job::Repair);
+    assert_eq!(a.cmds.len(), 1, "only one look at a time");
+    answer(&mut a);
+    assert!(a.mode == Mode::Broken && a.work.is_none());
+    assert!(says(&a, "4 of 6 YouTube songs no longer play. Nothing is changed yet.") && says(&a, "1 song couldn't be checked"));
+    assert!(!matches!(a.rows(1)[a.sel[1]], Row::Do(Job::SwapAll, ..)), "an enter too many must not be a yes");
+    assert_eq!(a.own.get(id).unwrap().tracks, was);
+    // Closing changes nothing, and it can be opened again.
+    a.key(Key::Esc);
+    press(&mut a, Job::ShowBroken);
+    // One is left out.
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Song(..))).unwrap();
+    a.key(Key::Char('x'));
+    press(&mut a, Job::SwapAll);
+    let now = a.own.get(id).unwrap().tracks.clone();
+    let changed: Vec<usize> = (0..6).filter(|i| now[*i] != was[*i]).collect();
+    assert_eq!((changed, now.len()), (vec![4], 6));
+    assert!(a.cmds.contains(&Cmd::SaveLists) && a.msg.contains("u to undo"), "{}", a.msg);
+    while a.mode != Mode::List {
+        a.key(Key::Esc);
+    }
+    a.key(Key::Char('u'));
+    let back = a.own.get(id).unwrap().tracks.clone();
+    assert!(back == was && back[4].title == was[4].title);
+}
+
+#[test]
+fn a_repair_that_ends_elsewhere_only_says_so() {
+    let (mut a, _) = mended();
+    a.key(Key::Char('O'));
+    press(&mut a, Job::Repair);
+    a.key(Key::Char('/'));
+    answer(&mut a);
+    assert!(a.mode == Mode::Search && a.msg.contains("press O to see more"), "{}", a.msg);
+    // The playlist may be deleted before the answer comes.
+    let (mut a, id) = mended();
+    a.key(Key::Char('O'));
+    press(&mut a, Job::Repair);
+    a.own.remove(id);
+    answer(&mut a);
+    assert!(a.mode != Mode::Broken && a.work.is_none());
+}
+
+#[test]
+fn the_best_version_plays_or_takes_the_songs_place() {
+    let (mut a, id) = mended();
+    a.sel[1] = 3;
+    let was = a.own.get(id).unwrap().tracks.clone();
+    a.key(Key::Char('B'));
+    assert!(a.mode == Mode::Best && says(&a, "Looking for other copies") && a.cmds == [Cmd::Best(was[3].clone())]);
+    // Asked twice, looked for once.
+    a.key(Key::Esc);
+    a.key(Key::Char('B'));
+    assert_eq!(a.cmds.len(), 1);
+    answer(&mut a);
+    a.key(Key::Enter);
+    assert!(matches!(&a.cmds[..], [Cmd::Start(s, _)] if *s == t(Service::YouTube, 40)), "enter plays the best one");
+    press(&mut a, Job::UseCopy(1));
+    let now = a.own.get(id).unwrap().tracks.clone();
+    assert!(now[3] == t(Service::YouTube, 41) && now.len() == 6 && a.mode == Mode::List);
+    a.key(Key::Char('u'));
+    assert_eq!(a.own.get(id).unwrap().tracks, was);
+    // In Saved songs too.
+    a.open_list(0);
+    let was = a.library.saved.clone();
+    a.key(Key::Char('B'));
+    answer(&mut a);
+    press(&mut a, Job::UseCopy(0));
+    assert!(a.library.saved[0] == t(Service::YouTube, 40) && a.list.tracks[0] == a.library.saved[0] && a.cmds.contains(&Cmd::Save));
+    a.key(Key::Char('u'));
+    assert_eq!(a.library.saved, was);
+}
+
+#[test]
+fn a_search_result_has_no_place_to_take_and_a_failure_can_be_tried_again() {
+    let mut a = app();
+    a.key(Key::Char('/'));
+    a.paste("some words that are in no list");
+    pass(&mut a, 400.0);
+    answer(&mut a);
+    a.key(Key::Tab);
+    a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Song(..))).unwrap();
+    a.key(Key::Char('B'));
+    let Some(Cmd::Best(s)) = a.cmds.pop() else { panic!("not asked") };
+    a.hear(Event::Best(t(Service::YouTube, 3), Ok(Vec::new())));
+    assert!(says(&a, "Looking for"), "an answer about another song is ignored");
+    a.hear(Event::Best(s.clone(), Err("No connection.".into())));
+    assert!(says(&a, "No connection."));
+    press(&mut a, Job::Press('B'));
+    assert_eq!(a.cmds.pop(), Some(Cmd::Best(s)));
+    answer(&mut a);
+    a.hear(Event::Best(t(Service::YouTube, 50), Ok(Vec::new())));
+    assert!(!a.rows(1).iter().any(|r| matches!(r, Row::Do(Job::UseCopy(_), ..))));
 }
 
 /// A terminal just good enough to replay what the painter sends.

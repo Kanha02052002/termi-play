@@ -15,6 +15,7 @@ mod net;
 mod playlist;
 mod queue;
 mod remote;
+mod repair;
 mod save;
 mod skip;
 mod spatial;
@@ -842,6 +843,28 @@ impl Main {
                 let _ = w.tx.send(Msg::App(Event::Versions(found, list, missing)));
                 Ok(None)
             }),
+            Cmd::Repair(p) => {
+                let here = self.engine.files.keys().cloned().collect();
+                self.work(move |w| {
+                    let search = |words: &str, s: Service| match (s, &w.session) {
+                        (Service::Spotify, Some(s)) => spotify::search(s, words),
+                        (Service::Spotify, None) => Ok(Vec::new()),
+                        _ => youtube::search(words),
+                    };
+                    let found = repair::repair(&p, &here, &repair::Web { check: &repair::check, search: &search, stop: &w.stop, tell: &|s| w.tell(s), rest: repair::REST })?;
+                    if !w.stop.load(Relaxed) {
+                        let _ = w.tx.send(Msg::App(Event::Repaired(found)));
+                    }
+                    Ok(None)
+                })
+            }
+            Cmd::Best(t) => {
+                let session = self.engine.spotify.as_ref().map(|s| s.session.clone());
+                self.aside(move |tx| {
+                    let r = repair::copies(&t, &|words| session.as_ref().map(|s| spotify::search(s, words).unwrap_or_default()));
+                    let _ = tx.send(Msg::App(Event::Best(t, r)));
+                });
+            }
             Cmd::Scan => self.scan(),
             Cmd::Dropped(paths) => self.dropped(paths),
             Cmd::SaveHistory => {

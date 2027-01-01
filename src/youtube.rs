@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ORIGIN: &str = "https://music.youtube.com";
 const SONGS_ONLY: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA==";
+const VIDEOS_ONLY: &str = "EgWKAQIQAWoKEAkQChAFEAMQBA==";
 /// Longest list that is loaded.
 const MAX_LIST: usize = 5000;
 /// Physical memory yt-dlp may use.
@@ -153,6 +154,38 @@ pub fn warm() {
 
 pub fn search(words: &str) -> Result<Vec<Track>, String> {
     Ok(songs(&ask("search", json!({"query": words, "params": SONGS_ONLY}), None)?))
+}
+
+/// What YouTube says about this song: whether it plays, and what kind of video it is. No sound is asked for.
+pub(crate) fn about(id: &str) -> Result<Value, String> {
+    ask("player", json!({"videoId": id}), None)
+}
+
+/// Whether YouTube's page for showing a video elsewhere doesn't know this one. False also when that isn't certain.
+pub(crate) fn missing(id: &str) -> Result<bool, String> {
+    if !valid_id(id) {
+        return Ok(false);
+    }
+    let r = net::agent().get(format!("https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v={id}")).call().map_err(|e| net::plain(&e))?;
+    match r.status().as_u16() {
+        // 403 may be about the song or about us.
+        200 | 403 => Ok(false),
+        400 | 401 | 404 => Ok(true),
+        n => Err(format!("YouTube answered {n}.")),
+    }
+}
+
+/// Songs and videos that match, each with YouTube's word for what it is.
+pub(crate) fn copies(words: &str) -> Result<Vec<(Track, String)>, String> {
+    let of = |kind: &str| Ok::<_, String>(kinds(&ask("search", json!({"query": words, "params": kind}), None)?));
+    let mut o = of(SONGS_ONLY)?;
+    // The songs are the better half; without the videos they still help.
+    o.extend(of(VIDEOS_ONLY).unwrap_or_default());
+    Ok(o)
+}
+
+fn kinds(v: &Value) -> Vec<(Track, String)> {
+    all(v, "musicResponsiveListItemRenderer").into_iter().filter_map(|r| Some((song(r)?, all(r, "musicVideoType").first().and_then(|k| k.as_str()).unwrap_or("").to_string()))).collect()
 }
 
 /// Host and the rest of a YouTube address. Addresses copied without https:// count too.
@@ -738,6 +771,7 @@ mod tests {
         assert_eq!(s.len(), 4);
         assert_eq!((&*s[0].title, &*s[0].artist, s[0].secs, &*s[0].id), ("Kesariya (From \"Brahmastra\")", "Arijit Singh", 269, "NJAv_7lHUIU"));
         assert!(s[0].cover.as_ref().unwrap().contains("w120"));
+        assert!(kinds(&v).iter().all(|k| k.1.starts_with("MUSIC_VIDEO_TYPE_")), "{:?}", kinds(&v)[0].1);
     }
 
     #[test]

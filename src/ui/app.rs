@@ -3,6 +3,7 @@
 use super::paint::{cut, width};
 use super::theme::{self, THEMES};
 use super::vis::{self, BANDS};
+mod mend;
 mod pages;
 use crate::explore;
 use crate::history::{self, History};
@@ -140,6 +141,10 @@ pub enum Cmd {
     StopDownload(u64),
     /// Find these Spotify songs on YouTube, to save them.
     Versions(Vec<Track>, String),
+    /// Find the songs of this playlist that no longer play.
+    Repair(Playlist),
+    /// Find the best copy of this song.
+    Best(Track),
     /// Look through the music folders.
     Scan,
     /// Files and folders dropped on the window.
@@ -186,6 +191,9 @@ pub enum Event {
     Download(u64, save::State),
     /// YouTube's versions of Spotify songs, for which list, and how many weren't found.
     Versions(Vec<Track>, String, usize),
+    Repaired(crate::repair::Found),
+    /// Copies of this song, best first.
+    Best(Track, Result<Vec<crate::repair::Copy>, String>),
     /// Songs found so far in the music folders, then all of them.
     Scanned(usize),
     Music(Vec<local::Song>),
@@ -280,6 +288,10 @@ pub enum Mode {
     /// What to do with the open playlist.
     Manage,
     Link(Service),
+    /// Songs of a playlist that no longer play, with what can take their place.
+    Broken,
+    /// The copies of a song, best first.
+    Best,
 }
 
 /// What the line at the top asks for when it isn't a search.
@@ -386,6 +398,11 @@ pub enum Job {
     Carry(Service),
     Upload(Service),
     DeleteList,
+    Repair,
+    ShowBroken,
+    SwapAll,
+    KeepAll,
+    UseCopy(usize),
     StopWork,
     LinkPage(Service),
     LinkId(Service),
@@ -494,6 +511,8 @@ enum Step {
     Equalizer(Equalizer),
     List(usize, Playlist),
     Song(u64, usize, Track),
+    /// Songs that gave way to other copies.
+    Swap(mend::Home, Vec<(Track, Track)>),
 }
 
 /// The list that is copied, where to, and the songs that go in with it.
@@ -593,6 +612,7 @@ pub struct App {
     copying: Option<Copying>,
     /// What the work on a playlist is doing.
     pub work: Option<String>,
+    mend: mend::Mend,
     pub linked: [bool; 2],
     client: String,
     /// The sound that is being placed on the map, and whether the arrow keys move it.
@@ -845,6 +865,7 @@ impl App {
             copy_to: None,
             copying: None,
             work: None,
+            mend: mend::Mend::default(),
             linked: [false; 2],
             client: String::new(),
             spot: 0,
@@ -1060,6 +1081,8 @@ impl App {
                 Mode::Reuse => self.reuse_rows(),
                 Mode::Manage => self.manage_rows(),
                 Mode::Link(s) => self.link_rows(s),
+                Mode::Broken => self.broken_rows(),
+                Mode::Best => self.best_rows(),
             }),
         }
     }
@@ -1449,7 +1472,8 @@ impl App {
             Row::Do(Job::NewList, "New playlist".into(), None),
             Row::Do(Job::ImportList, "Import a playlist".into(), None),
         ]);
-        if self.own_open().is_some() {
+        if let Some(p) = self.own_open() {
+            o.append(&mut self.repair_rows(p.id));
             o.extend([Row::Do(Job::Rename, "Rename this playlist".into(), None), Row::Do(Job::DeleteList, "Delete this playlist".into(), None)]);
         }
         o
@@ -1844,6 +1868,7 @@ impl App {
                 self.own_changed();
                 self.say(format!("Took {} out again.", count(songs.len(), "song")));
             }
+            Some(Step::Swap(h, done)) => self.swap_back(h, done),
             Some(Step::Song(id, at, t)) => match self.own.all.iter_mut().find(|p| p.id == id) {
                 Some(p) => {
                     if !p.tracks.contains(&t) {
@@ -2549,6 +2574,7 @@ impl App {
                 let p = self.as_playlist();
                 self.cmds.push(Cmd::Upload(p, s));
             }
+            Job::Repair | Job::ShowBroken | Job::SwapAll | Job::KeepAll | Job::UseCopy(_) => self.mend_job(j),
             Job::StopWork => {
                 self.work = None;
                 self.cmds.push(Cmd::StopWork);
@@ -2922,6 +2948,7 @@ impl App {
             Key::Char('E') => self.overlay(Mode::Equalizer),
             Key::Char('S') => self.overlay(Mode::Surround),
             Key::Char('O') => self.overlay(Mode::Manage),
+            Key::Char('B') => self.find_best(),
             Key::Char('o') => match self.song() {
                 Some((t, _)) => {
                     self.adding = vec![t];
@@ -3011,6 +3038,7 @@ impl App {
                     self.drop_item(i);
                 }
             }
+            Key::Char('x') | Key::Delete if self.leave_out() => {}
             Key::Char('x') | Key::Delete => match self.song() {
                 Some((t, From::Recent(_) | From::Most(_))) => {
                     self.history.forget(&t);
@@ -3412,6 +3440,8 @@ impl App {
                 self.work = None;
                 self.make(&name, &tracks, missing);
             }
+            Event::Repaired(b) => self.broken_news(b),
+            Event::Best(t, r) => self.best_news(t, r),
             Event::LinkEnded(s) => {
                 self.linked[slot(s)] = false;
                 self.fix(1);
@@ -3720,7 +3750,8 @@ const HELP_B: &[(&str, &str)] = &[
     ("PLAYLISTS", ""),
     ("P", "play a playlist from the start"),
     ("o", "put the song into a playlist"),
-    ("O", "copy, export, rename, delete"),
+    ("O", "copy, export, repair, delete"),
+    ("B", "the best version of a song"),
     ("M", "a mix from a YouTube song"),
     ("d", "save the song to this PC"),
     ("", ""),
