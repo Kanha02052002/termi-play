@@ -2758,7 +2758,9 @@ impl App {
 
     /// Text that arrived all at once. It never runs commands: outside the search box it becomes a search.
     pub fn paste(&mut self, s: &str) {
-        self.end_test(true);
+        if self.end_test() {
+            return;
+        }
         self.hush();
         // A file dropped on the window arrives as its path.
         if let Some(v) = pages::paths(s).filter(|_| !matches!(self.typing, Typing::Line(_)) && !self.small()) {
@@ -2843,7 +2845,7 @@ impl App {
 
     /// A media key works whatever is on screen, even while typing.
     pub fn media_key(&mut self, c: char) {
-        self.end_test(true);
+        self.end_test();
         match c {
             'n' => {
                 self.misses = 0;
@@ -2855,7 +2857,7 @@ impl App {
 
     /// Play or pause for certain, also for a song that is still getting ready.
     pub fn set_playing(&mut self, on: bool) {
-        self.end_test(false);
+        self.end_test();
         if !on {
             // Similar songs that are still looked for don't start the music again.
             self.more = false;
@@ -2878,7 +2880,7 @@ impl App {
     }
 
     pub fn jump(&mut self, at: f64) {
-        self.end_test(true);
+        self.end_test();
         self.seek(at);
     }
 
@@ -3284,7 +3286,9 @@ impl App {
 
     /// The wheel: volume over the player, otherwise the pane under the pointer.
     pub fn wheel(&mut self, x: usize, y: usize, down: bool) {
-        self.end_test(true);
+        if self.end_test() {
+            return;
+        }
         if self.small() {
             return;
         }

@@ -14,24 +14,37 @@ const JUST: [f32; 8] = [18.0, 11.0, 5.5, 4.5, 2.5, 9.5, 17.0, 17.5];
 /// No tone is ever louder, whatever is set: 30 dB under full scale.
 pub const TOP: f32 = 0.031_622_775;
 const TOP_DB: f32 = -30.0;
-/// Where tones begin, before `JUST`. Far too quiet to hear.
+/// Where tones begin, before `JUST`. Nobody hears that when the volume is low, as asked. When it is high, tones are heard at once, and there is no result.
 const FLOOR_DB: f32 = -96.0;
 /// How fast they rise, in dB a second.
 const RISE: f32 = 15.0;
 /// How long a tone stays at its loudest before it is given up, in seconds.
-const STAY: f32 = 0.5;
+const STAY: f32 = 1.0;
 /// Nobody can answer sooner than this after a tone begins; it is still silent then. In seconds.
 const SOONEST: f32 = 0.2;
-/// More presses without a tone than this, and the answers mean nothing.
+/// More presses without a tone than this, and the answers mean nothing. One in the long silence counts for three.
 const EARLY: u8 = 4;
-/// Milliseconds after a press in which another one is the same one, as with a double click.
-const AGAIN: f64 = 300.0;
+const TRAP: u8 = 3;
+/// A press less than this many milliseconds after the last one is the same one: a double click, or a key that is held and repeats.
+pub const AGAIN: f64 = 700.0;
+/// An answer this much beside both pitches around it is asked for again, in dB, and how many of them for each ear.
+const ODD: f32 = 15.0;
+const ODDS: usize = 3;
+/// The same tone must be heard at the same level twice, give or take this many dB.
+const SAME: f32 = 10.0;
+/// Answers sooner than this many seconds after the tone began mean that it was heard at once.
+const AT_ONCE: f32 = 0.6;
+/// The most that is added at 250 and 500 Hz, where noise in the room and small speakers look like a loss.
+const LOW_MOST: f32 = 3.0;
+/// The first music after a test comes back from `TOP` to its own level over so many frames.
+const SOFT: u32 = crate::audio::RATE * 5;
 /// The device hasn't begun a tone after so many milliseconds: it is gone.
 const DEAD: f64 = 3000.0;
 
 pub const MOST: f32 = 9.0;
 /// The pitches of the profile, as their places in `PITCH`.
 const KEPT: [usize; 6] = [0, 1, 2, 3, 5, 7];
+pub const ALL: [&str; 8] = ["250 Hz", "500 Hz", "1 kHz", "2 kHz", "3 kHz", "4 kHz", "6 kHz", "8 kHz"];
 pub const NAMES: [&str; 6] = ["250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz"];
 const BELLS: [f32; 8] = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
 
@@ -61,6 +74,10 @@ pub struct Profile {
     pub differ: bool,
     /// This ear heard next to nothing, so nothing is added for it.
     pub silent: [bool; 2],
+    /// Pitches that weren't heard at all, so how much is missing there isn't known.
+    pub missed: [[bool; 8]; 2],
+    /// How much quieter everything becomes in exchange, in dB.
+    pub lower: f32,
 }
 
 impl Profile {
@@ -77,27 +94,60 @@ impl Hearing {
 }
 
 pub type Heard = [[Option<f32>; 8]; 2];
+/// The second answers, where there was a second question.
+pub type Second = [[Option<Option<f32>>; 8]; 2];
 
 /// The middle one of three.
 fn mid(a: f32, b: f32, c: f32) -> f32 {
     a.max(b).min(a.min(b).max(c))
 }
 
+fn missing(at: Option<f32>, i: usize) -> f32 {
+    at.unwrap_or(TOP_DB) - JUST[i]
+}
+
+/// Without an answer that stands alone between two others.
+fn smooth(v: &[f32; 8]) -> [f32; 8] {
+    let mut s = *v;
+    (1..7).for_each(|i| s[i] = mid(v[i - 1], v[i], v[i + 1]));
+    s[0] = mid(v[0], s[1], 3.0 * s[1] - 2.0 * s[2]);
+    s[7] = mid(v[7], s[6], 3.0 * s[6] - 2.0 * s[5]);
+    s
+}
+
+/// The pitches whose answers stand alone: a slip, or a loss at just this pitch. Only asking again can tell.
+fn odd(heard: &[Option<f32>; 8]) -> Vec<usize> {
+    let v = std::array::from_fn(|i| missing(heard[i], i));
+    let s = smooth(&v);
+    (0..8).filter(|i| *i != ORDER[0] && (v[*i] - s[*i]).abs() >= ODD).take(ODDS).collect()
+}
+
 /// From the level at which each tone was heard, in dB under full scale. None is a tone that wasn't heard.
-pub fn profile(heard: &Heard) -> Result<Profile, &'static str> {
+pub fn profile(heard: &Heard, second: &Second) -> Result<Profile, &'static str> {
     let silent = [0, 1].map(|e: usize| heard[e].iter().flatten().count() < 3);
-    if silent == [true; 2] {
-        return Err("Hardly any tone was heard. Look whether the headphones are on and Windows isn't muted, turn the volume up a little and try again.");
+    let missed: [[bool; 8]; 2] = [0, 1].map(|e: usize| std::array::from_fn(|i| heard[e][i].is_none() && second[e][i].flatten().is_none()));
+    if silent == [true; 2] || (0..2).any(|e| !silent[e] && missed[e].iter().filter(|m| **m).count() > 2) {
+        return Err("Too few tones were heard for a result. The volume was too low, or the headphones weren't on. For another try turn it up a little, and back again before you play music.");
     }
-    let level = [0, 1].map(|e: usize| {
-        let v: [f32; 8] = std::array::from_fn(|i| heard[e][i].unwrap_or(TOP_DB) - JUST[i]);
-        // One odd answer between two that agree was most likely a slip.
-        let mut s = v;
-        (1..7).for_each(|i| s[i] = mid(v[i - 1], v[i], v[i + 1]));
-        s[0] = mid(v[0], s[1], 3.0 * s[1] - 2.0 * s[2]);
-        s[7] = mid(v[7], s[6], 3.0 * s[6] - 2.0 * s[5]);
-        s
-    });
+    let sure = (0..2).filter(|e| !silent[*e]).flat_map(|e| (0..8).filter_map(move |i| heard[e][i].map(|at| (at - FLOOR_DB - JUST[i]) / RISE)));
+    let (n, soon) = sure.fold((0, 0), |(n, soon), s| (n + 1, soon + (s <= AT_ONCE) as usize));
+    if soon * 2 > n {
+        return Err("Most tones were heard at once, so the volume was too high for a result. Turn it down and do the test again.");
+    }
+    let mut level = [[0.0; 8]; 2];
+    for e in (0..2).filter(|e| !silent[*e]) {
+        let v: [f32; 8] = std::array::from_fn(|i| missing(heard[e][i], i));
+        let s = smooth(&v);
+        level[e] = std::array::from_fn(|i| second[e][i].map_or(s[i], |b| mid(v[i], missing(b, i), s[i])));
+        let k = ORDER[0];
+        if let Some(b) = second[e][k] {
+            let b = missing(b, k);
+            if (v[k] - b).abs() > SAME {
+                return Err("The same tone was heard at very different levels, so the answers can't be used. Press only when you hear a tone, and do the test again.");
+            }
+            level[e][k] = (v[k] + b) * 0.5;
+        }
+    }
     // What these ears hear well is the measure for the rest.
     let mut all: Vec<f32> = (0..2).filter(|e| !silent[*e]).flat_map(|e| level[e]).collect();
     all.sort_by(f32::total_cmp);
@@ -108,10 +158,11 @@ pub fn profile(heard: &Heard) -> Result<Profile, &'static str> {
         }
         // Half of what is missing. A few dB are only how exact the answers are.
         let g: [f32; 8] = std::array::from_fn(|i| ((level[e][i] - good - 5.0) * 0.5).clamp(0.0, MOST));
-        KEPT.map(|i| (g[i.saturating_sub(1)] * 0.25 + g[i] * 0.5 + g[(i + 1).min(7)] * 0.25).round())
+        KEPT.map(|i| (g[i.saturating_sub(1)] * 0.25 + g[i] * 0.5 + g[(i + 1).min(7)] * 0.25).round().min(if i < 2 { LOW_MOST } else { MOST }))
     });
     let apart = |a: usize, b: usize| (0..6).any(|i| (i..i + 3).all(|k| level[a][k] - level[b][k] >= 20.0));
-    Ok(Profile { gain, differ: silent != [false; 2] || apart(0, 1) || apart(1, 0), silent })
+    let differ = silent != [false; 2] || apart(0, 1) || apart(1, 0);
+    Ok(Profile { gain, differ, silent, missed, lower: Curves::new(&gain, crate::audio::RATE as f32).lower() })
 }
 
 // ---- the sound of the profile ----
@@ -176,12 +227,14 @@ pub struct Ears {
     next: Option<Option<Curves>>,
     f: [[Filter; 8]; 2],
     mix: f32,
-    step: f32,
+    /// One frame of the way in, which is quieter, and of the way out, which is louder and so takes a second.
+    step: [f32; 2],
+    frames: u8,
 }
 
 impl Ears {
     pub fn new(rate: f32) -> Ears {
-        Ears { now: None, next: None, f: Default::default(), mix: 0.0, step: 1.0 / (0.05 * rate) }
+        Ears { now: None, next: None, f: Default::default(), mix: 0.0, step: [1.0 / (0.05 * rate), 1.0 / rate], frames: 0 }
     }
 
     /// Begin with these, without gliding there from the plain sound, which is louder.
@@ -213,9 +266,16 @@ impl Ears {
             }
         }
         let Some(c) = &self.now else { return (l, r) };
-        self.mix = if self.next.is_none() { (self.mix + self.step).min(1.0) } else { (self.mix - self.step).max(0.0) };
+        self.mix = if self.next.is_none() { (self.mix + self.step[0]).min(1.0) } else { (self.mix - self.step[1]).max(0.0) };
         let one = |f: &mut [Filter; 8], x: f32| x + (f.iter_mut().fold(x * c.pre, |x, f| f.run(0, x)) - x) * self.mix;
-        (one(&mut self.f[0], l), one(&mut self.f[1], r))
+        let (a, b) = (one(&mut self.f[0], l), one(&mut self.f[1], r));
+        self.frames = self.frames.wrapping_add(1);
+        let bad = !a.is_finite() || !b.is_finite();
+        if bad || self.frames == 0 {
+            self.f.iter_mut().flatten().for_each(|f| f.rest(bad));
+        }
+        // One broken value would otherwise stay in the filters for ever.
+        if bad { (0.0, 0.0) } else { (a, b) }
     }
 }
 
@@ -232,10 +292,15 @@ pub struct Desk {
     /// The tone that was begun last, and how many frames of it were played.
     at: AtomicU64,
     lost: AtomicBool,
+    /// Frames until music has its own level again after a test.
+    soft: AtomicU32,
+    /// Microseconds from the device to the ear; wireless headphones take long.
+    late: AtomicU32,
 }
 
 impl Desk {
     pub fn begin(&self) {
+        self.soft.store(SOFT, Relaxed);
         self.want.store(0, Relaxed);
         self.lost.store(false, Relaxed);
         self.on.store(true, Relaxed);
@@ -246,6 +311,12 @@ impl Desk {
     }
     pub fn on(&self) -> bool {
         self.on.load(Relaxed)
+    }
+    pub fn late(&self, us: u32) {
+        self.late.store(us, Relaxed);
+    }
+    fn late_secs(&self) -> f32 {
+        self.late.load(Relaxed) as f32 / 1e6
     }
     /// The sound device is another one now, or gone. A running test ends at once.
     pub fn lose(&self) {
@@ -298,14 +369,18 @@ pub struct Tone {
 impl Tone {
     /// A tone that was wanted on another device doesn't go on here.
     pub fn new(desk: &Desk) -> Tone {
-        Tone { now: 0, last: desk.want.load(Relaxed), frames: 0, turn: 0.0, edge: 0.0, rest: 1.0 }
+        Tone { now: 0, last: desk.want.load(Relaxed), frames: 0, turn: 0.0, edge: 0.0, rest: if desk.soft.load(Relaxed) == 0 { 1.0 } else { 0.0 } }
     }
 
     pub fn mix(&mut self, desk: &Desk, out: &mut [f32]) {
         let (on, want) = (desk.on(), desk.want.load(Relaxed));
-        if !on && self.now == 0 && self.rest == 1.0 {
+        let soft = desk.soft.load(Relaxed);
+        if !on && self.now == 0 && self.rest == 1.0 && soft == 0 {
             return;
         }
+        // Whoever turned Windows up for the tones gets the music back slowly, whenever and however it is started. Silence doesn't count.
+        let music = !on && out.iter().any(|x| x.abs() > 1e-4);
+        let mut left = soft;
         let rate = crate::audio::RATE as f32;
         for f in out.chunks_exact_mut(2) {
             let (ear, pitch) = ((self.now >> 4 & 1) as usize, (self.now & 7) as usize);
@@ -318,11 +393,9 @@ impl Tone {
                     (self.now, self.last, self.frames, self.turn) = (want, want, 0, 0.0);
                 }
             }
-            if on {
-                self.rest = (self.rest - 1.0 / (0.015 * rate)).max(0.0);
-            } else if self.now == 0 {
-                self.rest = (self.rest + 1.0 / (0.015 * rate)).min(1.0);
-            }
+            let goal = if on || self.now != 0 || (left == SOFT && !music) { 0.0 } else { times(TOP_DB * left as f32 / SOFT as f32) };
+            self.rest += (goal - self.rest).clamp(-1.0 / (0.015 * rate), 1.0 / (0.015 * rate));
+            left -= (music && left > 0) as u32;
             f.iter_mut().for_each(|x| *x *= self.rest);
             if self.now != 0 && self.edge > 0.0 {
                 f[ear] += (times(level(pitch, secs)) * self.edge * (self.turn * TAU).sin()).clamp(-TOP, TOP);
@@ -330,6 +403,8 @@ impl Tone {
                 self.frames += 1;
             }
         }
+        // Unless another test has begun meanwhile.
+        let _ = desk.soft.compare_exchange(soft, left, Relaxed, Relaxed);
         desk.at.store((self.last as u64) << 32 | self.frames as u64, Relaxed);
     }
 }
@@ -345,18 +420,22 @@ pub enum Step {
 }
 
 enum Phase {
-    /// Milliseconds until the next tone. They differ, so that nobody can guess.
-    Silence(f64),
-    /// The tone, and how many milliseconds ago it was asked for.
-    Tone(u32, f64),
+    /// Milliseconds until the next tone. They differ, so that nobody can guess. True for the long one of each ear, which finds blind pressing.
+    Silence(f64, bool),
+    /// The tone, how many milliseconds ago it was asked for, and how many it has been over.
+    Tone(u32, f64, f64),
 }
 
 pub struct Test {
     ear: usize,
-    /// Place in `ORDER`.
+    /// The pitches for this ear: all in `ORDER`, then those that are asked for again. And the place in them.
+    todo: Vec<usize>,
     i: usize,
+    /// The long silence comes before this one.
+    trap: usize,
     phase: Phase,
     heard: Heard,
+    second: Second,
     early: u8,
     /// Milliseconds since the last press.
     pressed: f64,
@@ -365,33 +444,47 @@ pub struct Test {
 
 impl Test {
     pub fn new(seed: u64) -> Test {
-        Test { ear: 0, i: 0, phase: Phase::Silence(2500.0), heard: Default::default(), early: 0, pressed: AGAIN, seed }
+        let mut t = Test { ear: 0, todo: ORDER.into(), i: 0, trap: 0, phase: Phase::Silence(2500.0, false), heard: Default::default(), second: Default::default(), early: 0, pressed: 0.0, seed };
+        t.trap = 2 + t.dice() as usize % 6;
+        t
     }
 
-    /// Ear, and which of its tones this is, from 1.
-    pub fn place(&self) -> (usize, usize) {
-        (self.ear, self.i + 1)
+    /// Ear, which of its tones this is, from 1, and how many there are. Some are asked for twice.
+    pub fn place(&self) -> (usize, usize, usize) {
+        (self.ear, self.i + 1, self.todo.len().max(ORDER.len() + 1))
+    }
+
+    fn dice(&mut self) -> u64 {
+        self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.seed >> 33
     }
 
     fn silence(&mut self) -> Phase {
-        self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        Phase::Silence(800.0 + (self.seed >> 33) as f64 % 1400.0)
+        let more = self.dice() as f64;
+        // Longer than the slowest rhythm that somebody would press in.
+        if self.i == self.trap { Phase::Silence(5600.0 + more % 900.0, true) } else { Phase::Silence(800.0 + more % 1400.0, false) }
     }
 
     /// Time passes.
     pub fn tick(&mut self, ms: f64, desk: &Desk) -> Step {
         self.pressed += ms;
         match &mut self.phase {
-            Phase::Silence(left) => {
+            Phase::Silence(left, _) => {
                 *left -= ms;
                 if *left <= 0.0 {
-                    self.phase = Phase::Tone(desk.play(self.ear, ORDER[self.i]), 0.0);
+                    self.phase = Phase::Tone(desk.play(self.ear, self.todo[self.i]), 0.0, 0.0);
                 }
             }
-            Phase::Tone(tone, since) => {
+            Phase::Tone(tone, since, over) => {
                 *since += ms;
                 match desk.played(*tone) {
-                    Some(s) if s >= length(ORDER[self.i]) => return self.answer(None, desk),
+                    // Its end is heard a little later.
+                    Some(s) if s >= length(self.todo[self.i]) => {
+                        *over += ms;
+                        if *over > desk.late_secs() as f64 * 1000.0 {
+                            return self.answer(None, desk);
+                        }
+                    }
                     // A device that stops in the middle of a tone is gone too.
                     Some(_) if *since > 2.0 * DEAD + 1000.0 => return Step::Lost,
                     None if *since > DEAD => return Step::Lost,
@@ -407,13 +500,16 @@ impl Test {
         if std::mem::take(&mut self.pressed) < AGAIN {
             return Step::Go;
         }
-        if let Phase::Tone(tone, _) = self.phase {
-            if let Some(s) = desk.played(tone).filter(|s| *s >= SOONEST) {
-                return self.answer(Some(level(ORDER[self.i], s)), desk);
+        if let Phase::Tone(tone, _, over) = self.phase {
+            if let Some(s) = desk.played(tone).map(|s| s + over as f32 / 1000.0 - desk.late_secs()).filter(|s| *s >= SOONEST) {
+                return self.answer(Some(level(self.todo[self.i], s)), desk);
             }
         }
         desk.hush();
-        self.early += 1;
+        self.early += if matches!(self.phase, Phase::Silence(_, true)) { TRAP } else { 1 };
+        if self.trap == self.i {
+            self.trap = usize::MAX;
+        }
         if self.early > EARLY {
             return Step::Over(Err("There were many presses while no tone was playing, so the answers can't be used. Press only when you hear one."));
         }
@@ -423,18 +519,25 @@ impl Test {
 
     fn answer(&mut self, at: Option<f32>, desk: &Desk) -> Step {
         desk.hush();
-        self.heard[self.ear][ORDER[self.i]] = at;
+        let (e, k) = (self.ear, self.todo[self.i]);
+        if self.i < ORDER.len() { self.heard[e][k] = at } else { self.second[e][k] = Some(at) }
         self.i += 1;
-        // An ear that hears nothing of the middle isn't kept waiting.
-        let nothing = self.i >= 4 && self.heard[self.ear].iter().all(Option::is_none);
+        let heard = self.heard[e].iter().flatten().count();
+        // The first one again, to see whether the answers can be trusted, and those that stand alone.
+        if self.i == ORDER.len() && heard > 2 {
+            self.todo.push(ORDER[0]);
+            self.todo.extend(odd(&self.heard[e]));
+        }
         self.phase = self.silence();
-        if self.i == ORDER.len() || nothing {
-            (self.ear, self.i) = (self.ear + 1, 0);
-            if self.ear == 2 {
-                (self.ear, self.i) = (1, ORDER.len() - 1);
-                return Step::Over(profile(&self.heard));
+        // An ear that hears nothing of the middle isn't kept waiting.
+        if self.i == self.todo.len() || (self.i >= 4 && heard == 0) {
+            if e == 1 {
+                self.i = self.todo.len() - 1;
+                return Step::Over(profile(&self.heard, &self.second));
             }
-            self.phase = Phase::Silence(2500.0);
+            (self.ear, self.i, self.todo) = (1, 0, ORDER.into());
+            self.trap = 2 + self.dice() as usize % 6;
+            self.phase = Phase::Silence(2500.0, false);
         }
         Step::Go
     }
@@ -656,14 +759,14 @@ mod tests {
     #[test]
     fn answers_become_an_equalizer() {
         // Good ears need nothing, however loud the headphones are.
-        for phones in [-85.0, -60.0] {
-            let p = profile(&answers([[0.0, 3.0, -3.0, 2.0, 0.0, 4.0, -2.0, 3.0]; 2], phones)).unwrap();
+        for phones in [-82.0, -60.0] {
+            let p = profile(&answers([[0.0, 3.0, -3.0, 2.0, 0.0, 4.0, -2.0, 3.0]; 2], phones), &Second::default()).unwrap();
             assert!(p.flat() && !p.differ, "{p:?}");
             assert_eq!(Hearing { on: true, made: Some(p) }.curves(RATE), None);
         }
         // High notes are missing, as with most older people.
         let loss = [[0.0, 0.0, 0.0, 5.0, 15.0, 25.0, 30.0, 35.0], [0.0, 0.0, 0.0, 0.0, 5.0, 10.0, 15.0, 20.0]];
-        let p = profile(&answers(loss, -80.0)).unwrap();
+        let p = profile(&answers(loss, -80.0), &Second::default()).unwrap();
         println!("{p:?}");
         for e in 0..2 {
             assert!(p.gain[e].windows(2).all(|w| w[0] <= w[1]), "{:?}", p.gain[e]);
@@ -676,8 +779,80 @@ mod tests {
         // Off is off, and deleted is nothing.
         assert!(Hearing { on: true, made: Some(p.clone()) }.curves(RATE).is_some() && Hearing { on: false, made: Some(p) }.curves(RATE).is_none());
         // However much is missing.
-        let p = profile(&answers([[0.0, 0.0, 0.0, 40.0, 60.0, 80.0, 90.0, 90.0]; 2], -85.0)).unwrap();
+        let p = profile(&answers([[0.0, 0.0, 0.0, 20.0, 40.0, 45.0, 80.0, 90.0]; 2], -85.0), &Second::default()).unwrap();
         assert!(p.gain.iter().flatten().all(|g| *g <= MOST));
+    }
+
+    #[test]
+    fn what_was_not_heard_is_told() {
+        let mut h = answers([[0.0; 8]; 2], -75.0);
+        (h[0][7], h[1][6]) = (None, None);
+        let mut b = Second::default();
+        (b[0][7], b[1][6]) = (Some(None), Some(Some(-58.0)));
+        let p = profile(&h, &b).unwrap();
+        assert!(p.missed[0] == [false, false, false, false, false, false, false, true] && p.missed[1] == [false; 8], "{p:?}");
+        assert!(p.gain[0][5] > 3.0 && p.gain[1] == [0.0; 6], "asked again, one was a slip: {p:?}");
+        // Heard at the limit is heard.
+        (h[0][7], h[1][6]) = (Some(TOP_DB), Some(-58.0));
+        assert_eq!(profile(&h, &Second::default()).unwrap().missed, [[false; 8]; 2]);
+        // The same tone at two levels.
+        b[1][2] = Some(Some(h[1][2].unwrap() + 12.0));
+        assert!(profile(&h, &b).is_err());
+    }
+
+    #[test]
+    fn lifts_in_the_bass_are_small_and_a_broken_value_goes_away() {
+        let p = profile(&answers([[30.0, 25.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0]; 2], -75.0), &Second::default()).unwrap();
+        assert!(p.gain.iter().all(|g| g[0] == LOW_MOST && g[1] == LOW_MOST) && p.lower > 2.9, "{p:?}");
+        let mut e = Ears::new(RATE as f32);
+        e.start(Some(Curves::new(&p.gain, RATE as f32)));
+        let (a, b) = e.run(f32::NAN, 0.5);
+        assert!(a.is_finite() && b.is_finite());
+        assert!((0..5000).all(|_| e.run(0.1, 0.1).0.is_finite()) && e.run(0.1, 0.1).0 > 0.01);
+        // After the music, the filters come to rest completely.
+        (0..RATE).for_each(|_| _ = e.run(0.0, 0.0));
+        assert_eq!(e.run(0.0, 0.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn late_headphones_cost_no_answer() {
+        let (mut t, desk) = (Test::new(2), Desk::default());
+        desk.begin();
+        desk.late(300_000);
+        while desk.want.load(Relaxed) == 0 {
+            t.tick(10.0, &desk);
+        }
+        let want = desk.want.load(Relaxed) as u64;
+        desk.at.store(want << 32 | (length(2) * RATE as f32 + 9.0) as u64, Relaxed);
+        t.pressed = AGAIN;
+        assert_eq!((t.tick(200.0, &desk), t.i), (Step::Go, 0), "its end is still on the way");
+        t.press(&desk);
+        assert_eq!((t.i, t.heard[0][2]), (1, Some(TOP_DB)));
+    }
+
+    #[test]
+    fn music_has_its_own_level_again_after_five_seconds() {
+        let mut d = Device::new();
+        d.out.set_volume(100);
+        d.out.desk().begin();
+        d.run(0.2);
+        d.out.desk().end();
+        // A pause, and another device in the middle, change nothing.
+        d.run(3.0);
+        let turn = d.out.start(0.0);
+        let (mut was, from) = (0.0, d.all.len());
+        for k in 0..60 {
+            assert!(d.out.feed().push(turn, &vec![0.5; RATE as usize / 10 * 2]));
+            let at = d.all.len();
+            d.run(0.1);
+            if k == 20 {
+                d.tone = Tone::new(&d.out.desk());
+            }
+            let p = d.peak(at)[0];
+            assert!(p >= was && p <= 0.5 * times(TOP_DB + (k + 1) as f32 * 0.6).min(1.0) * 1.02, "{k}: {p} after {was}");
+            was = if k == 20 { 0.0 } else { p };
+        }
+        assert!(d.peak(from)[0] == 0.5 && d.out.desk().soft.load(Relaxed) == 0);
     }
 
     #[test]
@@ -686,7 +861,7 @@ mod tests {
             for odd in [Some(-35.0), None, Some(-95.0)] {
                 let mut h = answers([[0.0; 8]; 2], -75.0);
                 h[ear][i] = odd;
-                let p = profile(&h).unwrap();
+                let p = profile(&h, &Second::default()).unwrap();
                 assert!(p.flat() && !p.differ, "{ear} {i} {odd:?}: {p:?}");
             }
         }
@@ -694,11 +869,11 @@ mod tests {
 
     #[test]
     fn an_ear_that_differs_is_told_and_a_silent_one_gets_nothing() {
-        let p = profile(&answers([[0.0; 8], [30.0; 8]], -75.0)).unwrap();
-        assert!(p.differ && p.silent == [false; 2] && p.gain[0] == [0.0; 6] && p.gain[1].iter().all(|g| *g == MOST), "{p:?}");
+        let p = profile(&answers([[0.0; 8], [30.0; 8]], -80.0), &Second::default()).unwrap();
+        assert!(p.differ && p.silent == [false; 2] && p.gain[0] == [0.0; 6] && p.gain[1][2..].iter().all(|g| *g == MOST) && p.gain[1][..2] == [LOW_MOST; 2], "{p:?}");
         let mut h = answers([[0.0; 8]; 2], -75.0);
         h[1] = [None; 8];
-        let p = profile(&h).unwrap();
+        let p = profile(&h, &Second::default()).unwrap();
         assert!(p.differ && p.silent == [false, true] && p.flat(), "{p:?}");
     }
 
@@ -730,7 +905,7 @@ mod tests {
         let (r, secs) = ask(5, |_, p| p[0] > 4e-4 || p[1] > 4e-4);
         println!("{secs:.0} s: {r:?}");
         let p = r.unwrap();
-        assert!((40.0..75.0).contains(&secs), "{secs} s");
+        assert!((45.0..90.0).contains(&secs), "{secs} s");
         assert!(!p.differ && p.silent == [false; 2]);
         let (r, _) = ask(6, |_, p| p[0] > 3e-4 || p[1] > 1e-2);
         let p = r.unwrap();
@@ -740,13 +915,116 @@ mod tests {
     #[test]
     fn who_always_or_never_presses_gets_no_profile() {
         let (r, secs) = ask(1, |_, _| false);
-        assert!(r.is_err() && secs < 60.0, "never: {r:?} after {secs} s");
+        assert!(r.is_err() && secs < 80.0, "never: {r:?} after {secs} s");
         for every in [10.0, 100.0, 500.0, 1000.0, 1500.0] {
             for seed in 0..8 {
                 let (r, secs) = ask(seed, |ms, _| ms % every == 0.0);
                 assert!(r.is_err(), "every {every} ms, seed {seed}: {r:?} after {secs} s");
             }
         }
+    }
+
+    /// A whole test without making the sound. `press` is told the time, and ear, pitch and seconds of the tone that sounds.
+    fn quick(seed: u64, mut press: impl FnMut(f64, Option<(usize, usize, f32)>) -> bool) -> (Result<Profile, &'static str>, f64) {
+        let (mut t, desk) = (Test::new(seed), Desk::default());
+        desk.begin();
+        let (mut now, mut frames, mut ms) = (0, 0u32, 0.0);
+        loop {
+            let want = desk.want.load(Relaxed);
+            if want != now {
+                (now, frames) = (want, 0);
+            }
+            let tone = (now != 0).then(|| ((now >> 4 & 1) as usize, (now & 7) as usize, frames as f32 / RATE as f32)).filter(|t| t.2 < length(t.1));
+            if now != 0 {
+                frames += if tone.is_some() { 441 } else { 0 };
+                desk.at.store((now as u64) << 32 | frames as u64, Relaxed);
+            }
+            ms += 10.0;
+            let mut s = t.tick(10.0, &desk);
+            if s == Step::Go && press(ms, tone) {
+                s = t.press(&desk);
+            }
+            match s {
+                Step::Go => assert!(ms < 300_000.0, "it never ends"),
+                Step::Over(r) => return (r, ms / 1000.0),
+                Step::Lost => panic!("the device was there"),
+            }
+        }
+    }
+
+    /// Somebody with this loss at each pitch, who answers this many seconds after beginning to hear a tone.
+    fn listen(seed: u64, loss: [[f32; 8]; 2], phones: f32, react: f32) -> (Result<Profile, &'static str>, f64) {
+        let mut due = None;
+        quick(seed, move |ms, tone| {
+            if let Some((e, p, s)) = tone {
+                if due.is_none() && s < 1.0 + length(p) && phones + JUST[p] + loss[e][p] <= level(p, s) {
+                    due = Some(ms + react as f64 * 1000.0);
+                }
+            }
+            if due.is_some_and(|d| ms >= d) {
+                due = None;
+                return true;
+            }
+            false
+        })
+    }
+
+    #[test]
+    fn a_volume_that_says_nothing_gives_no_result() {
+        for seed in 0..10 {
+            for phones in [-38.0, -42.0, -115.0, -105.0] {
+                let r = listen(seed, [[0.0; 8]; 2], phones, 0.35).0;
+                assert!(r.is_err(), "phones {phones}: {r:?}");
+            }
+            let r = listen(seed, [[0.0; 8]; 2], -75.0, 0.35).0.unwrap();
+            assert!(r.flat() && !r.differ, "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_loss_at_a_single_pitch_is_found() {
+        for (i, k) in [(5, 4), (7, 5)] {
+            let mut loss = [[0.0; 8]; 2];
+            loss[1][i] = 35.0;
+            let p = listen(3, loss, -80.0, 0.35).0.unwrap();
+            assert!(p.gain[1][k] >= 3.0 && p.gain[0] == [0.0; 6], "{}: {p:?}", NAMES[k]);
+        }
+    }
+
+    #[test]
+    fn blind_pressing_in_any_rhythm_gives_no_profile() {
+        let (mut n, mut got) = (0, Vec::new());
+        for every in (3..=50).map(|t| t as f64 * 100.0) {
+            for seed in 0..40u64 {
+                let (mut x, mut next) = (seed.wrapping_mul(7919) + 1, 500.0);
+                let r = quick(seed, |ms, _| {
+                    let hit = ms >= next;
+                    if hit {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        next += every * (0.85 + 0.3 * (x >> 40) as f64 / (1u64 << 24) as f64);
+                    }
+                    hit
+                }).0;
+                n += 1;
+                if r.is_ok() { got.push(every) }
+            }
+        }
+        println!("{} of {n} got a profile", got.len());
+        assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn a_held_key_is_one_press() {
+        // The person holds the key for 2 seconds at every tone: the first event, then after 500 ms one every 33 ms.
+        let mut from = None;
+        let r = quick(4, |ms, tone| {
+            if from.is_none_or(|f| ms > f + 2000.0) {
+                from = None;
+                if tone.is_some_and(|t| t.2 > 1.5) { from = Some(ms) }
+            }
+            from.is_some_and(|f| ms == f || (ms - f >= 500.0 && (ms - f) as u64 % 30 == 0))
+        }).0;
+        assert!(r.is_ok(), "{r:?}");
     }
 
     #[test]
@@ -764,7 +1042,7 @@ mod tests {
     fn settings_from_before_still_load_and_others_come_back() {
         let old: Settings = serde_json::from_str(r#"{"theme":"Mist","equalizer":{"on":true}}"#).unwrap();
         assert_eq!((old.theme.as_str(), old.equalizer.on, old.hearing), ("Mist", true, Hearing::default()));
-        let p = Profile { gain: [[0.0, 1.0, 2.0, 3.0, 4.0, 9.0]; 2], differ: true, silent: [false; 2] };
+        let p = Profile { gain: [[0.0, 1.0, 2.0, 3.0, 4.0, 9.0]; 2], differ: true, silent: [false; 2], ..Default::default() };
         let s = Settings { hearing: Hearing { on: true, made: Some(p) }, ..Default::default() };
         assert_eq!(serde_json::from_slice::<Settings>(&serde_json::to_vec(&s).unwrap()).unwrap(), s);
         // A file changed by hand can't make it louder.

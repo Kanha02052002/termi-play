@@ -73,6 +73,11 @@ impl Filter {
     pub(crate) fn of(c: [f32; 5]) -> Filter {
         Filter { c, s: [[0.0; 2]; 2] }
     }
+    /// Forget the sound so far; or only what is too small to hear, which is slow to calculate with.
+    pub(crate) fn rest(&mut self, all: bool) {
+        self.s.iter_mut().flatten().filter(|s| all || s.abs() < 1e-15).for_each(|s| *s = 0.0);
+    }
+
     /// A bell-shaped boost or cut (from the well-known Audio EQ Cookbook).
     pub(crate) fn bell(hz: f32, rate: f32, db: f32, q: f32) -> [f32; 5] {
         let a = 10f32.powf(db / 40.0);

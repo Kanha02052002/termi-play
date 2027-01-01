@@ -190,6 +190,7 @@ impl Output {
         let stream = d.build_output_stream(config, move |out: &mut [f32], info| {
             let t = info.timestamp();
             s.late.store(t.playback.saturating_duration_since(t.callback).as_micros().min(600_000) as u32, Relaxed);
+            s.desk.late(s.late.load(Relaxed));
             fill(&s, &mut dsp, out);
             tone.mix(&s.desk, out);
         }, move |_| e.broken.store(true, Relaxed), None).map_err(|_| "The sound device couldn't be opened.")?;

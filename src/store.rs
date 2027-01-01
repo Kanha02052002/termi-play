@@ -64,6 +64,20 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// Take in what another window changed, where this one didn't. True when the hearing profile is another one now.
+    pub fn theirs(&mut self, kept: &Settings, file: Settings) -> bool {
+        if self.youtube == kept.youtube {
+            self.youtube = file.youtube;
+        }
+        if self.hearing != kept.hearing || self.hearing == file.hearing {
+            return false;
+        }
+        self.hearing = file.hearing;
+        true
+    }
+}
+
 /// Songs saved on this PC, and playlists added by link: (id, name).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -229,6 +243,21 @@ mod tests {
         assert_eq!(m(&[(1, 0), (2, 0), (3, 0)], &base, &[(1, 7), (3, 0)]), [(1, 7), (3, 0)], "their change and removal");
         assert_eq!(m(&[(1, 9), (3, 0)], &base, &[(1, 7), (2, 0), (3, 0)]), [(1, 9), (3, 0)], "my change and removal");
         assert_eq!(m(&[(1, 9), (2, 0), (3, 0)], &base, &[(2, 0), (3, 0)]), [(1, 9), (2, 0), (3, 0)], "changed here, removed there");
+    }
+
+    #[test]
+    fn a_hearing_profile_is_the_same_in_both_windows() {
+        use crate::hearing::{Hearing, Profile};
+        let with = |g: f32| Settings { hearing: Hearing { on: true, made: Some(Profile { gain: [[g; 6]; 2], ..Default::default() }) }, ..Default::default() };
+        // Deleted in the other window, or made there: this one, which changed only its volume, takes it over.
+        for (kept, file) in [(with(3.0), Settings::default()), (Settings::default(), with(3.0))] {
+            let mut mine = Settings { volume: 55, ..kept.clone() };
+            assert!(mine.theirs(&kept, file.clone()) && mine.hearing == file.hearing && mine.volume == 55);
+            assert!(!mine.theirs(&mine.clone(), file), "nothing new");
+        }
+        // What was changed here stays.
+        let mut mine = Settings::default();
+        assert!(!mine.theirs(&with(3.0), with(5.0)) && mine.hearing == Hearing::default());
     }
 
     #[test]
