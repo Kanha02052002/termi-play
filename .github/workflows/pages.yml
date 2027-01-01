@@ -1,3 +1,4 @@
+# Publishes website/. Needs Settings > Pages > Source: GitHub Actions; a branch as the source would overwrite it.
 name: Website
 on:
   push:
