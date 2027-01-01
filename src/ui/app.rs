@@ -3,8 +3,12 @@
 use super::paint::{cut, width};
 use super::theme::{self, THEMES};
 use super::vis::{self, BANDS};
+mod hearing;
 mod mend;
 mod pages;
+mod focus;
+use crate::bring;
+pub mod tube;
 mod describe;
 use crate::explore;
 use crate::history::{self, History};
@@ -24,6 +28,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 pub use pages::{busy, track_of};
+pub use hearing::{Hear, HearJob};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -116,11 +121,14 @@ pub enum Cmd {
     SignOut(Service),
     Save,
     Surround,
+    Karaoke,
     /// Keep the playlists made here.
     SaveLists,
     Export(Playlist, Format),
     /// Read a playlist from a file.
     Import(PathBuf),
+    /// Make a playlist of these Spotify songs; those without a title are looked up. Also how many links were left out.
+    Links(Vec<Track>, usize),
     /// Find this playlist's songs on the other service.
     Carry(Playlist, Service),
     /// Save this playlist to the account on this service.
@@ -153,6 +161,14 @@ pub enum Cmd {
     Dropped(Vec<PathBuf>),
     SaveHistory,
     SaveDownloads,
+    /// The hearing profile changed.
+    Hearing,
+    /// Get the speakers ready for the tones.
+    HearingTest,
+    /// Nothing plays or gets ready any more.
+    Stop,
+    /// A page of all of YouTube, or what comes after this key.
+    Tube(u64, crate::tube::What, Option<String>),
     /// Choose from these songs of the user by a description.
     Describe(String, Vec<Track>),
     /// Listen to the songs on this PC that aren't known yet.
@@ -184,6 +200,8 @@ pub enum Event {
     Work(Option<String>),
     /// A playlist that was read or carried over, and how many songs weren't found.
     NewList(String, Vec<Track>, usize),
+    /// Playlists from copied links or from Spotify's files.
+    Brought(bring::Brought),
     Linked(Service, Result<(), String>),
     /// The service ended this link.
     LinkEnded(Service),
@@ -208,6 +226,7 @@ pub enum Event {
     Described(Box<crate::mood::words::Answer>),
     /// The colours of a song's cover.
     Tones(Track, super::ambient::Tones),
+    Tube(u64, Result<crate::tube::Answer, String>),
 }
 
 /// The pages of the middle pane.
@@ -244,6 +263,7 @@ pub enum SetRow {
     Endless,
     Skip,
     Lyrics,
+    Singer,
     Dir,
     Name,
     Folders,
@@ -257,6 +277,7 @@ pub enum SetRow {
     Effects,
     Turns,
     Ambient,
+    Focus(crate::focus::Length),
     Listen,
 }
 
@@ -305,6 +326,9 @@ pub enum Mode {
     Broken,
     /// The copies of a song, best first.
     Best,
+    Hearing,
+    /// Work and breaks in turns.
+    Focus,
 }
 
 /// What the line at the top asks for when it isn't a search.
@@ -319,6 +343,7 @@ pub enum Ask {
     SaveName,
     ClientId(Service),
     ClientSecret,
+    Tube,
     Describe,
 }
 
@@ -329,12 +354,13 @@ impl Ask {
             Ask::Cookies => "Path of your cookies file, then enter",
             Ask::NewList => "Name of the new playlist, then enter",
             Ask::Rename => "New name of this playlist, then enter",
-            Ask::Import => "Path of a .json, .m3u8, .csv or .txt file, then enter",
+            Ask::Import => "Path of a .zip, .json, .m3u8, .csv or .txt file, then enter",
             Ask::Folder => "Path of a folder with music, then enter",
             Ask::SaveDir => "Path of the folder for downloads, then enter",
             Ask::SaveName => "File name, made of {artist} {title} {list}, then enter",
             Ask::ClientId(_) => "Paste the Client ID, then enter",
             Ask::ClientSecret => "Paste the client secret, then enter",
+            Ask::Tube => "Search all of YouTube, then enter",
             Ask::Describe => "For example: calm, no singing, 2 hours",
         }
     }
@@ -440,6 +466,9 @@ pub enum Job {
     KeepList,
     StopSaving,
     ClearDone,
+    Hearing(HearJob),
+    Focus(focus::FocusJob),
+    Tube(tube::TubeJob),
     Described(Wanted),
 }
 
@@ -464,6 +493,8 @@ pub enum From {
     Most(usize),
     /// A song from Explore: shelf and place in it.
     Shelf(usize, usize),
+    /// A video on the page of all of YouTube.
+    Tube(usize),
     /// A song that a description found.
     Described(usize),
 }
@@ -492,11 +523,12 @@ pub enum Row<'a> {
     Keys([(&'static str, &'static str); 2]),
     /// Service picture row 0 to 2 (3 is Apple Music's), name, state.
     Account(Option<Service>, String, String),
+    Tube(tube::TubeRow),
 }
 
 impl Row<'_> {
     pub fn can(&self) -> bool {
-        matches!(self, Row::Song(..) | Row::Shelf(_) | Row::Fold(_) | Row::Do(..) | Row::Theme(_) | Row::Vis(_) | Row::Eq(_) | Row::Sur(_) | Row::Find | Row::Open(..) | Row::Set(_) | Row::Save(_))
+        matches!(self, Row::Song(..) | Row::Shelf(_) | Row::Fold(_) | Row::Do(..) | Row::Theme(_) | Row::Vis(_) | Row::Eq(_) | Row::Sur(_) | Row::Find | Row::Open(..) | Row::Set(_) | Row::Save(_) | Row::Tube(_))
     }
 }
 
@@ -541,6 +573,8 @@ enum Step {
     Equalizer(Equalizer),
     List(usize, Playlist),
     Song(u64, usize, Track),
+    /// Playlists that were made, and songs that came into others, all at once.
+    Brought(Vec<u64>, Vec<(u64, Vec<Track>)>),
     /// Songs that gave way to other copies.
     Swap(mend::Home, Vec<crate::repair::Change>),
 }
@@ -662,6 +696,9 @@ pub struct App {
     /// The lyrics couldn't be asked for.
     pub no_answer: bool,
     told: bool,
+    /// The song that the user knows karaoke can't do much for, and whether karaoke opened the lyrics.
+    karaoke_told: Option<Arc<str>>,
+    karaoke_opened: bool,
     /// The song ended while the next one was still getting ready.
     over: bool,
 
@@ -722,8 +759,11 @@ pub struct App {
     /// Songs found so far while the music folders are looked through.
     scanning: Option<usize>,
     pub carry: Option<Carry>,
+    pub tube: tube::Tube,
     /// Seconds since 1970, told by the main loop.
     pub clock: u64,
+    /// Milliseconds since that second began.
+    pub second: f64,
     pub cmds: Vec<Cmd>,
     /// Tempo, energy and singing of the songs that were heard.
     pub tastes: crate::mood::Moods,
@@ -765,6 +805,9 @@ pub struct App {
     pub travel: f64,
     /// The colours of the cover, and the light around the edges.
     pub ambient: super::ambient::Ambient,
+    pub hear: Hear,
+    /// The focus timer, and what it did to the music.
+    rounds: focus::Rounds,
 }
 
 fn count(n: usize, one: &str) -> String {
@@ -870,7 +913,9 @@ impl App {
             music: Vec::new(),
             scanning: None,
             carry: None,
+            tube: Default::default(),
             clock: 0,
+            second: 0.0,
             cmds: Vec::new(),
             tastes: Default::default(),
             described: Default::default(),
@@ -921,7 +966,11 @@ impl App {
             sleep: None,
             borrowed: false,
             told: false,
+            karaoke_told: None,
+            karaoke_opened: false,
             over: false,
+            hear: Hear::default(),
+            rounds: Default::default(),
             set,
             library,
         };
@@ -942,6 +991,7 @@ impl App {
             Arc::make_mut(&mut c.list).from = crate::queue::SIMILAR.into();
         }
         self.queue.restore(s.added, context, s.now);
+        self.focus_restore(s.work);
         if let Some(t) = self.now().cloned() {
             // A song that was all but over starts again.
             self.at = if t.secs > 0 && s.at > t.secs as f64 - 5.0 { 0.0 } else { s.at.max(0.0) };
@@ -955,7 +1005,7 @@ impl App {
     }
 
     pub fn session(&self) -> Session {
-        Session { added: self.queue.added.clone(), context: self.queue.context.clone(), now: self.now().cloned(), at: self.at, shuffle: self.queue.shuffle, repeat: self.queue.repeat, looped: true }
+        self.focus_session()
     }
 
     pub fn now(&self) -> Option<&Track> {
@@ -1054,6 +1104,7 @@ impl App {
         match r {
             Row::Song(..) | Row::Shelf(_) if self.set.roomy => 2,
             Row::Sur(SurRow::Map) => MAP,
+            Row::Song(_, From::Tube(_)) | Row::Tube(tube::TubeRow::Video(_)) => 2,
             Row::Logo if self.lines(1) >= 16 => 4,
             _ => 1,
         }
@@ -1135,6 +1186,8 @@ impl App {
                 Mode::Describe => self.describe_rows(),
                 Mode::Broken => self.broken_rows(),
                 Mode::Best => self.best_rows(),
+                Mode::Hearing => self.hear_rows(),
+                Mode::Focus => self.focus_rows(),
             }),
         }
     }
@@ -1373,6 +1426,7 @@ impl App {
         let mut o = vec![Row::Eq(On), Row::Eq(Preset), Row::Blank];
         o.extend((0..10).map(|b| Row::Eq(Band(b))));
         o.push(Row::Blank);
+        o.extend([self.hear_line(), Row::Blank]);
         o.push(Row::Head("ADVANCED".into(), String::new()));
         o.extend([Preamp, Headroom, BandWidth, Width, Balance, Limiter].map(Row::Eq));
         o.push(Row::Blank);
@@ -1490,6 +1544,42 @@ impl App {
         self.say(if missing == 0 { format!("{} in {name}.", count(n, "song")) } else { format!("{} in {name}. {} could not be found.", count(n, "song"), count(missing, "song")) });
     }
 
+    /// Playlists from elsewhere. Those that came before get only what is new.
+    fn brought(&mut self, b: bring::Brought) {
+        let (missing, skipped, files, note) = (b.missing, b.skipped, b.files, b.note.clone());
+        let k = bring::keep(&mut self.own, b);
+        let (made, all) = (k.made.len(), k.made.len() + k.added.len());
+        let one = k.made.first().or(k.added.first().map(|a| &a.0)).copied();
+        let mut m = match (one.and_then(|id| self.own.get(id)), all) {
+            (Some(p), 1) => format!("{} in {}.", count(k.songs, if made == 1 { "song" } else { "new song" }), cut(&p.name, 40)),
+            (Some(_), _) => format!("{} in {}.", count(k.songs, "new song"), count(all, "playlist")),
+            _ if k.filled > 0 => format!("No new songs, but {} now known better.", if k.filled == 1 { "one is".into() } else { format!("{} are", k.filled) }),
+            _ => "Nothing new: all of these songs are here already, or you took them out.".into(),
+        };
+        if missing > 0 {
+            m += &format!(" {} could not be found.", count(missing, "song"));
+        }
+        if skipped > 0 {
+            m += &format!(" {} left out.", count(skipped, "item"));
+        }
+        if files > 0 {
+            m += &format!(" {} held no playlist.", count(files, "file"));
+        }
+        if !note.is_empty() {
+            m = format!("{m} {note}");
+        }
+        if all > 0 {
+            self.undo.push(Step::Brought(k.made, k.added));
+            self.own_changed();
+            if self.typing == Typing::No {
+                if let (Some(id), 1) = (one, all) { self.open_own(id) } else { self.show_page(Page::Playlists) }
+            }
+        } else if k.filled > 0 {
+            self.own_changed();
+        }
+        if note.is_empty() { self.say(m) } else { self.warn(m) }
+    }
+
     /// The playlist made here that is open.
     fn own_open(&self) -> Option<&Playlist> {
         match self.shelves.get(self.open)?.id {
@@ -1500,7 +1590,7 @@ impl App {
 
     /// Any open list as a playlist, so that lists of the services can be exported and carried over too.
     fn as_playlist(&self) -> Playlist {
-        self.own_open().cloned().unwrap_or_else(|| Playlist { id: 0, name: self.list.name.clone(), tracks: self.list.tracks.clone() })
+        self.own_open().cloned().unwrap_or_else(|| Playlist { id: 0, name: self.list.name.clone(), tracks: self.list.tracks.clone(), from: None })
     }
 
     fn manage_rows(&self) -> Vec<Row<'_>> {
@@ -1573,7 +1663,7 @@ impl App {
         } else {
             o.push(Row::Do(Job::SpotifyIn, "Sign in to Spotify".into(), None));
         }
-        o.extend([Row::Note(if matches!(self.accounts[0], Account::Busy) { "Finish in the browser page that opened. If it shows your account, just press Agree." } else { "Signing in needs Premium: Spotify plays its own sound in other programs only with that." }.into()), Row::Note("Without it, your Spotify songs play from YouTube: paste a link, or import your playlists from a file.".into()), Row::Blank, Row::Account(Some(Service::YouTube), "YouTube".into(), state(Service::YouTube))]);
+        o.extend([Row::Note(if matches!(self.accounts[0], Account::Busy) { "Finish in the browser page that opened. If it shows your account, just press Agree." } else { "Signing in needs Premium: Spotify plays its own sound in other programs only with that." }.into()), Row::Note("Without it, your Spotify songs play from YouTube. To bring a playlist here: open it in the Spotify app, press ctrl+A and ctrl+C there, then ctrl+V here.".into()), Row::Note("For all of them at once, drop a zip on this window: from exportify.app, or the \"Account data\" that Spotify sends you under Account, Privacy. That is also more exact: pasted links only tell the title, not the artist.".into()), Row::Blank, Row::Account(Some(Service::YouTube), "YouTube".into(), state(Service::YouTube))]);
         if let Account::Failed(e) = &self.accounts[1] {
             o.push(Row::Warn(e.clone()));
         }
@@ -1621,6 +1711,11 @@ impl App {
         (v, at)
     }
 
+    /// Lines that have to be seen of a selected row. Under a song in a roomy list is nothing but air.
+    fn tall(&self, r: &Row) -> usize {
+        if matches!(r, Row::Sur(SurRow::Map) | Row::Song(_, From::Tube(_)) | Row::Tube(_)) { self.height(r) } else { 1 }
+    }
+
     /// Move the selection to a row that can be selected, and the view to the selection.
     pub fn fix(&mut self, p: usize) {
         if p == 2 || (p == 1 && self.mode == Mode::Lyrics) {
@@ -1633,17 +1728,16 @@ impl App {
             let most = total.saturating_sub(v);
             let s = self.sel[p].min(rows.len().saturating_sub(1));
             let s = (s..rows.len()).chain((0..s).rev()).find(|&i| rows[i].can()).unwrap_or(0);
+            let s = if p == 1 { self.past_switch(&rows, s) } else { s };
             let mut off = self.off[p].min(most);
             if rows.get(s).is_some_and(Row::can) {
-                // The map has to be seen whole; for the others their first line is enough.
-                let tall = |r: &Row| if matches!(r, Row::Sur(SurRow::Map)) { self.height(r) } else { 1 };
                 let first = rows.iter().take(s).all(|r| !r.can());
                 if first && at[s] < v {
                     off = 0;
                 } else if at[s] < off {
                     off = at[s];
-                } else if at[s] + tall(&rows[s]) > off + v {
-                    off = (at[s] + tall(&rows[s])).saturating_sub(v).min(at[s]);
+                } else if at[s] + self.tall(&rows[s]) > off + v {
+                    off = (at[s] + self.tall(&rows[s])).saturating_sub(v).min(at[s]);
                 }
             }
             (s, off.min(most))
@@ -1681,6 +1775,7 @@ impl App {
                     self.leave(p);
                 }
                 self.sel[p] = to;
+                self.tube.switch |= p == 1 && to == 0;
                 self.fix(p);
                 if p == 1 {
                     self.try_out();
@@ -1700,7 +1795,7 @@ impl App {
             let (at, total) = self.offsets(&rows);
             let v = self.lines(p);
             let off = self.off[p].saturating_add_signed(d).min(total.saturating_sub(v));
-            let seen: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].can() && at[i] >= off && at[i] < off + v).collect();
+            let seen: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].can() && at[i] >= off && at[i] + self.tall(&rows[i]) <= off + v).collect();
             let s = self.sel[p];
             (off, if seen.is_empty() || seen.contains(&s) { s } else if s < seen[0] { seen[0] } else { seen[seen.len() - 1] })
         };
@@ -1721,7 +1816,7 @@ impl App {
         match r {
             Row::Song(t, From::Added(u)) => Same::Song(t.service, t.id.clone(), *u),
             // The same song can be in two lists of a page.
-            Row::Song(t, f) => Same::Song(t.service, t.id.clone(), match f { From::Recent(_) => 1, From::Most(_) => 2, From::Shelf(..) => 3, _ => 0 }),
+            Row::Song(t, f) => Same::Song(t.service, t.id.clone(), match f { From::Recent(_) => 1, From::Most(_) => 2, From::Shelf(..) => 3, From::Tube(_) => 4, _ => 0 }),
             Row::Do(j, ..) => Same::Job(*j),
             Row::Shelf(n) => Same::Shelf(self.shelves[*n].id.key()),
             Row::Fold(g) => Same::Fold(*g),
@@ -1767,7 +1862,7 @@ impl App {
             self.start_all = None;
         }
         self.whole = None;
-        self.pending = Some(Pending { track: track.clone(), pick, at, hold: false, since: self.t, auto });
+        self.pending = Some(Pending { track: track.clone(), pick, at, hold: auto && self.focus_holds(), since: self.t, auto });
         self.cmds.push(Cmd::Start(track, at));
     }
 
@@ -1846,6 +1941,9 @@ impl App {
         let stop = self.sleep.take_if(|s| *s == Sleep::AfterSong).is_some();
         if hold || stop || self.paused {
             (self.ended, self.paused, self.over) = (true, true, false);
+            if stop {
+                self.sleep_won();
+            }
             return false;
         }
         if self.queue.repeat == Repeat::Song {
@@ -1904,7 +2002,7 @@ impl App {
         }
         self.muted = false;
         self.set.volume = v;
-        self.cmds.push(Cmd::Volume(v));
+        self.send_volume();
         if was <= 100 && v > 100 {
             self.say("Louder than 100%. Loud songs may distort.");
         }
@@ -1943,16 +2041,20 @@ impl App {
                 self.say(format!("Took {} out again.", count(songs.len(), "song")));
             }
             Some(Step::Swap(h, done)) => self.swap_back(h, done),
-            Some(Step::Song(id, at, t)) => match self.own.all.iter_mut().find(|p| p.id == id) {
-                Some(p) => {
-                    if !p.tracks.contains(&t) {
-                        p.tracks.insert(at.min(p.tracks.len()), t);
-                    }
+            Some(Step::Brought(made, added)) => {
+                made.iter().for_each(|id| drop(self.own.remove(*id)));
+                added.iter().for_each(|(id, songs)| self.own.take_out(*id, songs));
+                self.own_changed();
+                self.say("What you brought in is out again.");
+            }
+            Some(Step::Song(id, at, t)) => {
+                if self.own.put_back(id, at, t) {
                     self.own_changed();
                     self.say("The song is back in the playlist.");
+                } else {
+                    self.say("The playlist this song was in is gone.");
                 }
-                None => self.say("The playlist this song was in is gone."),
-            },
+            }
             Some(Step::Queue) => match self.held(0, |a| a.queue.undo()) {
                 Undone::Nothing => self.say("There is nothing to undo."),
                 Undone::Done(m) => self.say(m),
@@ -2124,6 +2226,9 @@ impl App {
         if self.mode == Mode::AddTo {
             self.adding.clear();
         }
+        if self.mode == Mode::Lyrics {
+            self.karaoke_opened = false;
+        }
         self.untry();
         self.turn();
         self.typing = Typing::No;
@@ -2176,6 +2281,7 @@ impl App {
             self.show_page(self.page);
         } else if self.mode == Mode::Page(Page::Explore) && self.mood.is_some() {
             self.page_job(Job::AllExplore);
+        } else if self.tube_back() {
         } else if self.mode != Mode::Page(Page::Home) {
             self.show_page(Page::Home);
         }
@@ -2183,6 +2289,7 @@ impl App {
 
     /// Show a page, with the cursor where it was.
     pub fn show_page(&mut self, p: Page) {
+        self.tube.switch = false;
         self.close_all();
         self.mind();
         self.turn();
@@ -2196,7 +2303,9 @@ impl App {
         if matches!(p, Page::Home | Page::Explore) && self.explore.is_none() && !std::mem::replace(&mut self.exploring, true) {
             self.cmds.push(Cmd::Explore(None));
         }
-        if let Some(s) = p.service().filter(|s| self.homes[slot(*s)].is_none()) {
+        if p == Page::YouTube && self.set.tube.all {
+            self.tube_show();
+        } else if let Some(s) = p.service().filter(|s| self.homes[slot(*s)].is_none()) {
             self.ask_front(s);
         }
     }
@@ -2358,6 +2467,7 @@ impl App {
             Find,
             Open(usize, usize),
             Set(SetRow),
+            Tube(tube::TubeRow),
             /// A song that isn't being saved now, with its list when it should be tried again.
             Saved(Option<(Track, Option<String>)>),
         }
@@ -2373,6 +2483,7 @@ impl App {
             Some(Row::Find) => Do::Find,
             Some(Row::Open(s, i)) => Do::Open(*s, *i),
             Some(Row::Set(r)) => Do::Set(*r),
+            Some(Row::Tube(r)) => Do::Tube(*r),
             Some(Row::Save(i)) => Do::Saved(self.items.get(*i).filter(|i| !busy(&i.state)).map(|i| (i.track.clone(), matches!(i.state, save::State::Failed(_) | save::State::Stopped).then(|| i.list.clone())))),
             _ => return,
         };
@@ -2384,6 +2495,7 @@ impl App {
                     From::Added(u) => self.queue.pick_added(u),
                     From::Upcoming(i) => self.queue.pick_upcoming(i),
                     From::Return => self.queue.next(&|_| false),
+                    From::Tube(i) => self.tube_pick(&t, i),
                     From::Recent(_) | From::Most(_) | From::Shelf(..) | From::Described(_) => self.page_list(f).and_then(|(l, i)| self.queue.pick_in_list(&l, i)),
                 };
                 if let Some(pick) = pick {
@@ -2423,6 +2535,7 @@ impl App {
             Do::Find => self.open_search(),
             Do::Open(s, i) => self.open_guest(s, i),
             Do::Set(r) => self.set_change(r, 1),
+            Do::Tube(r) => self.tube_enter(r),
             Do::Saved(Some((t, Some(list)))) => self.save_songs(vec![t], &list),
             Do::Saved(Some((t, None))) => {
                 let pick = self.queue.pick_single(&t);
@@ -2563,6 +2676,7 @@ impl App {
                 }
             }
             Ask::Folder | Ask::SaveDir | Ask::SaveName => self.page_answer(a, text),
+            Ask::Tube => self.tube_search(text),
             Ask::ClientId(s) => match link::check(s, &text) {
                 Err(e) => self.warn(e),
                 Ok(()) if s == Service::YouTube => {
@@ -2703,6 +2817,7 @@ impl App {
             }
             Job::YouTubeIn => {
                 self.accounts[1] = Account::Busy;
+                self.tube_forget();
                 self.cmds.push(Cmd::SignIn(Service::YouTube, None));
                 self.say("A browser window is opening. Sign in there, then close that window.");
             }
@@ -2713,6 +2828,11 @@ impl App {
                 self.accounts[1] = Account::Out;
                 self.set.youtube = None;
                 self.shelve(Service::YouTube, Vec::new());
+                self.tube_forget();
+                // The accounts lie over the page that was open, and it waits for its songs again.
+                if self.page == Page::YouTube && !self.set.tube.all {
+                    self.ask_front(Service::YouTube);
+                }
                 self.cmds.extend([Cmd::SignOut(Service::YouTube), Cmd::Save]);
                 self.say("YouTube account disconnected. Search and playing still work.");
             }
@@ -2721,6 +2841,7 @@ impl App {
                 self.cmds.push(Cmd::Save);
                 (0..3).for_each(|p| self.fix(p));
             }
+            Job::Hearing(j) => self.hear_job(j),
             j => self.page_job(j),
         }
         self.fix(1);
@@ -2728,6 +2849,7 @@ impl App {
 
     fn youtube_in(&mut self, l: Login) {
         self.accounts[1] = Account::Busy;
+        self.tube_forget();
         self.cmds.push(Cmd::SignIn(Service::YouTube, Some(l)));
         self.say("Reading your YouTube login...");
     }
@@ -2783,6 +2905,9 @@ impl App {
 
     /// Text that arrived all at once. It never runs commands: outside the search box it becomes a search.
     pub fn paste(&mut self, s: &str) {
+        if self.end_test() {
+            return;
+        }
         self.hush();
         // A file dropped on the window arrives as its path.
         if let Some(v) = pages::paths(s).filter(|_| !matches!(self.typing, Typing::Line(_)) && !self.small()) {
@@ -2791,6 +2916,20 @@ impl App {
         }
         if pages::has_path(s) && !matches!(self.typing, Typing::Line(_)) {
             return self.warn("That couldn't be opened. Drop files from a drive of this PC, or fewer at once.");
+        }
+        if let Some(l) = bring::links(s).filter(|_| !matches!(self.typing, Typing::Line(_)) && !self.small()) {
+            let (l, left) = l;
+            if l.len() < 2 {
+                let Some(u) = l.first() else { return self.say("Paste the songs of a playlist, or one link at a time.") };
+                return self.paste(&format!("https://open.spotify.com/track/{}", u.rsplit(':').next().unwrap_or("")));
+            }
+            if self.work.is_some() {
+                return self.say("Another playlist is still being worked on. Press O to stop it.");
+            }
+            let songs = bring::pasted(l, self.own.all.iter().flat_map(|p| &p.tracks).chain(&self.library.saved));
+            self.close_all();
+            self.work = Some(format!("Bringing in {}...", count(songs.len(), "song")));
+            return self.cmds.push(Cmd::Links(songs, left));
         }
         let s: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(400).collect();
         let s = s.trim();
@@ -2845,7 +2984,7 @@ impl App {
     }
 
     fn page(&mut self, p: usize, down: bool) {
-        let per = if self.set.roomy && self.rows(p).iter().any(|r| matches!(r, Row::Song(..))) { 2 } else { 1 };
+        let per = self.rows(p).iter().filter(|r| matches!(r, Row::Song(..))).map(|r| self.height(r)).max().unwrap_or(1);
         let n = (self.lines(p) / per).saturating_sub(1).max(1) as isize;
         self.step(p, if down { n } else { -n });
     }
@@ -2867,6 +3006,7 @@ impl App {
 
     /// A media key works whatever is on screen, even while typing.
     pub fn media_key(&mut self, c: char) {
+        self.end_test();
         match c {
             'n' => {
                 self.misses = 0;
@@ -2878,9 +3018,11 @@ impl App {
 
     /// Play or pause for certain, also for a song that is still getting ready.
     pub fn set_playing(&mut self, on: bool) {
+        self.end_test();
         if !on {
             // Similar songs that are still looked for don't start the music again.
             self.more = false;
+            self.focus_stopped();
         }
         if let Some(p) = &mut self.pending {
             p.hold = !on;
@@ -2900,10 +3042,14 @@ impl App {
     }
 
     pub fn jump(&mut self, at: f64) {
+        self.end_test();
         self.seek(at);
     }
 
     pub fn key(&mut self, k: Key) {
+        if self.hear_key(k) {
+            return;
+        }
         if k == Key::Ctrl('c') {
             self.quit = true;
             return;
@@ -2920,7 +3066,7 @@ impl App {
             return;
         }
         // The second enter of two, on a row that wasn't there for the first. What the first one did stays told.
-        if k == Key::Enter && self.focus == 1 && self.settling() {
+        if k == Key::Enter && (self.focus == 1 && self.settling() || self.focus_twice()) {
             return;
         }
         let asked = self.ask == Some(k);
@@ -2954,6 +3100,12 @@ impl App {
         if let (1, Key::Left | Key::Right | Key::Char('h' | 'l')) = (p, k) {
             if let Some(&Row::Set(r)) = self.rows(1).get(self.sel[1]).filter(|r| matches!(r, Row::Set(s) if App::steps(*s))) {
                 return self.set_change(r, if matches!(k, Key::Left | Key::Char('h')) { -1 } else { 1 });
+            }
+        }
+        if let (1, Key::Left | Key::Right | Key::Char('h' | 'l'), Some(Row::Tube(tube::TubeRow::Switch))) = (p, k, self.rows(1).get(self.sel[1])) {
+            let all = matches!(k, Key::Right | Key::Char('l'));
+            if all != self.set.tube.all {
+                return self.tube_switch(all);
             }
         }
         let eq_row = || match self.rows(1).get(self.sel[1]) {
@@ -3006,6 +3158,7 @@ impl App {
                 self.advance_song(false);
             }
             Key::Char('p') => self.previous(),
+            Key::Char('/') if self.tube_open() => self.ask(Ask::Tube),
             Key::Char('/') => self.open_search(),
             Key::Char('w') => self.find_playing(),
             Key::Char('t') => self.overlay(Mode::Themes),
@@ -3037,8 +3190,10 @@ impl App {
             Key::Char('i') => self.overlay(Mode::Accounts),
             Key::Char('E') => self.overlay(Mode::Equalizer),
             Key::Char('S') => self.overlay(Mode::Surround),
+            Key::Char('y') => self.karaoke(),
             Key::Char('O') => self.overlay(Mode::Manage),
             Key::Char('B') => self.find_best(),
+            Key::Char('N') => self.overlay(Mode::Focus),
             Key::Char('o') => match self.song() {
                 Some((t, _)) => {
                     self.adding = vec![t];
@@ -3103,7 +3258,7 @@ impl App {
             Key::Char('=') => self.volume(self.set.volume as i32 + 5),
             Key::Char('m') => {
                 self.muted = !self.muted;
-                self.cmds.push(Cmd::Volume(if self.muted { 0 } else { self.set.volume }));
+                self.send_volume();
                 let m = if self.muted { "Muted. Press m for sound.".into() } else { format!("Volume {}%.", self.set.volume) };
                 self.say(m);
             }
@@ -3168,8 +3323,23 @@ impl App {
             }
             Key::Char('q') => {
                 let saving = self.items.iter().filter(|i| busy(&i.state)).count();
-                if asked || (self.paused && saving == 0) {
+                let work = self.work.as_deref().map(|w| match w.split(' ').next() {
+                    Some("Saving") => "",
+                    Some("Checking") => "check",
+                    Some("Reading" | "Bringing") => "import",
+                    _ if w.starts_with("Looking up") => "import",
+                    _ if w.starts_with("Looking for") => "check",
+                    _ => "search",
+                });
+                if asked || (self.paused && saving == 0 && work.is_none()) {
                     self.quit = true;
+                } else if let Some(w) = work {
+                    self.say(match w {
+                        _ if saving > 0 => "Songs are still being saved, and other work runs. Press q again to quit.".into(),
+                        "" => "Only part is saved so far. It can be started again. Press q again to quit.".into(),
+                        w => format!("The running {w} is lost, but can start again. Press q again to quit."),
+                    });
+                    self.ask = Some(k);
                 } else if saving > 0 {
                     self.say(format!("{} still being saved. Press q again to quit anyway.", if saving == 1 { "A song is".into() } else { format!("{saving} songs are") }));
                     self.ask = Some(k);
@@ -3210,6 +3380,9 @@ impl App {
 
     /// A click on something: what, and how far along it from 0 to 1.
     pub fn click(&mut self, act: Act, along: f32) {
+        if self.hear_click(act) {
+            return;
+        }
         if matches!(act, Act::Pick(1, _) | Act::Start(1, _) | Act::Button(1, _)) && self.settling() {
             return;
         }
@@ -3297,6 +3470,9 @@ impl App {
         if let Some(&Row::Set(r)) = self.rows(1).get(i) {
             return self.set_change(r, d);
         }
+        if let Some(Row::Tube(tube::TubeRow::Switch)) = self.rows(1).get(i) {
+            return self.tube_switch(d > 0);
+        }
         if let Some(&Row::Eq(r)) = self.rows(1).get(i) {
             self.eq_change(r, d, to);
         }
@@ -3304,6 +3480,9 @@ impl App {
 
     /// The wheel: volume over the player, otherwise the pane under the pointer.
     pub fn wheel(&mut self, x: usize, y: usize, down: bool) {
+        if self.end_test() {
+            return;
+        }
         if self.small() {
             return;
         }
@@ -3386,11 +3565,13 @@ impl App {
                 let title = cut(&t.title, 30);
                 if let Some(l) = self.whole.take().filter(|_| gone && self.misses < 4) {
                     self.play_all(l);
+                    self.still_held(p.hold);
                     return self.warn(format!("Skipped {title}. {why}"));
                 }
                 // Carry on past a broken song, but not for ever.
                 if p.auto && gone && self.misses < 4 {
                     self.advance_song(true);
+                    self.still_held(p.hold);
                     return self.warn(format!("Skipped {title}. {why}"));
                 }
                 // While songs fade into each other the one before still plays, and ends by itself.
@@ -3413,13 +3594,18 @@ impl App {
                     self.over = true;
                     return;
                 }
+                // The end of a song that was put away in the same moment.
+                if !self.loaded {
+                    return;
+                }
                 if self.sleep == Some(Sleep::AfterSong) {
                     self.sleep = None;
                     self.ended = true;
                     self.paused = true;
                     // With a skipped ending the sound isn't over yet.
                     self.cmds.push(Cmd::Pause(true));
-                    return self.say("Stopped after this song, as you asked.");
+                    self.say("Stopped after this song, as you asked.");
+                    return self.sleep_won();
                 }
                 if self.queue.repeat == Repeat::Song {
                     self.at = 0.0;
@@ -3534,7 +3720,10 @@ impl App {
                 if was != matches!(self.accounts[slot(s)], Account::In(_)) && s != Service::Local {
                     self.homes[slot(s)] = None;
                     self.homing[slot(s)] = false;
-                    if matches!(self.mode, Mode::Page(p) if p.service() == Some(s)) {
+                    if s == Service::YouTube {
+                        self.tube_account();
+                    }
+                    if matches!(self.mode, Mode::Page(p) if p.service() == Some(s)) && !self.tube_open() {
                         self.ask_front(s);
                     }
                 }
@@ -3552,6 +3741,7 @@ impl App {
                 self.work = None;
                 self.make(&name, &tracks, missing);
             }
+            Event::Brought(b) => self.brought(b),
             Event::Repaired(n, b) => self.broken_news(n, b),
             Event::Best(t, r) => self.best_news(t, r),
             Event::LinkEnded(s) => {
@@ -3605,12 +3795,16 @@ impl App {
             || (0..3).any(|p| (self.glide[p] - self.off[p] as f32).abs() > 0.4)
             || (!self.msg.is_empty() && (soon(self.msg_at, 250.0) || (!self.bad && !soon(self.msg_at, NOTE_MS - 350.0))))
             || (self.at - self.shown).abs() > 0.4
+            || self.focus_fades()
     }
 
     /// Frames a second this moment needs. 0 means the clock is enough.
     pub fn rate(&self) -> u32 {
         if self.small() {
             return 0;
+        }
+        if self.testing() {
+            return 30;
         }
         if self.set.effects == "off" {
             return if self.waiting() { 4 } else { 0 };
@@ -3694,6 +3888,7 @@ impl App {
     /// Time passes. `want` is how loud each band is now.
     pub fn advance(&mut self, ms: f64, want: &[f32; BANDS]) {
         self.t += ms;
+        self.hear_tick(ms);
         let (still, seen) = (self.set.effects == "off", self.stage_seen());
         let (part, tempo) = (ms.min(400.0), self.tempo());
         if !still && seen {
@@ -3746,8 +3941,10 @@ impl App {
                     self.set_playing(false);
                     self.say("The sleep timer stopped the music.");
                 }
+                self.sleep_won();
             }
         }
+        self.focus_tick();
         if let Some(a) = self.asked {
             let (text, link) = (self.text.trim().to_string(), self.is_link());
             let ask = !text.is_empty() && (!link || self.link_song().is_some());
@@ -3818,7 +4015,7 @@ impl App {
             Some(Lyrics::Timed(v)) if self.sounding() => v.iter().find(|l| l.at as f64 > self.at).map_or(1000.0, |l| (l.at as f64 - self.at) * 1000.0 + 5.0),
             _ => 1000.0,
         };
-        note.min(ask).min(line).min(if rest > 0.0 { rest } else { 1000.0 }).clamp(10.0, 1000.0)
+        note.min(self.focus_due()).min(ask).min(line).min(if rest > 0.0 { rest } else { 1000.0 }).clamp(10.0, 1000.0)
     }
 
     pub fn colours(&self) -> super::theme::Theme {
@@ -3842,12 +4039,13 @@ impl App {
 const HELP_A: &[(&str, &str)] = &[
     ("FIND", ""),
     ("/  ctrl+E", "search everything"),
-    ("ctrl+V", "paste a song or playlist link"),
+    ("ctrl+V", "paste a link, or many Spotify songs"),
     ("enter", "play the selected song"),
     ("w", "go to the playing song"),
     ("1  2  3", "queue, browse, lyrics"),
     ("[  ]  H", "page before, next page, Home"),
     ("R", "refresh this page"),
+    ("left, right", "music or all of YouTube, at the top of its page"),
     ("W", "describe what you want to hear"),
     ("{  }", "fold the left or right side"),
     ("tab, arrows", "move between panes and rows"),
@@ -3860,8 +4058,11 @@ const HELP_A: &[(&str, &str)] = &[
     (",  .", "back or forward 10 seconds"),
     ("-  =  m", "volume (up to 200%), mute"),
     ("E  S", "equalizer, surround sound"),
+    ("y", "karaoke: turn the singer down"),
     ("T", "stop after this song, or a sleep timer"),
     ("s  r", "shuffle, repeat"),
+    ("in E", "hearing profile, for each ear"),
+    ("N", "focus: work and breaks in turns"),
 ];
 const HELP_B: &[(&str, &str)] = &[
     ("QUEUE", ""),

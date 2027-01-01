@@ -45,7 +45,7 @@ impl App {
             Page::Home => self.home_rows(),
             Page::Playlists => self.library_rows(),
             Page::Explore => self.explore_rows(),
-            Page::YouTube => self.service_rows(Service::YouTube),
+            Page::YouTube => self.youtube_rows(),
             Page::Spotify => self.service_rows(Service::Spotify),
             Page::Pc => self.pc_rows(),
             Page::Played => self.played_rows(),
@@ -59,6 +59,9 @@ impl App {
     }
 
     fn can_renew(&self, p: Page) -> bool {
+        if p == Page::YouTube && self.set.tube.all {
+            return self.tube_can_renew();
+        }
         matches!(p, Page::Home | Page::Explore | Page::YouTube | Page::Pc) || (p == Page::Spotify && self.spotify_in())
     }
 
@@ -66,6 +69,7 @@ impl App {
         match p {
             Page::Home => self.exploring,
             Page::Explore => if let Some((_, v)) = &self.mood { v.is_none() } else { self.exploring },
+            Page::YouTube if self.set.tube.all => self.tube_waits(),
             _ => p.service().is_some_and(|s| self.homing[slot(s)]),
         }
     }
@@ -86,12 +90,13 @@ impl App {
                 self.exploring = true;
                 self.cmds.push(Cmd::Explore(None));
             }
+            Page::YouTube if self.set.tube.all => self.tube_job(tube::TubeJob::Again),
             _ => _ = p.service().map(|s| self.ask_front(s)),
         }
     }
 
     /// A service's own home page.
-    fn service_rows(&self, s: Service) -> Vec<Row<'_>> {
+    pub(super) fn service_rows(&self, s: Service) -> Vec<Row<'_>> {
         let head = |t: &str| Row::Head(t.into(), String::new());
         let on = matches!(self.accounts[slot(s)], Account::In(_));
         let mut o = Vec::new();
@@ -99,7 +104,7 @@ impl App {
             o.push(head(if s == Service::YouTube { "YOUTUBE" } else { "SPOTIFY" }));
             o.push(Row::Do(Job::Press('i'), if s == Service::YouTube { "Sign in for your own mixes and suggestions" } else { "Connect Spotify (needs Premium)" }.into(), Some(s)));
             if s == Service::Spotify {
-                o.push(Row::Note("Then your liked songs, mixes and playlists are here. Without it, Spotify links play from YouTube.".into()));
+                o.push(Row::Note("Then your liked songs, mixes and playlists are here. Without it, paste the songs of a playlist here (ctrl+V): they play from YouTube.".into()));
             }
             o.push(Row::Blank);
         }
@@ -265,7 +270,8 @@ impl App {
         let press = |c, t: &str| Row::Do(Job::Press(c), t.into(), None);
         let mut o = vec![head("PLAYING")];
         o.extend([Fade, Switch, Endless, Skip, Lyrics].map(Row::Set));
-        o.extend([press('E', "Equalizer"), press('S', "Surround sound"), Row::Blank, head("DOWNLOADS")]);
+        o.push(press('N', "Focus: work and breaks in turns"));
+        o.extend([press('E', "Equalizer"), press('S', "Surround sound"), press('y', if self.set.karaoke.on { "Turn karaoke off" } else { "Karaoke" }), Row::Set(Singer), Row::Blank, head("DOWNLOADS")]);
         o.extend([Dir, Name, Folders, AtOnce, Exists, PlaySaved, Tags, Cover, Words].map(Row::Set));
         o.extend([Row::Blank, head("LOOK")]);
         o.extend([Density, Effects, Turns, Ambient].map(Row::Set));
@@ -283,6 +289,7 @@ impl App {
             SetRow::Endless => ("Never stop", on(s.endless), "similar songs follow, unless the list repeats"),
             SetRow::Skip => ("Skip talking", on(s.skip), "leaves out intros and talking in music videos"),
             SetRow::Lyrics => ("Lyrics", on(s.lyrics), "looked up on lrclib.net by title and artist"),
+            SetRow::Singer => ("Singer down", format!("{}%", s.karaoke.strength.min(100)), "how much of the voice karaoke takes away"),
             SetRow::Dir => ("Folder", d.dir.as_ref().map_or("Music\\TermiPlay".into(), |p| p.display().to_string()), ""),
             SetRow::Name => ("File name", d.name.clone(), ""),
             SetRow::Folders => ("Sort into", match d.folders { Folders::None => "one folder", Folders::Artist => "artists", Folders::Playlist => "playlists" }.into(), "a folder for each artist or playlist"),
@@ -294,6 +301,7 @@ impl App {
             SetRow::Words => ("Lyrics file", on(d.lyrics), "lyrics beside the song, as .lrc"),
             SetRow::Density => ("Song rows", if s.roomy { "roomy" } else { "compact" }.into(), ""),
             SetRow::Effects => ("Effects", s.effects.clone(), "full, calm or off"),
+            SetRow::Focus(l) => s.focus.line(l),
             SetRow::Turns => ("New visualizer", match s.visualizer_turns.as_str() { "song" => "every song", "time" => "every 30 s", _ => "never" }.into(), "changes by itself"),
             SetRow::Ambient => ("Ambient light", self.ambient_set().into(), "the cover's colours around the edges: off, soft or full"),
             SetRow::Listen => ("Listen ahead", on(s.listen == Some(true)), "listen to the music on this PC in the background, to find songs by a description"),
@@ -324,6 +332,10 @@ impl App {
                 self.lyrics = None;
                 self.cmds.extend(now.map(Cmd::Lyrics));
             }
+            SetRow::Singer => {
+                s.karaoke.strength = (s.karaoke.strength.min(100) as i32 + v * 10).clamp(0, 100) as u16;
+                self.cmds.push(Cmd::Karaoke);
+            }
             SetRow::Folders => s.saving.folders = turn([Folders::None, Folders::Artist, Folders::Playlist], s.saving.folders, v),
             SetRow::Exists => s.saving.exists = turn([Exists::Skip, Exists::Replace, Exists::Both], s.saving.exists, v),
             SetRow::PlaySaved => s.saving.play_saved = !s.saving.play_saved,
@@ -332,6 +344,7 @@ impl App {
             SetRow::Words => s.saving.lyrics = !s.saving.lyrics,
             SetRow::Density => return self.job(Job::Density),
             SetRow::Effects => return self.next_effects(),
+            SetRow::Focus(l) => s.focus.change(l, d),
             SetRow::Turns => s.visualizer_turns = turn(["never", "song", "time"], match s.visualizer_turns.as_str() { "song" => "song", "time" => "time", _ => "never" }, v).into(),
             SetRow::Ambient => return self.next_ambient(d),
             SetRow::Listen => {
@@ -354,6 +367,45 @@ impl App {
         self.cmds.push(Cmd::Save);
         let (name, value, _) = self.setting(r);
         self.say(format!("{name}: {value}."));
+    }
+
+    // ---- karaoke ----
+
+    /// Turn the singer down, with the words in the middle; or bring the singer back.
+    pub(super) fn karaoke(&mut self) {
+        let on = !self.set.karaoke.on;
+        self.set.karaoke.on = on;
+        self.cmds.push(Cmd::Karaoke);
+        let opened = std::mem::take(&mut self.karaoke_opened);
+        if !on {
+            if opened && self.mode == Mode::Lyrics {
+                self.close_overlay();
+            }
+            return self.say("Karaoke is off.");
+        }
+        self.karaoke_told = None;
+        let none = matches!(self.lyrics, Some(Lyrics::None | Lyrics::Instrumental)) || !self.set.lyrics;
+        if !none && self.mode != Mode::Lyrics {
+            self.overlay(Mode::Lyrics);
+            self.karaoke_opened = true;
+        }
+        self.say(match (self.set.karaoke.strength, none) {
+            (0, _) => "Karaoke is on, but takes nothing away: \"Singer down\" in Settings is at 0%.",
+            (_, true) => "Karaoke is on, without words. It works best with a voice in the middle.",
+            _ => "Karaoke is on. It works best with songs whose voice is in the middle.",
+        });
+    }
+
+    /// Once for each song, when karaoke can't do much for it.
+    pub fn karaoke_found(&mut self, f: crate::karaoke::Found) {
+        if !self.set.karaoke.on || self.pending.is_some() {
+            return;
+        }
+        let (Some(m), Some(id)) = (f.say(), self.now().map(|t| t.id.clone())) else { return };
+        if self.karaoke_told.as_ref() != Some(&id) {
+            self.karaoke_told = Some(id);
+            self.say(m);
+        }
     }
 
     // ---- lyrics ----
@@ -606,6 +658,7 @@ impl App {
     pub(super) fn page_job(&mut self, j: Job) {
         match j {
             Job::Go(p) => self.show_page(p),
+            Job::Tube(j) => self.tube_job(j),
             Job::Press(c) => self.key(Key::Char(c)),
             Job::Mood(i) => {
                 if let Some(key) = self.moods.get(i).map(|m| m.key.clone()) {
@@ -682,6 +735,7 @@ impl App {
                 self.say("Stopped saving.");
             }
             Job::ClearDone => self.items.retain(|i| busy(&i.state)),
+            Job::Focus(j) => self.focus_job(j),
             Job::Described(w) => self.described_job(w),
             _ => {}
         }
@@ -725,6 +779,10 @@ impl App {
         let Some(explore::Item::List { id, name, .. }) = self.front().get(s).and_then(|f| f.items.get(i)) else { return };
         let of = if id.starts_with("spotify:") { Service::Spotify } else { Service::YouTube };
         let (id, name) = (if of == Service::Spotify { ListId::Spotify(id.clone()) } else { ListId::YouTube(id.clone()) }, name.clone());
+        self.open_guest_list(of, id, name);
+    }
+
+    pub(super) fn open_guest_list(&mut self, of: Service, id: ListId, name: String) {
         let at = self.shelves.iter().position(|f| f.id == id).unwrap_or_else(|| {
             self.shelves.push(Shelf { id, name, service: Some(of), guest: true });
             self.shelves.len() - 1
@@ -739,6 +797,7 @@ impl App {
         match f {
             From::Recent(i) => Some((list("recent", "Recently played", self.recent.clone()), i)),
             From::Most(i) => Some((list("most", "Most played", self.most.clone()), i)),
+            From::Tube(i) => self.tube_list(i),
             From::Shelf(s, i) => {
                 let shelf = self.front().get(s)?;
                 let songs = |n: usize| shelf.items[..n].iter().filter_map(|x| if let explore::Item::Song(t) = x { Some(t.clone()) } else { None });
@@ -905,6 +964,7 @@ impl App {
                 }
             }
             Event::Moods(v) => self.held(1, |a| a.moods = v),
+            Event::Tube(n, r) => self.tube_news(n, r),
             // Answers about a song that is no longer playing come too late.
             Event::Lyrics(t, r) => {
                 if let Ok(l) = &r {
@@ -914,6 +974,10 @@ impl App {
                     self.no_answer = r.is_err();
                     self.lyrics = Some(r.unwrap_or(Lyrics::None));
                     self.lit_was = None;
+                    if self.karaoke_opened && self.mode == Mode::Lyrics && matches!(self.lyrics, Some(Lyrics::None | Lyrics::Instrumental)) {
+                        self.close_overlay();
+                        self.say("There are no words for this song. Karaoke stays on.");
+                    }
                 }
             }
             Event::Parts(t, v) => {

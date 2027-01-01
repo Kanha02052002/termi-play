@@ -56,6 +56,18 @@ pub struct Pick {
     how: How,
 }
 
+impl Pick {
+    /// The list that was chosen with this song.
+    pub fn list(&self) -> Option<&Arc<List>> {
+        if let How::List(l, _) = &self.how { Some(l) } else { None }
+    }
+
+    /// The added song this is.
+    pub fn uid(&self) -> Option<u64> {
+        if let How::Added(u) = self.how { Some(u) } else { None }
+    }
+}
+
 #[derive(Clone)]
 struct Before {
     added: Vec<Entry>,
@@ -330,6 +342,32 @@ impl Queue {
             self.remember(Undo::Clear(was));
         }
         n
+    }
+
+    /// The same for a song that is about to start: it starts alone.
+    pub fn forget_pick(&self, pick: &mut Pick, from: &str) {
+        // Going back or forward names no song, only the last one there, and that may be another one now.
+        let gone = match &pick.how {
+            How::List(l, _) => l.from == from,
+            How::Back => self.history.last().is_none_or(|p| p.track != pick.track),
+            How::Forward => self.forward.last().is_none_or(|p| p.track != pick.track),
+            _ => false,
+        };
+        if gone {
+            pick.how = How::Single;
+        }
+    }
+
+    /// Let go of every list from there. The playing song and those added one by one stay.
+    pub fn forget(&mut self, from: &str) {
+        let of = |p: &Played| p.context.as_ref().is_some_and(|c| c.0.from == from);
+        if let Some(p) = self.now.as_mut().filter(|p| of(p)) {
+            p.context = None;
+        }
+        self.context.take_if(|c| c.list.from == from);
+        self.history.retain(|p| !of(p));
+        self.forward.retain(|p| !of(p));
+        self.undo.retain(|u| !matches!(u, Undo::Jump(b) if b.context.as_ref().is_some_and(|c| c.list.from == from) || b.now.iter().chain(&b.history).chain(&b.forward).any(of)));
     }
 
     pub fn restore(&mut self, added: Vec<Entry>, context: Option<Context>, now: Option<Track>) {

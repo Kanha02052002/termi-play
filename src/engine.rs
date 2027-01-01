@@ -65,7 +65,7 @@ pub static HELPER: Mutex<()> = Mutex::new(());
 
 /// The song itself is the trouble, so the queue goes on to the next one.
 fn hopeless(e: &str) -> bool {
-    ["private", "no longer", "isn't available in your country", "no audio", "sign-in for this song"].iter().any(|s| e.contains(s))
+    ["private", "no longer", "isn't available in your country", "no audio", "sign-in for this song", "paying members", "isn't out yet"].iter().any(|s| e.contains(s))
 }
 
 /// The same song on YouTube. Spotify plays only Premium accounts in other programs, so without one its songs come from there.
@@ -135,6 +135,11 @@ impl Engine {
     pub fn set_surround(&mut self, s: &Surround) {
         self.around = s.clone();
         self.out.set_surround(s);
+    }
+
+    /// Get the speakers ready for the tones of the hearing test.
+    pub fn test(&mut self) -> Result<(), String> {
+        self.out.open(&self.eq, &self.around)
     }
 
     /// Play this song as soon as it is ready. The playing song carries on until then.
@@ -223,6 +228,14 @@ impl Engine {
         for p in [self.last.take(), self.now.take().map(|n| n.1)].into_iter().flatten() {
             self.end(p);
         }
+    }
+
+    /// Nothing plays or gets ready any more, and nothing of it is heard later.
+    pub fn stop(&mut self) {
+        self.cancel();
+        self.fade = 0.0;
+        self.quiet();
+        self.turn = self.out.start(0.0);
     }
 
     fn end(&self, p: Player) {
@@ -316,7 +329,7 @@ impl Engine {
             self.end(p);
         }
         let Some((t, p)) = &self.now else { return };
-        self.turn = self.out.start(at);
+        self.turn = self.out.jump(at);
         self.out.moods().jump(self.turn, at);
         self.out.energy().jump(self.turn, at);
         self.told = false;
@@ -375,7 +388,11 @@ impl Engine {
         }
         // Follow a change of headphones or speakers.
         let wait = if self.out.broken() { 300 } else { 2000 };
-        if self.now.is_some() && self.checked.elapsed() > Duration::from_millis(wait) {
+        let desk = self.out.desk();
+        if self.out.broken() {
+            desk.lose();
+        }
+        if (self.now.is_some() || desk.on()) && self.checked.elapsed() > Duration::from_millis(wait) {
             self.checked = Instant::now();
             if self.asked.is_none() {
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -386,6 +403,9 @@ impl Engine {
         match self.asked.as_ref().map(|a| a.try_recv()) {
             Some(Ok(id)) => {
                 self.asked = None;
+                if self.out.elsewhere(id.as_ref()) {
+                    desk.lose();
+                }
                 if self.now.is_some() && self.out.elsewhere(id.as_ref()) {
                     let _ = self.out.open(&self.eq, &self.around);
                 }
@@ -425,8 +445,32 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_leaves_nothing_that_plays_or_gets_ready() {
+        let t = |id: &str| Track { service: Service::YouTube, id: id.into(), title: id.into(), artist: "".into(), secs: 9, cover: None };
+        let (tx, _rx) = channel();
+        let mut e = Engine::new(tx, Equalizer::default(), Surround::default(), 100);
+        let (jumps, ends) = channel();
+        let flags: Vec<Arc<AtomicBool>> = (0..3).map(|_| Arc::default()).collect();
+        e.turn = e.out.start(5.0);
+        let (feed, turn) = (e.out.feed(), e.turn);
+        assert!(feed.push(turn, &[0.5; 2000]));
+        e.now = Some((t("a"), Player::YouTube(jumps, flags[0].clone())));
+        e.last = Some(Player::YouTube(channel().0, flags[1].clone()));
+        e.job = Some(Job { track: t("b"), number: 1, stop: flags[2].clone() });
+        (e.wanted, e.fade) = (Some((t("b"), 0.0)), 2.0);
+        e.stop();
+        assert!(!e.playing() && flags.iter().all(|f| f.load(Relaxed)), "every thread is told");
+        assert!(ends.recv().is_err() && !feed.current(turn) && !feed.push(turn, &[0.5; 2]));
+        assert!(e.out.starved() && e.fade == 0.0);
+        // No end is reported, and an answer that comes later starts nothing.
+        e.watch();
+        e.opened(1, Err(("late".into(), false)));
+        assert!(e.news.is_empty());
+    }
+
+    #[test]
     fn the_queue_passes_songs_that_cannot_play_but_waits_for_the_connection() {
-        for e in ["Private video", "Video unavailable", "Please sign in. This helps protect our community.", "Sign in to confirm your age", "not available in your country"] {
+        for e in ["Private video", "Video unavailable", "Please sign in. This helps protect our community.", "Sign in to confirm your age", "not available in your country", "Join this channel to get access to members-only content like this video, and other exclusive perks.", "This live event will begin in 3 hours.", "Premieres in 5 hours"] {
             assert!(hopeless(&youtube::explain(e)), "{e}");
         }
         for e in ["getaddrinfo failed", "timed out", "Sign in to confirm you're not a bot", "HTTP Error 503: Service Unavailable", "something new"] {

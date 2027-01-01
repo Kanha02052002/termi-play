@@ -170,7 +170,7 @@ mod tests {
 
     fn app() -> App {
         let saved = (0..30).map(|i| Track { service: if i % 2 == 0 { Service::Spotify } else { Service::YouTube }, id: format!("s{i}").into(), title: format!("Song {i}").into(), artist: if i < 10 { "Nirvana" } else { "Somebody" }.into(), secs: 200, cover: None }).collect();
-        App::new(Settings::default(), Library { saved, playlists: Vec::new() }, 7)
+        App::new(Settings::default(), Library { saved, playlists: Vec::new(), ..Library::default() }, 7)
     }
 
     fn answer(a: &mut App) {

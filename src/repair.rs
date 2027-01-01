@@ -540,7 +540,7 @@ mod tests {
         verdict(r, || missing)
     }
     fn list(n: usize) -> Playlist {
-        Playlist { id: 7, name: "Mine".into(), tracks: (0..n).map(|i| yt(&format!("song{i}"), &format!("Title {i}"), 200)).collect() }
+        Playlist { id: 7, name: "Mine".into(), tracks: (0..n).map(|i| yt(&format!("song{i}"), &format!("Title {i}"), 200)).collect(), from: None }
     }
 
     /// Look through `p` with made-up services. Gives back the result, how many were asked at once at most, and how many in all.
