@@ -391,6 +391,7 @@ impl Output {
         if same {
             r.play.take_part(&mut play);
             r.play.even = play.even;
+            r.play.even.jump();
         } else {
             r.song += 1;
         }
