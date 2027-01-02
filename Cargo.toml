@@ -34,8 +34,6 @@ windows-future = "0.3"
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(alone)'] }
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(alone)'] }
 
 [profile.release]
 opt-level = 3
