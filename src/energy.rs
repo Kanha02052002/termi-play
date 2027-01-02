@@ -281,6 +281,22 @@ impl Energy {
 
     /// The sound of this turn belongs to this song, from so many seconds on. `other` tells different sounds of the same song apart.
     pub fn begin(&self, turn: u64, t: &Track, at: f64, other: u64) {
+        self.came(t, other);
+        self.lock().tap(turn, t, key(t, other), at);
+    }
+
+    /// This song comes in by itself later. Its sound is on its way already, but the playing one is still the last that began.
+    pub fn early(&self, turn: u64, t: &Track, other: u64) {
+        self.lock().taps.extend(Tap::new(key(t, other), t.secs, 0.0).map(|t| (turn, t)));
+    }
+
+    /// It doesn't come.
+    pub fn forget(&self, turn: u64) {
+        self.lock().taps.retain(|t| t.0 != turn);
+    }
+
+    /// It has come in.
+    pub fn came(&self, t: &Track, other: u64) {
         let mut i = self.lock();
         let k = key(t, other);
         i.collect();
@@ -294,7 +310,6 @@ impl Energy {
         let extra = i.names.len().saturating_sub(1);
         i.names.drain(..extra);
         i.names.push((t.clone(), k));
-        i.tap(turn, t, k, at);
     }
 
     /// The song that began last goes on at another place.

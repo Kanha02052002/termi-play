@@ -15,6 +15,7 @@ mod link;
 mod local;
 mod lyrics;
 mod media;
+mod mix;
 mod model;
 mod mood;
 mod net;
@@ -562,6 +563,10 @@ impl Main {
             let ms = (now - last).as_secs_f64() * 1000.0;
             last = now;
             pace.step("late");
+            // Before anything that was pressed is looked at, as it was meant for what is heard.
+            if self.engine.settle() {
+                self.news();
+            }
             self.engine.watch();
             pace.step("sound device");
             if self.engine.spotify.as_ref().is_some_and(|s| s.dead()) {
@@ -570,7 +575,7 @@ impl Main {
                 self.spotify_in();
             }
             if self.engine.playing() && self.app.pending.is_none() {
-                self.app.at = self.engine.out.position();
+                self.app.at = self.engine.place().unwrap_or(self.app.at);
                 self.app.practice.part = self.engine.out.part();
             } else if !self.engine.playing() {
                 self.app.practice.part = None;
@@ -794,8 +799,12 @@ impl Main {
     fn news(&mut self) {
         for n in std::mem::take(&mut self.engine.news) {
             self.app.hear(match n {
-                News::Started(t) => {
-                    self.app.hear(Event::Started(t));
+                n @ (News::Started(_) | News::Mixed(_)) => {
+                    self.app.hear(match n {
+                        News::Mixed(t) => Event::Mixed(t),
+                        News::Started(t) => Event::Started(t),
+                        _ => continue,
+                    });
                     self.app.borrow(self.engine.borrowed());
                     self.app.room_copy(self.engine.copy.clone());
                     self.save_energy();
@@ -804,6 +813,8 @@ impl Main {
                 News::Failed(t, e, gone) => Event::Failed(t, e, gone),
                 News::Prepared(t) => Event::Prepared(t),
                 News::Ended => Event::Ended,
+                News::Mixing(t, at) => Event::Mixing(t, Some(at)),
+                News::Unmixed(t) => Event::Mixing(t, None),
             });
         }
     }
@@ -825,7 +836,14 @@ impl Main {
                 self.engine.cancel();
             }
             Cmd::Fade(s) => self.engine.fade = s,
-            Cmd::Prepare(t) => self.engine.prepare(t),
+            Cmd::Prepare(t) => {
+                let s = &self.app.set;
+                self.engine.ahead = s.listen == Some(true) || (s.listen.is_none() && s.beat && s.fade > 0);
+                self.engine.prepare(t);
+            }
+            Cmd::Mix(t, fade) => self.engine.mix(t, fade),
+            Cmd::Unmix => _ = self.engine.uncue(),
+            Cmd::Steady => self.engine.out.steady(),
             Cmd::Seek(at) => self.engine.seek(at),
             Cmd::Pause(p) => {
                 self.engine.out.set_paused(p);

@@ -150,8 +150,14 @@ impl Stretch {
         self.speed = speed.clamp(*SPEEDS.start() as f64 / 102.0, *SPEEDS.end() as f64 / 98.0);
     }
 
+    #[cfg(test)]
     pub fn speed(&self) -> f64 {
         self.speed
+    }
+
+    /// Speed and pitch are the song's own.
+    fn plain(&self) -> bool {
+        self.speed == 1.0 && self.ratio == 1.0 && self.goal == 1.0 && self.part == 0.0
     }
 
     /// Frames that were pulled and not used yet.
@@ -653,11 +659,13 @@ impl Tape {
 pub struct Play {
     pub stretch: Stretch,
     tape: Tape,
+    /// The tempo of a song that came in beat on beat, until it is its own again.
+    pub glide: Option<crate::mix::Glide>,
 }
 
 impl Play {
     pub fn new(at: u64) -> Play {
-        Play { stretch: Stretch::new(), tape: Tape { at, part: None, rest: None, since: 0, was: None, all: 0, tail: [[0.0; 2]; JOIN], again: false, told: false } }
+        Play { stretch: Stretch::new(), tape: Tape { at, part: None, rest: None, since: 0, was: None, all: 0, tail: [[0.0; 2]; JOIN], again: false, told: false }, glide: None }
     }
 
     /// Take the part over from before a jump in the same song.
@@ -687,6 +695,13 @@ impl Play {
     /// Fill `out` from the song's buffer; silence where it has nothing.
     pub fn run(&mut self, sound: &mut VecDeque<f32>, out: &mut [f32]) {
         let out = out.as_chunks_mut::<2>().0;
+        if let Some(g) = &mut self.glide {
+            let speed = g.next(out.len());
+            self.stretch.set_speed(speed);
+            if speed == 1.0 {
+                self.glide = None;
+            }
+        }
         let n = self.stretch.run(out, |b| self.tape.read(sound, b));
         out[n..].fill([0.0; 2]);
     }
@@ -694,6 +709,16 @@ impl Play {
     /// The frame of the song that is heard when so many frames that were played already still have to come out.
     pub fn place(&self, inside: usize) -> u64 {
         self.tape.back(self.stretch.behind(inside))
+    }
+
+    /// It passes as it is, without a change of speed or pitch and without a part, so a place in it can be met to the sample.
+    pub fn plain(&self) -> bool {
+        self.glide.is_none() && self.stretch.plain() && self.tape.part.is_none() && self.resting() == 0
+    }
+
+    /// The frame that is taken from the buffer next.
+    pub fn next_frame(&self) -> u64 {
+        self.tape.at
     }
 
     /// Sound from memory is heard.

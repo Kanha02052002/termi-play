@@ -1,0 +1,378 @@
+//! Beat on beat: when the next song may come in by itself, and what the screen and the queue do when it has.
+use super::*;
+
+/// The engine is asked so many seconds before the ordinary fade would begin, and again every second until it knows enough.
+const EARLY: f64 = 14.0;
+const AGAIN: f64 = 1000.0;
+
+#[derive(Default)]
+pub struct Mixing {
+    /// The song that comes in, and the second of the playing one at which it does.
+    next: Option<(Track, f64)>,
+    asked: f64,
+    /// The playing song, when its sound spoke against it. It isn't asked about again.
+    no: Option<Arc<str>>,
+    /// The playing song came in like that, so its tempo may still be on the way back to its own.
+    came: bool,
+}
+
+impl App {
+    pub(super) fn mixing(&self) -> bool {
+        self.mixing.next.is_some()
+    }
+
+    /// What the settings say about it.
+    pub(super) fn mix_row(&self) -> (&'static str, String, &'static str) {
+        let about = if self.mixing() {
+            "the next song is about to come in on the beat"
+        } else if self.set.fade == 0 {
+            "counts when \"Smooth change\" is on"
+        } else {
+            "the next song comes in on a beat of this one, when both have a clear one"
+        };
+        ("On the beat", if self.set.beat { "on" } else { "off" }.into(), about)
+    }
+
+    /// The song that may come in on a beat of the playing one, as far as it is known here. Every doubt leaves the ordinary fade.
+    fn may_mix(&self) -> Option<Track> {
+        let fade = self.set.fade as u32;
+        let now = self.now()?;
+        let changed = self.pace() != 1.0 || self.practice.pitch != 0 || self.practice.part.is_some();
+        let away = self.in_room() || self.follows() || self.testing() || self.resting() || self.focus_holds() || self.focus_fades();
+        let ends = self.queue.repeat == Repeat::Song || self.sleep == Some(Sleep::AfterSong);
+        if !self.set.beat || fade == 0 || changed || away || ends || !self.loaded || self.ended || self.over || self.borrowed || self.pending.is_some() {
+            return None;
+        }
+        // Where talking is left out, the song ends at another place.
+        let end = now.secs.saturating_sub(fade + 6) as f32;
+        if now.secs < crate::mix::SHORTEST.max(fade * 3) || (self.set.skip && self.talk.iter().any(|p| p.to > end)) {
+            return None;
+        }
+        let next = self.next_up()?.track;
+        // Spotify has only one player.
+        let own = |t: &Track| t.service == Service::Spotify;
+        (next.secs >= crate::mix::SHORTEST && next != *now && !(own(now) && own(&next)) && !self.on_one_album(now, &next)).then_some(next)
+    }
+
+    /// The next song of the same album can go on without a gap, and a fade with a beat of its own would spoil that.
+    fn on_one_album(&self, now: &Track, next: &Track) -> bool {
+        let of = |t: &Track| (t.service == Service::Local).then(|| self.music.iter().find(|s| s.path.as_os_str() == &*t.id)).flatten();
+        let (Some(a), Some(b)) = (of(now), of(next)) else { return false };
+        !a.album.is_empty() && a.album == b.album && a.number > 0 && b.number == a.number + 1
+    }
+
+    /// Asks for it in time, and takes it back when something has changed. Songs can be changed in a pause too.
+    pub(super) fn mix_step(&mut self) {
+        // Others in a room would run after another tempo.
+        if (self.in_room() || self.follows()) && std::mem::take(&mut self.mixing.came) {
+            self.cmds.push(Cmd::Steady);
+        }
+        let want = self.may_mix();
+        if let Some((next, at)) = &self.mixing.next {
+            // It should have come in long ago: the speakers may be gone.
+            if want.as_ref() != Some(next) || self.at > at + 0.5 {
+                self.unmix();
+            }
+            return;
+        }
+        let (Some(next), Some(now)) = (want, self.now()) else { return };
+        let left = now.secs as f64 - self.at;
+        let ready = matches!(&self.prep, Some((t, Ready::Yes)) if *t == next);
+        if self.sounding() && ready && left < self.set.fade as f64 + EARLY && left > self.set.fade as f64 && self.mixing.no.as_ref() != Some(&now.id) && self.t - self.mixing.asked >= AGAIN {
+            self.mixing.asked = self.t;
+            self.cmds.push(Cmd::Mix(next, self.set.fade as f32));
+        }
+    }
+
+    pub(super) fn unmix(&mut self) {
+        if self.mixing.next.take().is_some() {
+            self.cmds.push(Cmd::Unmix);
+        }
+    }
+
+    /// Another song, or another place in this one: it can be tried again.
+    pub(super) fn mix_anew(&mut self) {
+        (self.mixing.next, self.mixing.no, self.mixing.came) = (None, None, false);
+    }
+
+    pub(super) fn mix_news(&mut self, t: Track, at: Option<f64>) {
+        match at {
+            Some(at) => self.mixing.next = Some((t, at)),
+            None => {
+                // Taken back here, it may come again.
+                if self.mixing.next.take_if(|n| n.0 == t).is_some() {
+                    self.mixing.no = self.now().map(|n| n.id.clone());
+                }
+            }
+        }
+    }
+
+    /// The next song has come in. From here on everything is as when an ordinary fade begins.
+    pub(super) fn mixed(&mut self, t: Track) {
+        self.mix_anew();
+        let other = self.pending.take_if(|p| p.track != t);
+        let mut astray = false;
+        if self.pending.is_none() {
+            let pick = self.next_up().filter(|p| p.track == t);
+            // It was taken out of the queue in this very moment.
+            astray = pick.is_none();
+            self.pending = Some(Pending { track: t.clone(), pick, at: 0.0, hold: self.paused, since: self.t, auto: true });
+        }
+        self.hear_now(Event::Started(t));
+        self.mixing.came = true;
+        if other.is_some() {
+            self.pending = other;
+        } else if astray {
+            self.fade_over();
+            self.advance_song(true);
+        }
+    }
+
+    /// Milliseconds until it comes in, so that the screen shows the new song at once.
+    pub(super) fn mix_due(&self) -> f64 {
+        match &self.mixing.next {
+            Some((_, at)) if self.sounding() => ((at - self.at) * 1000.0 + 5.0).max(10.0),
+            _ => 1000.0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::draw::draw;
+
+    fn song(id: &str, secs: u32) -> Track {
+        Track { service: Service::YouTube, id: id.into(), title: id.into(), artist: "b".into(), secs, cover: None }
+    }
+
+    /// A song near its end, with the next one ready and a smooth change of 5 seconds.
+    fn near_end() -> App {
+        let mut a = App::new(Settings::default(), Library { saved: vec![song("a", 200), song("b", 200), song("c", 200)], playlists: vec![], ..Default::default() }, 7);
+        a.resize(160, 42);
+        a.set.fade = 5;
+        a.open_list(0);
+        a.go(1);
+        a.key(Key::Enter);
+        a.hear(Event::Started(song("a", 200)));
+        a.t = 50_000.0;
+        a.at = 185.0;
+        a.prep = Some((song("b", 200), Ready::Yes));
+        a.cmds.clear();
+        a
+    }
+    fn pass(a: &mut App, ms: f64) -> Vec<Cmd> {
+        a.advance(ms, &[0.0; BANDS]);
+        std::mem::take(&mut a.cmds)
+    }
+    fn asks(c: &[Cmd]) -> bool {
+        c.iter().any(|c| matches!(c, Cmd::Mix(..)))
+    }
+    fn fades(c: &[Cmd]) -> bool {
+        matches!(c.iter().filter(|c| matches!(c, Cmd::Fade(_) | Cmd::Start(..))).collect::<Vec<_>>()[..], [Cmd::Fade(s), Cmd::Start(t, at)] if (*s - 4.9).abs() < 0.11 && *t == song("b", 200) && *at == 0.0)
+    }
+
+    #[test]
+    fn the_engine_is_asked_in_time_and_again() {
+        let mut a = near_end();
+        assert_eq!(pass(&mut a, 30.0), [Cmd::Mix(song("b", 200), 5.0)]);
+        assert!(!asks(&pass(&mut a, 30.0)), "not with every picture");
+        assert!(asks(&pass(&mut a, 1000.0)), "more may be known now");
+        let mut a = near_end();
+        a.at = 150.0;
+        assert!(!asks(&pass(&mut a, 30.0)), "too early");
+        let mut a = near_end();
+        a.prep = Some((song("b", 200), Ready::Working));
+        assert!(!asks(&pass(&mut a, 30.0)), "not ready");
+    }
+
+    #[test]
+    fn without_it_everything_is_as_before() {
+        for (beat, fade) in [(false, 5), (true, 0), (false, 0)] {
+            let mut a = near_end();
+            (a.set.beat, a.set.fade) = (beat, fade);
+            for at in [180.0, 190.0, 194.9] {
+                a.at = at;
+                assert!(pass(&mut a, 1000.0).is_empty(), "{beat} {fade} {at}");
+            }
+            a.at = 195.1;
+            let c = pass(&mut a, 30.0);
+            assert!(if fade == 0 { c.is_empty() } else { fades(&c) }, "{c:?}");
+        }
+        // When the engine has no answer, the ordinary fade comes at its usual place.
+        let mut a = near_end();
+        pass(&mut a, 30.0);
+        a.at = 195.1;
+        assert!(fades(&pass(&mut a, 30.0)));
+    }
+
+    #[test]
+    fn some_things_speak_against_it() {
+        let cases: [(&str, fn(&mut App)); 14] = [
+            ("a room", |a| a.in_a_room()),
+            ("speed", |a| a.practice.speed = 95),
+            ("pitch", |a| a.practice.pitch = 1),
+            ("a part", |a| a.practice.part = Some((190.0, None))),
+            ("a repeated song", |a| a.queue.repeat = Repeat::Song),
+            ("the last song", |a| a.sleep = Some(Sleep::AfterSong)),
+            ("talking at the end", |a| a.talk = vec![Part { from: 192.0, to: 200.0 }]),
+            ("a borrowed song", |a| a.borrowed = true),
+            ("a short next song", |a| { a.queue.add(&song("s", 59), true); a.prep = Some((song("s", 59), Ready::Yes)); }),
+            ("a length that isn't known", |a| { a.queue.add(&song("s", 0), true); a.prep = Some((song("s", 0), Ready::Yes)); }),
+            ("a short song", |a| { a.queue.now.as_mut().unwrap().track.secs = 59; a.at = 45.0; }),
+            ("a pause", |a| a.paused = true),
+            ("a hearing test", |a| a.in_a_test()),
+            ("a break", |a| a.rounds.run = Some(crate::focus::Run::start(&a.set.focus, crate::focus::Phase::Rest, a.clock))),
+        ];
+        for (name, f) in cases {
+            let mut a = near_end();
+            f(&mut a);
+            a.cmds.clear();
+            assert!(!asks(&pass(&mut a, 30.0)), "{name}");
+            if name == "a pause" {
+                continue;
+            }
+            // And when it comes up later, it is taken back.
+            let mut a = near_end();
+            a.hear(Event::Mixing(song("b", 200), Some(193.0)));
+            f(&mut a);
+            a.cmds.clear();
+            a.at = a.at.min(185.0);
+            assert!(pass(&mut a, 30.0).contains(&Cmd::Unmix) && !a.mixing(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_next_track_of_an_album_goes_on_as_it_is() {
+        let file = |n: u32, album: &str| local::Song { path: format!("C:\\m\\{album}{n}.mp3").into(), title: "".into(), artist: "".into(), album: album.into(), number: n, secs: 200, size: 0, changed: 0 };
+        let mut a = near_end();
+        a.music = vec![file(1, "x"), file(2, "x"), file(3, "x"), file(2, "y"), file(1, ""), file(2, "")];
+        let of = |a: &App, i: usize| Track { service: Service::Local, id: a.music[i].path.to_str().unwrap().into(), ..song("", 200) };
+        for (i, j, yes) in [(0, 1, true), (0, 2, false), (0, 3, false), (1, 0, false), (4, 5, false)] {
+            assert_eq!(a.on_one_album(&of(&a, i), &of(&a, j)), yes, "{i} {j}");
+        }
+    }
+
+    #[test]
+    fn the_change_is_seen_as_with_an_ordinary_fade() {
+        let see = |a: &App| (a.now().cloned(), a.at, a.paused, a.ended, a.loaded, a.pending.is_none(), a.queue.upcoming().map(|t| t.1.id.to_string()).collect::<Vec<_>>(), a.counted, a.listened, a.lyrics.is_none(), a.undo.len(), a.msg.clone());
+        let mut a = near_end();
+        a.set.beat = false;
+        a.at = 195.1;
+        assert!(fades(&pass(&mut a, 30.0)));
+        a.hear(Event::Started(song("b", 200)));
+        let mut b = near_end();
+        pass(&mut b, 30.0);
+        b.hear(Event::Mixing(song("b", 200), Some(194.0)));
+        b.at = 193.99;
+        assert!(pass(&mut b, 30.0).is_empty() && b.due() < 60.0);
+        // The engine is a little later than planned: nothing else begins meanwhile.
+        b.at = 195.2;
+        b.mixing.next.as_mut().unwrap().1 = 195.1;
+        assert!(pass(&mut b, 30.0).is_empty());
+        b.hear(Event::Mixed(song("b", 200)));
+        assert_eq!(see(&a), see(&b));
+        assert_eq!(a.cmds, b.cmds);
+        assert!(!b.mixing() && b.now() == Some(&song("b", 200)));
+    }
+
+    #[test]
+    fn a_room_hears_the_song_at_its_own_tempo() {
+        let mut a = near_end();
+        a.hear(Event::Mixing(song("b", 200), Some(193.0)));
+        a.hear(Event::Mixed(song("b", 200)));
+        assert!(!pass(&mut a, 30.0).contains(&Cmd::Steady));
+        a.in_a_room();
+        assert!(pass(&mut a, 30.0).contains(&Cmd::Steady) && !pass(&mut a, 30.0).contains(&Cmd::Steady));
+    }
+
+    #[test]
+    fn what_was_heard_to_be_wrong_is_not_tried_again() {
+        let mut a = near_end();
+        a.hear(Event::Mixing(song("b", 200), Some(193.0)));
+        a.hear(Event::Mixing(song("b", 200), None));
+        assert!(!a.mixing() && !asks(&pass(&mut a, 2000.0)));
+        a.at = 195.1;
+        assert!(fades(&pass(&mut a, 30.0)), "the ordinary fade comes");
+        // After a jump it is another try.
+        let mut a = near_end();
+        a.hear(Event::Mixing(song("b", 200), Some(193.0)));
+        a.hear(Event::Mixing(song("b", 200), None));
+        a.seek(184.0);
+        assert!(asks(&pass(&mut a, 2000.0)));
+        // Nothing comes although it was promised.
+        let mut a = near_end();
+        a.hear(Event::Mixing(song("b", 200), Some(194.0)));
+        a.at = 195.1;
+        let c = pass(&mut a, 30.0);
+        assert!(c[0] == Cmd::Unmix && fades(&c), "{c:?}");
+    }
+
+    #[test]
+    fn a_change_of_the_queue_takes_it_back() {
+        for paused in [false, true] {
+            let mut a = near_end();
+            a.hear(Event::Mixing(song("b", 200), Some(193.0)));
+            a.paused = paused;
+            a.add(&song("x", 200), true);
+            let c = pass(&mut a, 30.0);
+            assert!(c.contains(&Cmd::Unmix), "{c:?}");
+        }
+        // In the very moment in which it came in: the right one follows, and the queue stays as it was made.
+        let mut a = near_end();
+        a.hear(Event::Mixing(song("b", 200), Some(193.0)));
+        a.add(&song("x", 200), true);
+        a.cmds.clear();
+        a.hear(Event::Mixed(song("b", 200)));
+        assert!(a.pending.as_ref().is_some_and(|p| p.track == song("x", 200)) && a.cmds.iter().any(|c| matches!(c, Cmd::Start(t, _) if *t == song("x", 200))));
+    }
+
+    #[test]
+    fn a_choice_or_a_pause_in_the_same_moment_counts() {
+        let mut a = near_end();
+        a.hear(Event::Mixing(song("b", 200), Some(193.0)));
+        a.key(Key::Char(' '));
+        a.hear(Event::Mixed(song("b", 200)));
+        assert!(a.paused && a.cmds.last().is_some() && a.cmds.iter().filter(|c| matches!(c, Cmd::Pause(true))).count() == 2);
+        // Next was pressed: it is that very song.
+        let mut a = near_end();
+        a.hear(Event::Mixing(song("b", 200), Some(193.0)));
+        a.key(Key::Char('n'));
+        a.hear(Event::Mixed(song("b", 200)));
+        assert!(a.pending.is_none() && a.now() == Some(&song("b", 200)));
+        // Another one was chosen.
+        let mut a = near_end();
+        a.hear(Event::Mixing(song("b", 200), Some(193.0)));
+        let other = Arc::new(List { from: "own:9".into(), name: "Other".into(), tracks: vec![song("z", 200)] });
+        let p = a.queue.pick_in_list(&other, 0).unwrap();
+        a.play(p);
+        a.hear(Event::Mixed(song("b", 200)));
+        assert!(a.pending.as_ref().is_some_and(|p| p.track == song("z", 200)) && a.now() == Some(&song("b", 200)));
+    }
+
+    #[test]
+    fn it_has_one_row_and_old_settings_load() {
+        let s: Settings = serde_json::from_str(r#"{"fade":4}"#).unwrap();
+        assert!(s.beat && s.fade == 4 && Settings::default().fade == 0);
+        let s: Settings = serde_json::from_str(r#"{"beat":false}"#).unwrap();
+        assert!(!s.beat);
+        let mut a = near_end();
+        a.show_page(Page::Settings);
+        let at = |a: &App, s: SetRow| a.rows(1).iter().position(|r| matches!(r, Row::Set(x) if *x == s)).unwrap();
+        assert_eq!(at(&a, SetRow::Beat), at(&a, SetRow::Fade) + 1);
+        a.sel[1] = at(&a, SetRow::Beat);
+        a.cmds.clear();
+        a.key(Key::Right);
+        assert!(!a.set.beat && a.cmds.contains(&Cmd::Save) && a.msg == "On the beat: off.");
+        a.key(Key::Enter);
+        assert!(a.set.beat);
+        // What the help line says, and nothing else on the screen moves.
+        a.hush();
+        let rows = |a: &App| { let s = draw(a, false); (0..42).map(|y| s.row(y)).collect::<Vec<_>>() };
+        let was = rows(&a);
+        a.hear(Event::Mixing(song("b", 200), Some(193.0)));
+        let now = rows(&a);
+        let other: Vec<usize> = (0..42).filter(|y| was[*y] != now[*y]).collect();
+        assert!(other.len() == 1 && now[other[0]].contains("about to come in on the beat"), "{other:?}");
+    }
+}

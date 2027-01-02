@@ -12,6 +12,7 @@ mod focus;
 use crate::bring;
 pub mod tube;
 mod describe;
+mod mix;
 use crate::explore;
 use crate::history::{self, History};
 use crate::link;
@@ -185,6 +186,11 @@ pub enum Cmd {
     Describe(String, Vec<Track>),
     /// Listen to the songs on this PC that aren't known yet.
     Learn,
+    /// Let this song come in on a beat near the end of the playing one; the change takes about so many seconds.
+    Mix(Track, f32),
+    Unmix,
+    /// A song that came in beat on beat has its own tempo from now on.
+    Steady,
 }
 
 #[derive(Clone, Debug)]
@@ -240,6 +246,10 @@ pub enum Event {
     /// The colours of a song's cover.
     Tones(Track, super::ambient::Tones),
     Tube(u64, Result<crate::tube::Answer, String>),
+    /// The next song comes in by itself at this second, or doesn't.
+    Mixing(Track, Option<f64>),
+    /// It has.
+    Mixed(Track),
 }
 
 /// The pages of the middle pane.
@@ -295,6 +305,7 @@ pub enum SetRow {
     Loop,
     Focus(crate::focus::Length),
     Listen,
+    Beat,
 }
 
 /// A song held by the mouse.
@@ -836,6 +847,7 @@ pub struct App {
     pub practice: practice::Practice,
     /// The focus timer, and what it did to the music.
     rounds: focus::Rounds,
+    mixing: mix::Mixing,
 }
 
 fn count(n: usize, one: &str) -> String {
@@ -1001,6 +1013,7 @@ impl App {
             hear: Hear::default(),
             practice: Default::default(),
             rounds: Default::default(),
+            mixing: Default::default(),
             set,
             library,
         };
@@ -1904,6 +1917,7 @@ impl App {
             self.start_all = None;
         }
         self.whole = None;
+        self.mix_anew();
         let at = self.room_left_at(pick.as_ref(), at);
         self.pending = Some(Pending { track: track.clone(), pick, at, hold: auto && self.focus_holds(), since: self.t, auto });
         self.cmds.push(Cmd::Start(track, at));
@@ -2041,6 +2055,7 @@ impl App {
         let to = if end > 0.0 { to.clamp(0.0, (end - 1.0).max(0.0)) } else { to.max(0.0) };
         self.at = to;
         self.over = false;
+        self.mix_anew();
         if self.loaded {
             self.cmds.push(Cmd::Seek(to));
         }
@@ -3657,6 +3672,8 @@ impl App {
                 }
                 self.warn(format!("{title} didn't start. {why}"));
             }
+            Event::Mixing(t, at) => self.mix_news(t, at),
+            Event::Mixed(t) => self.mixed(t),
             Event::Prepared(t) => {
                 if self.prep.as_ref().is_some_and(|p| p.0 == t) {
                     self.prep = Some((t, Ready::Yes));
@@ -4089,7 +4106,7 @@ impl App {
             Some(Lyrics::Timed(v)) if self.sounding() => v.iter().find(|l| l.at as f64 > self.at).map_or(1000.0, |l| (l.at as f64 - self.at) * 1000.0 / self.pace() + 5.0),
             _ => 1000.0,
         };
-        note.min(self.room_due()).min(self.focus_due()).min(ask).min(line).min(if rest > 0.0 { rest } else { 1000.0 }).clamp(10.0, 1000.0)
+        note.min(self.mix_due()).min(self.room_due()).min(self.focus_due()).min(ask).min(line).min(if rest > 0.0 { rest } else { 1000.0 }).clamp(10.0, 1000.0)
     }
 
     pub fn colours(&self) -> super::theme::Theme {

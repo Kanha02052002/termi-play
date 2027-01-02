@@ -61,13 +61,11 @@ pub fn of(t: &Track) -> Option<Mood> {
 }
 
 /// The beats where the song begins. None when that part wasn't heard or has no beat.
-#[allow(dead_code)]
 pub fn start(t: &Track) -> Option<Place> {
     all().places(t)?.0
 }
 
 /// The beats in its last 30 seconds. None when it wasn't heard to its end, or has no beat there.
-#[allow(dead_code)]
 pub fn end(t: &Track) -> Option<Place> {
     all().places(t)?.1
 }
@@ -456,11 +454,38 @@ impl Moods {
         self.lock().book.songs.get(&key(t))?.mood()
     }
 
-    fn places(&self, t: &Track) -> Option<(Option<Place>, Option<Place>)> {
+    pub(crate) fn places(&self, t: &Track) -> Option<(Option<Place>, Option<Place>)> {
         let i = self.lock();
         let k = i.book.songs.get(&key(t))?;
         let some = |p: Place| (p.bpm > 0.0).then_some(p);
         Some((some(k.first), some(k.last)))
+    }
+
+    /// What is known was learned from this very sound, not from another recording or from a file that was replaced.
+    pub fn is(&self, t: &Track, other: u64) -> bool {
+        self.lock().book.songs.get(&key(t)).is_some_and(|k| k.heard > 0 && k.other == other)
+    }
+
+    /// This song comes in by itself later. Its sound is on its way already, but the playing one is still the last that began.
+    pub fn early(&self, turn: u64, t: &Track, other: u64) {
+        let (mut i, k) = (self.lock(), key(t));
+        if !same(i.known(k), other) {
+            i.taps.push((turn, Arc::new(Mutex::new(Tap::new(k, t.secs, 0.0, other)))));
+        }
+    }
+
+    /// It has come in.
+    pub fn came(&self, t: &Track, other: u64) {
+        let (mut i, k) = (self.lock(), key(t));
+        if i.book.songs.contains_key(&k) {
+            i.put(k, Known::default());
+        }
+        i.last = Some((k, t.secs, other));
+    }
+
+    /// It doesn't come.
+    pub fn forget(&self, turn: u64) {
+        self.lock().taps.retain(|t| t.0 != turn);
     }
 
     /// How many songs were listened to.

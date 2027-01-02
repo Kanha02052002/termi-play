@@ -169,6 +169,11 @@ impl App {
         matches!(self.together.part, Part::Host | Part::Guest)
     }
 
+    #[cfg(test)]
+    pub(super) fn in_a_room(&mut self) {
+        self.together.part = Part::Host;
+    }
+
     /// What a hearing test does to the room.
     pub(super) fn room_test(&self) -> Option<&'static str> {
         match self.together.part {
