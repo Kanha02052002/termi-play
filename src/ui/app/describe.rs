@@ -123,7 +123,8 @@ impl App {
     fn listening(&self) -> Option<String> {
         let (state, known, all, missed) = self.tastes.1.now();
         if state == State::Off {
-            return Some("The music on this PC isn't listened to in the background. Settings has a switch for it.".into());
+            let next = if self.tastes.next_too() { ", and to the one that plays next a little before it does" } else { "" };
+            return Some(format!("TermiPlay listens to the songs that play{next}. Settings has a switch for listening to all the music on this PC in the background."));
         }
         if all == 0 {
             return None;
@@ -280,7 +281,13 @@ mod tests {
         n.progress.miss();
         assert!(a.listening().unwrap().contains("1 song can't be read"));
         a.tastes.nothing();
-        assert!(a.listening().unwrap().contains("Settings has a switch"));
+        a.tastes.read_next(Some(false), true);
+        let off = a.listening().unwrap();
+        assert!(off.contains("the songs that play. Settings has a switch"), "{off}");
+        // Mixing may ask for the next one as well, and then the page says so.
+        a.tastes.read_next(None, true);
+        let off = a.listening().unwrap();
+        assert!(off.contains("the one that plays next") && off.contains("Settings has a switch"), "{off}");
     }
 
     fn a_song() -> Track {

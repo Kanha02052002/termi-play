@@ -238,6 +238,7 @@ fn run() -> Result<(), String> {
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
         restore_terminal();
+        mood::mark::all().fell();
         // Only the place: the message could hold something that was typed.
         store::log(&format!("crash at {}", p.location().map_or(String::new(), |l| l.to_string())));
         before(p);
@@ -287,6 +288,8 @@ fn run() -> Result<(), String> {
     };
     mood::all().load();
     main.app.tastes = mood::all().clone();
+    mood::mark::all().open(&store::data_dir());
+    main.engine.out.energy().heed(mood::mark::all());
     main.engine.out.energy().load();
     if !youtube::has_tool() {
         main.app.warn(youtube::MISSING);
@@ -313,6 +316,7 @@ fn run() -> Result<(), String> {
     });
     main.hello();
     main.forever(rx);
+    mood::mark::all().close();
     main.save_session(true);
     main.engine.out.energy().save();
     mood::all().save();
@@ -1075,8 +1079,16 @@ impl Main {
     }
 
     /// Listen to the songs on this PC while there is nothing better to do, when that is wanted.
-    fn learn(&self) {
+    fn learn(&mut self) {
+        let songs = self.app.downloads.iter().cloned().chain(self.app.music.iter().map(|s| (ui::app::track_of(s), s.path.clone())));
+        let names: Vec<String> = mood::mark::all().news(songs).iter().filter_map(|p| Some(p.file_name()?.to_string_lossy().into_owned())).collect();
+        match &names[..] {
+            [] => {}
+            [one] => self.app.warn(format!("This file can't be read and is left out: {one}.")),
+            all => self.app.warn(format!("These files can't be read and are left out: {}.", all.join(", "))),
+        }
         let m = &self.app.tastes;
+        m.read_next(self.app.set.listen, false);
         let songs = self.app.downloads.iter().cloned().chain(self.app.music.iter().map(|s| (ui::app::track_of(s), s.path.clone())));
         let mut list = if self.app.set.listen == Some(true) { m.todo(songs) } else { m.nothing() };
         list.turn = Some(store::data_dir().join("moods-reading.lock"));

@@ -187,10 +187,15 @@ pub fn merge<T: Clone>(mine: &mut Vec<T>, base: &[T], theirs: Vec<T>, one: impl 
     }
 }
 
-/// What is in this file now; None when it isn't there or is damaged. After an error it must not be written over: another window's changes may be in it.
+/// What is in this file now, to write it again with more; None when it isn't there. One that can't be read is set aside. After an error it must not be written over: another window's changes may be in it.
 pub fn current<T: DeserializeOwned>(name: &str) -> Result<Option<T>, String> {
-    let b = bytes(&data_dir().join(name)).map_err(|_| format!("{name} is in use by another program. It is saved later."))?;
-    Ok(b.and_then(|b| serde_json::from_slice(&b).ok()))
+    let path = data_dir().join(name);
+    let Some(b) = bytes(&path).map_err(|_| format!("{name} is in use by another program. It is saved later."))? else { return Ok(None) };
+    match serde_json::from_slice(&b) {
+        Ok(v) => Ok(Some(v)),
+        Err(_) if aside(&path) => Ok(None),
+        Err(_) => Err(format!("{name} can't be read, and not be set aside. It is saved later.")),
+    }
 }
 
 /// A virus scanner or a backup may hold a file for a moment.
@@ -212,11 +217,15 @@ fn load_from<T: DeserializeOwned + Default>(path: &Path) -> T {
     std::fs::read(path).map_or_else(|_| T::default(), |b| parse(path, &b))
 }
 
+/// Keep a file that can't be read, so nothing is lost for good.
+fn aside(path: &Path) -> bool {
+    let to = (1..100).map(|n| path.with_extension(if n == 1 { "damaged".into() } else { format!("damaged{n}") })).find(|p| !p.exists());
+    to.is_some_and(|to| std::fs::rename(path, to).is_ok())
+}
+
 fn parse<T: DeserializeOwned + Default>(path: &Path, b: &[u8]) -> T {
     serde_json::from_slice(b).unwrap_or_else(|_| {
-        // Keep a file that can't be read, so nothing is lost for good.
-        let to = (1..100).map(|n| path.with_extension(if n == 1 { "damaged".into() } else { format!("damaged{n}") })).find(|p| !p.exists());
-        let _ = to.map(|to| std::fs::rename(path, to));
+        aside(path);
         DAMAGED.store(true, std::sync::atomic::Ordering::Relaxed);
         T::default()
     })

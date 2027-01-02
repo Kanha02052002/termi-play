@@ -78,11 +78,15 @@ fn elsewhere(t: &Track) -> Result<String, (String, bool)> {
 }
 
 fn open(t: &Track, file: Option<PathBuf>, stop: &Arc<AtomicBool>) -> Opened {
+    let marks = crate::mood::mark::all();
     if t.service == Service::Local {
+        if marks.refuses(t, Path::new(&*t.id)) {
+            return Err(("This song's audio can't be read.".into(), true));
+        }
         return Song::open_file(Path::new(&*t.id)).map(Box::new).map_err(|e| (e, true));
     }
     // A saved copy needs no network. Should it be gone or damaged, the song comes from YouTube as before.
-    if let Some(s) = file.and_then(|f| Song::open_file(&f).ok()) {
+    if let Some(s) = file.filter(|f| !marks.refuses(t, f)).and_then(|f| Song::open_file(&f).ok()) {
         return Ok(Box::new(s));
     }
     let other = if t.service == Service::Spotify { Some(elsewhere(t)?) } else { None };
@@ -191,8 +195,8 @@ impl Engine {
             return;
         }
         // The beats of a song on this PC are known before it plays.
-        if let Some(f) = crate::mood::file_of(&t, &self.files) {
-            self.out.energy().soon(self.out.moods().item(&t, f));
+        if let Some(n) = crate::mood::file_of(&t, &self.files).and_then(|f| self.out.moods().next(&t, &f)) {
+            self.out.energy().soon(n);
         }
         self.drop_job();
         self.ready = None;

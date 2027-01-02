@@ -12,6 +12,8 @@ const LOUD: f32 = 30_000.0;
 const KEPT: usize = (MOST * beat::RATE) as usize;
 /// Steps that are compared with as many before them: 27 ms.
 const WIDE: usize = 8;
+/// Steps after which a bass drum is mostly gone, and a bass isn't: 80 ms.
+const SOON: usize = 24;
 /// How finely the line of new sound is kept.
 const FINE: f32 = 2500.0;
 
@@ -57,7 +59,10 @@ pub struct Ear {
     /// How much new sound began at each step.
     line: Vec<u16>,
     /// How much louder it became under 100 Hz, and from 100 to 200 Hz: bass drum and bass say where the beat is.
-    low: Vec<[u16; 2]>,
+    /// Then how much of the first was gone again soon after, as with a bass drum, and how much began in the middle and high up at once, as with a snare.
+    low: Vec<[u16; 4]>,
+    /// How loud it was under 100 Hz at the last steps.
+    deep: [f32; SOON],
     /// Steps left out of the lines behind the first MOST of a long song.
     gone: usize,
     /// Loudness, and brightness: what is above 2 kHz, over the steps that aren't silent.
@@ -82,7 +87,7 @@ pub struct Measured {
 
 impl Ear {
     pub fn new() -> Ear {
-        Ear { bank: Bank::new(), sum: [0.0; BANDS], n: 0, past: [[0.0; BANDS]; WIDE * 2], slow: [0.0; BANDS], steps: 0, line: Vec::new(), low: Vec::new(), gone: 0, power: 0.0, high: 0.0, loud: 0, voice: Voice::new() }
+        Ear { bank: Bank::new(), sum: [0.0; BANDS], n: 0, past: [[0.0; BANDS]; WIDE * 2], slow: [0.0; BANDS], steps: 0, line: Vec::new(), low: Vec::new(), deep: [0.0; SOON], gone: 0, power: 0.0, high: 0.0, loud: 0, voice: Voice::new() }
     }
 
     pub fn secs(&self) -> f64 {
@@ -119,7 +124,7 @@ impl Ear {
             self.high += e[5..].iter().sum::<f32>() as f64;
             self.loud += 1;
         }
-        let (mut new, mut low) = (0.0, [0; 2]);
+        let (mut new, mut low, mut grown) = (0.0, [0; 4], [[0f32; 2]; BANDS]);
         for b in 0..BANDS {
             let (mut before, mut after) = (0.0, 0.0);
             for k in 0..WIDE {
@@ -129,15 +134,23 @@ impl Ear {
             self.slow[b] += (after / WIDE as f32 - self.slow[b]) * (1.0 / 900.0f32).max(1.0 / self.steps as f32);
             let least = self.slow[b] * 0.03 * WIDE as f32 + 1e-7;
             new += ((after + least) / (before + least)).ln().clamp(0.0, 3.0);
-            if let Some(l) = low.get_mut(b) {
-                // Loudness itself, not how many times louder: a soft bass note isn't a bass drum.
-                *l = (((after / WIDE as f32).sqrt() - (before / WIDE as f32).sqrt()).max(0.0) * LOUD) as u16;
-            }
+            grown[b] = [before / WIDE as f32, after / WIDE as f32];
         }
+        // Loudness itself, not how many times louder: a soft bass note isn't a bass drum.
+        let louder = |b: std::ops::Range<usize>| {
+            let sum = |k: usize| grown[b.clone()].iter().map(|g| g[k]).sum::<f32>().sqrt();
+            ((sum(1) - sum(0)).max(0.0) * LOUD) as u16
+        };
+        (low[0], low[1], low[3]) = (louder(0..1), louder(1..2), louder(3..5).min(louder(5..7)));
+        let now = grown[0][1].sqrt();
+        let was = std::mem::replace(&mut self.deep[self.steps % SOON], now);
         // What is found now began WIDE steps ago.
         if self.steps >= WIDE {
             self.line.push((new * FINE) as u16);
             self.low.push(low);
+            if let Some(l) = self.low.len().checked_sub(1 + SOON).and_then(|i| self.low.get_mut(i)) {
+                l[2] = l[0].min(((was - now).max(0.0) * LOUD) as u16);
+            }
             // Of a long song only the end is still needed.
             if self.line.len() > KEPT + beat::PART * 4 {
                 let to = self.line.len() - beat::PART * 2;
@@ -166,7 +179,7 @@ impl Ear {
         }
         let m = self.measured();
         let line: Vec<f32> = self.line.iter().map(|v| *v as f32 / FINE).collect();
-        let low: Vec<[f32; 2]> = self.low.iter().map(|v| v.map(|v| v as f32)).collect();
+        let low: Vec<[f32; 4]> = self.low.iter().map(|v| v.map(|v| v as f32)).collect();
         let (n, from) = (line.len().min(KEPT), line.len().saturating_sub(beat::PART));
         let [whole, first, last] = beat::look(&line[..n], &low[..n], (&line[from..], &low[from..]), from + self.gone);
         let b = whole.unwrap_or_default();
