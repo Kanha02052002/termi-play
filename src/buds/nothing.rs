@@ -32,6 +32,9 @@ const SET_BASS: u16 = 0xF051;
 const HIGH: u8 = 1;
 const OFF: u8 = 5;
 const TRANSPARENCY: u8 = 7;
+/// Some tell "off" and "transparency" with these instead. They are never sent.
+const TOLD_OFF: u8 = 0;
+const TOLD_TRANSPARENCY: u8 = 0xFE;
 
 /// A choice and its number on the air.
 type Choices = &'static [(&'static str, u8)];
@@ -120,7 +123,7 @@ fn make(name: &str, services: &[u128]) -> Option<Nothing> {
     let theirs = services.contains(&SERVICE);
     let model = MODELS.iter().find(|m| m.name.to_lowercase() == name || m.also.contains(&&*name) || theirs && m.vague.contains(&&*name));
     let brand = name.starts_with("nothing ") || name.starts_with("cmf ");
-    let worn = ["ear", "buds", "headphone", "neckband", "clip"].iter().any(|word| name.contains(word));
+    let worn = name.split(|c: char| !c.is_alphabetic()).any(|word| matches!(word, "ear" | "buds" | "headphone" | "headphones" | "neckband" | "clip"));
     if model.is_none() && !(theirs && brand && worn) {
         return None;
     }
@@ -215,10 +218,14 @@ impl Nothing {
         found
     }
 
-    fn battery(&self, said: &[u8], state: &mut State) {
+    /// `whole`: an answer, which names every part that is there. Only the closed case is silent; a push may name one part.
+    fn battery(&self, said: &[u8], whole: bool, state: &mut State) {
         let Some((count, parts)) = said.split_first() else { return };
         if *count == 0 || parts.len() != *count as usize * 2 {
             return;
+        }
+        if whole {
+            (state.left, state.right, state.whole) = (None, None, None);
         }
         for part in parts.chunks_exact(2) {
             let charge = Some(Charge { percent: part[1] & 0x7F, charging: part[1] & 0x80 != 0 }).filter(|c| c.percent <= 100);
@@ -236,10 +243,15 @@ impl Nothing {
     fn noise(&mut self, model: &Model, said: &[u8], state: &mut State) {
         let Some(strengths) = model.noise else { return };
         let of = |group: u8| said.chunks_exact(3).find(|g| g[0] == group).map(|g| g[1]);
-        let Some(mode @ (1..=OFF | TRANSPARENCY)) = of(1) else { return };
-        let cancelling = mode < OFF;
+        let Some(mode) = of(1) else { return };
+        let cancelling = (1..OFF).contains(&mode);
+        let now = match mode {
+            TOLD_OFF | OFF => Some(0),
+            TRANSPARENCY | TOLD_TRANSPARENCY => Some(2),
+            _ => Some(1).filter(|_| cancelling),
+        };
         self.strength = Some(mode).filter(|_| cancelling).or(of(2).filter(|s| (1..OFF).contains(s))).or(self.strength);
-        say(state, What::Noise, NOISES.to_vec(), Some(if cancelling { 1 } else if mode == OFF { 0 } else { 2 }));
+        say(state, What::Noise, NOISES.to_vec(), now);
         if !strengths.is_empty() {
             say(state, What::Strength, names(strengths), strengths.iter().position(|s| Some(s.1) == self.strength));
         }
@@ -253,7 +265,8 @@ impl Nothing {
 
     fn tone(&mut self, asked: u16, known: Choices, id: u8, state: &mut State) {
         match (asked, id) {
-            (TONE, 5 | 6) => self.extra = Some(("Custom", id)),
+            // 6 is somebody's "custom" too, but nobody else says so.
+            (TONE, 5) => self.extra = Some(("Custom", id)),
             (LISTENING, 0 | 7) => self.extra = Some(("Dirac", id)),
             _ => {}
         }
@@ -276,7 +289,7 @@ impl Nothing {
 
     fn heard(&mut self, command: u16, said: &[u8], state: &mut State) {
         if matches!(command, 0x4007 | PUSHED_BATTERY) {
-            self.battery(said, state);
+            self.battery(said, command != PUSHED_BATTERY, state);
         }
         let Some(model) = self.model else { return };
         state.model = Some(model.name.to_string());

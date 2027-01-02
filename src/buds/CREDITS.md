@@ -101,6 +101,17 @@ after them. Facts from PairFree (GPL-3.0): numbers of the settings, Google's pre
 - Amplura-Windows (Saurabh1616), MIT, Copyright (c) 2026 amarsakore.
 - Facts only: Gadgetbridge (AGPL-3.0, with recorded messages), ear-web (radiance-project, AGPL-3.0), nikiomori/nothing-x-macos (GPL-3.0), swift-nothing-ear (GPL-3.0), MR-1124/Nothing-Ear-PC (AGPL-3.0), romangobb/nothing-buds-windows (no licence file).
 
+## Nothing and CMF (`nothing.rs`)
+
+Only facts and recorded messages were taken; the code was written for TermiPlay.
+
+- kde-headphones, MIT, Copyright (c) 2026 Rodion Adamenok: recorded messages and requests used in the tests, models.
+- RePods (efficient-owl/repods), MIT, Copyright (c) 2026 RePods contributors: messages recorded from the maker's own app.
+- omarchy-nothing-ear (r-witz), MIT, Copyright (c) 2026 Raphaël Witz.
+- cmf-buds-pro-2 (iwtga), CC0: measured on CMF Buds Pro 2.
+- Amplura-Windows (Saurabh1616), MIT, Copyright (c) 2026 amarsakore.
+- Facts only: Gadgetbridge (AGPL-3.0, with recorded messages), ear-web (radiance-project, AGPL-3.0), nikiomori/nothing-x-macos (GPL-3.0), swift-nothing-ear (GPL-3.0), MR-1124/Nothing-Ear-PC (AGPL-3.0), romangobb/nothing-buds-windows (no licence file).
+
 ## OnePlus, OPPO and realme
 
 - MacMelody (Omraj09), MIT, Copyright (c) 2026 Omraj Sawant: measured on OnePlus Buds 3 and Nord Buds 4 Pro.
@@ -109,6 +120,23 @@ after them. Facts from PairFree (GPL-3.0): numbers of the settings, Google's pre
 - Amplura-Windows (Saurabh1616), MIT, Copyright (c) 2026 amarsakore: the second list of models.
 - BudsPop (reedtang666), MIT, Copyright (c) 2026 BudsPop Contributors; realme-buds-t200 (cobaltcub), realme-buds-control (madesh-ops), realme-buds-mac (kalki-kgp) and NordBudsWidget (akashlr92), all MIT.
 - Facts only: QuickBuds (spizganed, GPL-3.0): the first list of models, what owners of each model tried, and recorded messages; Gadgetbridge (AGPL-3.0): recorded messages.
+
+## OnePlus, OPPO and realme (`oppo.rs`)
+
+Only facts and recorded messages were taken; the code was written for TermiPlay.
+
+- MacMelody (Omraj09), MIT, Copyright (c) 2026 Omraj Sawant: measured on OnePlus Buds 3 and Nord Buds 4 Pro.
+- oneplus-buds-omarchy (GazzasaurusRex), MIT, Copyright (c) 2026 Gaz and contributors: measured on OnePlus Buds Pro, Buds Pro 2, Buds 4 and Nord Buds 3 Pro.
+- OPPO-Earbuds-Mac-Controller (Zeno-cc), MIT, Copyright (c) 2026 Aniket Budhwani: measured on OPPO Enco Air5 Pro, Enco Free4 and realme Buds T500 Pro.
+- Amplura-Windows (Saurabh1616), MIT, Copyright (c) 2026 amarsakore: the second list of models. By its own account it is made from [RawS-Music](https://github.com/QFDY-GZC/RawS-Music) (Apache-2.0: device profiles and equalizer names of HeyMelody), oppo-pods (Noctalia community plugin, MIT, Copyright (c) 2026 osp54: noise layouts, realme product numbers) and QuickBuds (model names).
+- BudsPop (reedtang666), MIT, Copyright (c) 2026 BudsPop Contributors.
+- realme-buds-t200 (cobaltcub), MIT, Copyright (c) 2026 realme Buds T200 reverse-engineering contributors: recorded messages.
+- realme-buds-control (madesh-ops), MIT, Copyright (c) 2026 madesh-ops.
+- realme-buds-mac (kalki-kgp), MIT, Copyright (c) 2026 Krishna Paikine.
+- NordBudsWidget (akashlr92), MIT, Copyright (c) 2026 Akash L R.
+- Facts only: QuickBuds (spizganed, GPL-3.0): the first list of models, what owners of each model tried, and recorded messages; Gadgetbridge (AGPL-3.0): recorded messages.
+
+The two lists of models are not independent: both go back to the maker's app HeyMelody, and the second also took from the first.
 
 ## QCY
 
