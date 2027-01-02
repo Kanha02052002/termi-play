@@ -111,6 +111,8 @@ pub enum News {
     Moved { was: Option<Device>, now: Option<Device> },
     /// The earphones didn't do it.
     Unheeded(What),
+    /// The other program has the wish for the AirPods. Whether they followed, nobody says.
+    Handed,
     /// Why a switch of AirPods didn't work.
     Trouble(String),
 }
@@ -150,8 +152,8 @@ pub trait World: Send + Sync {
     fn open(&self, to: u64, at: At) -> Result<Box<dyn Wire>, No>;
     /// Since 1970. It goes on while the PC sleeps.
     fn now(&self) -> Duration;
-    /// Listen for what AirPods say to everybody, until `stop`.
-    fn listen(&self, o: &Output, stop: &AtomicBool, say: &dyn Fn(State));
+    /// Listen for what AirPods say to everybody, until `stop`. Each state comes with how long ago it was heard.
+    fn listen(&self, o: &Output, stop: &AtomicBool, say: &dyn Fn(State, Duration));
     /// The noise control of AirPods, when another program on this PC offers it.
     fn noise(&self) -> Option<Control>;
     fn set_noise(&self, choice: usize) -> Result<(), String>;
@@ -165,6 +167,7 @@ enum Said {
     /// What AirPods said to everybody, and what the program for their noise control says.
     Air(Box<State>, [Option<Heard>; 4]),
     Noise(Option<Control>, Option<usize>),
+    Handed,
     Trouble(String),
     Unheeded(What),
     Over(No),
@@ -349,8 +352,8 @@ impl Watch {
             } else {
                 let (w, s, b) = (world.clone(), stop.clone(), back.clone());
                 let _ = std::thread::Builder::new().name("earphones' air".into()).stack_size(512 << 10).spawn(move || {
-                    w.listen(&o, &s, &|mut state| {
-                        let parts = parts_of(&mut state, w.now());
+                    w.listen(&o, &s, &|mut state, ago| {
+                        let parts = parts_of(&mut state, w.now().saturating_sub(ago));
                         _ = b.send(In::Said(n, Said::Air(Box::new(state), parts)));
                     });
                 });
@@ -405,6 +408,7 @@ impl Watch {
                 self.view.controls = c.into_iter().filter(|c| !c.choices.is_empty()).collect();
                 self.view.wish = wish.map(|w| (What::Noise, w));
             }
+            Said::Handed => tell(News::Handed),
             Said::Trouble(e) => {
                 self.view.wish = None;
                 tell(News::Trouble(e));
@@ -441,9 +445,7 @@ fn noise(world: &dyn World, orders: &Receiver<Order>, stop: &AtomicBool, say: &d
         match order {
             Some(Order::Set(What::Noise, choice)) if told.as_ref().is_some_and(|c: &Control| choice < c.choices.len()) => {
                 say(Said::Noise(told.take(), Some(choice)));
-                if let Err(e) = world.set_noise(choice) {
-                    say(Said::Trouble(e));
-                }
+                say(world.set_noise(choice).map_or_else(Said::Trouble, |_| Said::Handed));
             }
             Some(Order::Set(what, _)) => say(Said::Unheeded(what)),
             _ => {}
@@ -673,6 +675,16 @@ impl Wire for Socket {
     }
 }
 
+#[cfg(not(alone))]
+impl Wire for super::le::Le {
+    fn send(&self, bytes: &[u8]) -> Result<(), String> {
+        super::le::Le::send(self, bytes)
+    }
+    fn recv(&self, wait: Duration) -> Result<Option<Vec<u8>>, String> {
+        super::le::Le::recv(self, wait)
+    }
+}
+
 /// The real one.
 #[cfg(not(alone))]
 pub struct Windows;
@@ -690,8 +702,11 @@ impl World for Windows {
     }
     fn open(&self, to: u64, at: At) -> Result<Box<dyn Wire>, No> {
         use crate::together::bluetooth as blue;
-        // Here `le` comes in. Until then, languages over Bluetooth LE are passed over.
-        let At::Service(service) = at else { return Err(No::Unknown) };
+        let service = match at {
+            At::Service(s) => s,
+            // Only opens what is paired, by itself.
+            At::Le(g) => return super::le::connect(to, g).map(|l| Box::new(l) as _).map_err(|e| if e.starts_with("Another program") { No::Refused } else if e.contains("offer the service") || e.starts_with("Windows has no") { No::Unknown } else { No::Silent }),
+        };
         // Never to something that isn't paired, or is elsewhere: that would call out for it.
         if !blue::here(to) {
             return Err(No::Lost);
@@ -699,13 +714,22 @@ impl World for Windows {
         let s = blue::open(to, service).map_err(|e| if blue::no_service(e) { No::Unknown } else { No::Refused })?;
         Ok(Box::new(Socket::new(s).map_err(|_| No::Lost)?))
     }
-    // Here `air` and `podpc` come in.
-    fn listen(&self, _o: &Output, _stop: &AtomicBool, _say: &dyn Fn(State)) {}
-    fn noise(&self) -> Option<Control> {
-        None
+    fn listen(&self, o: &Output, stop: &AtomicBool, say: &dyn Fn(State, Duration)) {
+        let Some(ears) = super::air::listen(o.product.map(|p| p.2)) else { return };
+        let mut last = None;
+        while !stop.load(Relaxed) {
+            if let Some((s, at)) = ears.now().filter(|n| Some(n.1) != last) {
+                last = Some(at);
+                say(s, at.elapsed());
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
-    fn set_noise(&self, _choice: usize) -> Result<(), String> {
-        Err("PodPC isn't on this PC any more.".into())
+    fn noise(&self) -> Option<Control> {
+        super::podpc::there().map(|p| p.control())
+    }
+    fn set_noise(&self, choice: usize) -> Result<(), String> {
+        super::podpc::there().ok_or("PodPC isn't on this PC any more.")?.set(choice)
     }
     fn now(&self) -> Duration {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()

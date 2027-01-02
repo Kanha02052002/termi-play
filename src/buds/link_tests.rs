@@ -105,8 +105,8 @@ impl World for Fake {
     fn now(&self) -> Duration {
         self.0.lock().unwrap().now
     }
-    fn listen(&self, _: &Output, _: &AtomicBool, say: &dyn Fn(State)) {
-        say(State { case: Some(Charge { percent: 50, charging: true }), ..State::default() });
+    fn listen(&self, _: &Output, _: &AtomicBool, say: &dyn Fn(State, Duration)) {
+        say(State { case: Some(Charge { percent: 50, charging: true }), ..State::default() }, Duration::from_secs(40));
     }
     fn noise(&self) -> Option<Control> {
         self.0.lock().unwrap().noise.clone()
@@ -392,12 +392,14 @@ fn it_can_be_switched_off() {
 fn airpods_are_listened_to_and_switched_by_the_other_program() {
     let mut b = Bench::new(bt("Somebody's AirPods", 1));
     b.until("case", |b| b.w.view.parts[2].is_some());
+    assert_eq!(b.w.view.parts[2].unwrap().at, 960, "the time it was heard");
     assert!(b.w.view.line == Line::Listening && b.w.view.controls.is_empty() && b.with(|m| m.opened.is_empty()));
     b.with(|m| m.noise = Some(Control { what: What::Noise, choices: vec!["Off", "On"], now: None }));
     b.order(Order::Again);
     b.until("offered", |b| !b.w.view.controls.is_empty());
     b.order(Order::Set(What::Noise, 1));
     b.until("switched", |b| b.w.view.controls.first().is_some_and(|c| c.now == Some(1)) && b.w.view.wish.is_none());
+    assert!(b.news.iter().any(|n| matches!(n, News::Handed)));
     b.with(|m| m.refuses = true);
     b.order(Order::Set(What::Noise, 0));
     b.until("told", |b| b.news.iter().any(|n| matches!(n, News::Trouble(e) if e == "No.")));
@@ -464,7 +466,7 @@ fn a_hanging_connection_holds_nothing_up() {
             Err(No::Refused)
         }
         fn now(&self) -> Duration { self.0.now() }
-        fn listen(&self, _: &Output, _: &AtomicBool, _: &dyn Fn(State)) {}
+        fn listen(&self, _: &Output, _: &AtomicBool, _: &dyn Fn(State, Duration)) {}
         fn noise(&self) -> Option<Control> { None }
         fn set_noise(&self, _: usize) -> Result<(), String> { Ok(()) }
     }

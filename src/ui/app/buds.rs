@@ -136,12 +136,12 @@ impl App {
                 note("TermiPlay only reads the battery of AirPods. Windows doesn't let programs send them anything, so noise cancelling can't be switched from here. Press and hold the stem of an AirPod instead."),
                 note("It is possible with PodPC, a free program by somebody else. It moves the Bluetooth radio of this PC to another driver, which can upset other Bluetooth devices. TermiPlay doesn't install it. If you do, the switch appears here."),
             ]),
-            Line::Listening => all.push(note("Switched through PodPC on this PC.")),
+            Line::Listening => all.push(note("Switched through PodPC on this PC. Which one is on now can't be seen here, and not every model has all of them.")),
             Line::Waiting(no) => {
                 all.push(Row::Warn(match no {
                     No::Refused => "They didn't take the connection. Another app may hold it, for example on your phone, or a second TermiPlay. Close that one. TermiPlay tries again by itself.",
                     No::Unknown => "They don't offer what TermiPlay needs to talk to them. Only what Windows knows is shown.",
-                    No::Silent => "They took the connection, but didn't answer. TermiPlay tries again later.",
+                    No::Silent => "They didn't answer. TermiPlay tries again later.",
                     No::Lost => "The connection ended. TermiPlay tries again by itself.",
                 }.into()));
                 all.push(job(BudsJob::Again, "Try again now".into()));
@@ -245,6 +245,7 @@ impl App {
                 self.held(1, |a| a.buds.view.wish = None);
                 self.warn("Not changed. Some earphones only switch while you wear them.");
             }
+            News::Handed => self.say("PodPC has passed it on. AirPods don't tell whether they did it."),
             News::Trouble(e) => {
                 self.held(1, |a| a.buds.view.wish = None);
                 self.warn(e);
