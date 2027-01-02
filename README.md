@@ -188,6 +188,8 @@ These are in the source here, but not yet in the released version that the insta
 
 **ListenBrainz and Last.fm:** TermiPlay can add the songs you hear to your list there. It is off until you sign in: press `i`, then "ListenBrainz and Last.fm". It sends title, artist, album if known, length and time, and nothing else. This includes YouTube videos and names taken from your files. A private switch stops it for as long as you like. Last.fm needs a free key of your own.
 
+**Headphones:** the last line shows what you listen on: speakers, wired or USB headphones, a screen, Bluetooth, or a sound output Windows doesn't describe. For earphones with a case it shows the battery of the left one, the right one and the case, for other Bluetooth headphones the one number that Windows knows. Press `U`, or click it, for the page with their own switches, such as noise cancelling. TermiPlay only connects to headphones that are paired with this PC and play its sound, and only to models it knows; to others it sends nothing. Of AirPods it shows the battery; their noise cancelling can only be switched here if you have installed PodPC, a program by somebody else. TermiPlay keeps the connection while you listen with them, because the battery in the last line needs it. With some models their app on your phone can't connect meanwhile: turn off "Connect to the headphones" on that page then. Headphones in the jack are shown as speakers when Windows can't tell them apart. The connection to the earphones has not yet been tried with real ones.
+
 ## From any other terminal
 
 While TermiPlay is open:

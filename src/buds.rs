@@ -1,7 +1,6 @@
 //! Earphones and other outputs: what kind it is, the battery of each part, and the switches the earphones have themselves.
 //! Each brand speaks its own language over Bluetooth. Here is what they have in common; `buds/<brand>.rs` only turns bytes
 //! into a `State` and wishes into bytes, so all of it can be tested without earphones.
-#![allow(dead_code)] // Until the connection and the page use it.
 
 #[cfg(not(alone))]
 pub mod air;
@@ -10,9 +9,15 @@ pub mod bose;
 pub mod fastpair;
 pub mod huawei;
 pub mod jbl;
+#[cfg(not(alone))]
+pub mod le;
+#[cfg(not(alone))]
+pub mod link;
 pub mod more;
 pub mod nothing;
 pub mod oppo;
+#[cfg(not(alone))]
+pub mod output;
 #[cfg(not(alone))]
 pub mod podpc;
 pub mod samsung;

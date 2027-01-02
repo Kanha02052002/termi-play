@@ -797,6 +797,7 @@ impl App {
             Job::Scrobble(j) => self.scrobble_job(j),
             Job::Smart(j) => self.smart_job(j),
             Job::Pod(j) => self.pod_job(j),
+            Job::Buds(j) => self.buds_job(j),
             _ => {}
         }
     }
