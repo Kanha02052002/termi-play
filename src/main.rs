@@ -38,6 +38,7 @@ mod tube;
 mod ui;
 mod update;
 mod win;
+mod follow;
 mod youtube;
 
 use crossterm::event::{self, Event as Input, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
@@ -224,6 +225,8 @@ fn run() -> Result<(), String> {
     app.show_history();
     app.downloads = store::load("downloads.json");
     app.music = store::load("music.json");
+    app.artists = ui::app::follow::Artists::new(store::load(follow::FILE));
+    app.artists.zone = win::zone();
     app.linked = [Service::Spotify, Service::YouTube].map(link::linked);
     (app.apple.can, app.apple.kept) = (apple::ready(), apple::has_login());
     app.restore(store::load::<Session>("session.json"));
@@ -303,6 +306,7 @@ fn run() -> Result<(), String> {
     main.forever(rx);
     mood::mark::all().close();
     main.save_session(true);
+    follow::keep(main.app.follow_close());
     main.engine.out.energy().save();
     main.engine.out.even().save();
     mood::all().save();
@@ -1193,6 +1197,11 @@ impl Main {
                 });
             }
             Cmd::Learn => self.learn(),
+            Cmd::Follow(o) => {
+                let now = self.app.clock;
+                self.app.artists.zone = win::zone();
+                self.aside(move |tx| follow::order(o, now, &|n| _ = tx.send(Msg::App(Event::Follow(n)))));
+            }
         }
     }
 

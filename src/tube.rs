@@ -293,19 +293,19 @@ impl<'de> Deserialize<'de> for Light {
     }
 }
 
-fn light(r: impl Read) -> Result<Value, String> {
+pub(crate) fn light(r: impl Read) -> Result<Value, String> {
     serde_json::from_reader(BufReader::with_capacity(32 << 10, r.take(LIMIT))).map(|l: Light| l.0).map_err(|e| if e.is_io() { "The connection broke off.".into() } else { CHANGED.into() })
 }
 
 /// Text from outside on one line: no control signs, and none that hide or turn letters.
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     let odd = |c: char| matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}');
     let s: String = s.chars().take(TITLE * 4).filter(|c| !odd(*c)).map(|c| if c.is_control() { ' ' } else { c }).collect();
     s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(TITLE).collect()
 }
 
 /// YouTube writes its texts in three ways.
-fn text(v: &Value) -> String {
+pub(crate) fn text(v: &Value) -> String {
     clean(&v["simpleText"].as_str().or(v["content"].as_str()).map_or_else(|| youtube::text(v), String::from))
 }
 
@@ -314,7 +314,7 @@ fn first(r: &Value, keys: &[&str]) -> String {
     keys.iter().map(|k| text(&r[*k])).find(|t| !t.is_empty()).unwrap_or_default()
 }
 
-fn channel_id(s: &str) -> bool {
+pub(crate) fn channel_id(s: &str) -> bool {
     s.len() == 24 && s.starts_with("UC") && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 

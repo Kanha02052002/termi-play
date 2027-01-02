@@ -147,6 +147,7 @@ impl App {
             o.extend(self.recent.iter().take(FEW).enumerate().map(|(i, t)| Row::Song(t, From::Recent(i))));
             o.extend([go(Page::Played, "Everything you played"), Row::Blank]);
         }
+        o.extend(self.follow_home());
         o.extend([head("PLAYLISTS"), Row::Do(Job::NewList, "New playlist".into(), None)]);
         let lists = self.shelves.iter().enumerate().filter(|(_, f)| !f.guest && !matches!(f.id, ListId::Downloads | ListId::Local));
         o.extend(lists.take(FEW).map(|(i, _)| Row::Shelf(i)));
@@ -170,6 +171,7 @@ impl App {
             o.push(Row::Blank);
         }
         o.extend([head("MORE"), Row::Do(Job::Press('W'), "Describe what you want to hear".into(), None), go(Page::Pc, "This PC: downloads and your own music"), go(Page::Settings, "Settings")]);
+        o.push(self.follow_link());
         o
     }
 
@@ -823,6 +825,7 @@ impl App {
                 Some((list("explore", &shelf.name, songs(shelf.items.len()).collect()), at))
             }
             From::Described(i) => Some((self.described.list.clone(), i)),
+            From::News(n) => self.follow_list(n),
             _ => None,
         }
     }

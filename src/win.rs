@@ -306,8 +306,44 @@ pub fn forget_secret(name: &str) {
     unsafe { CredDeleteW(wide(&format!("termi-play/{name}")).as_ptr(), CRED_TYPE_GENERIC, 0) };
 }
 
+/// Whether Windows says that this connection costs by the amount, has a limit, or is abroad. False when it can't say.
+pub fn metered() -> bool {
+    use windows::Win32::Networking::NetworkListManager::{INetworkCostManager, NLM_CONNECTION_COST_FIXED, NLM_CONNECTION_COST_OVERDATALIMIT, NLM_CONNECTION_COST_ROAMING, NLM_CONNECTION_COST_VARIABLE, NetworkListManager};
+    use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+    let costs = [NLM_CONNECTION_COST_FIXED, NLM_CONNECTION_COST_OVERDATALIMIT, NLM_CONNECTION_COST_ROAMING, NLM_CONNECTION_COST_VARIABLE].iter().fold(0, |all, c| all | c.0 as u32);
+    unsafe {
+        let mine = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let mut cost = 0;
+        if let Ok(m) = CoCreateInstance::<_, INetworkCostManager>(&NetworkListManager, None, CLSCTX_ALL) {
+            let _ = m.GetCost(&mut cost, std::ptr::null());
+        }
+        if mine {
+            CoUninitialize();
+        }
+        cost & costs != 0
+    }
+}
+
+/// Seconds from world time to the time of this PC, now.
+pub fn zone() -> i64 {
+    use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    unsafe {
+        let mut z: TIME_ZONE_INFORMATION = std::mem::zeroed();
+        // 1 is winter time, 2 is summer time.
+        let more = match GetTimeZoneInformation(&mut z) { 1 => z.StandardBias, 2 => z.DaylightBias, u32::MAX => return 0, _ => 0 };
+        -60 * (z.Bias + more) as i64
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_time_zone_is_told() {
+        let z = super::zone();
+        println!("{z} seconds from world time");
+        assert!(z % 900 == 0 && z.abs() <= 14 * 3600);
+    }
+
     use super::*;
 
     #[test]

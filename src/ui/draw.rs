@@ -15,6 +15,7 @@ use crate::queue::Repeat;
 
 mod focus;
 mod tube;
+mod follow;
 
 const TAB: [super::theme::Role; 3] = [H4, H2, H6];
 const HZ: [&str; 10] = ["31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz"];
@@ -245,6 +246,8 @@ impl Draw<'_> {
             Mode::Lyrics => "Lyrics",
             Mode::Focus => "Focus",
             Mode::Describe => "Describe it",
+            Mode::Artists => "Artists you follow",
+            Mode::Which => "Which artist",
             _ => "",
         };
         // The pages side by side, where there is room for their names.
@@ -679,6 +682,8 @@ impl Draw<'_> {
             Row::Sur(e) => self.surround_row(*e, i, from, y, room, bg, sel),
             Row::Song(t, From::Tube(n)) => self.tube_song(p, i, t, *n, x, y, w, bg, sel),
             Row::Tube(e) => self.tube_row(*e, i, x, y, w, bg, sel),
+            Row::Song(t, From::News(n)) => self.follow_song(p, i, t, *n, x, y, w, bg, sel),
+            Row::Follow(f) => self.follow_row(*f, p, i, x, y, w, bg, sel),
             Row::Song(t, f) => self.song(p, i, t, *f, x, y, w, bg, sel),
         }
     }
@@ -1251,6 +1256,21 @@ impl Draw<'_> {
                 (0, _) => vec![("enter", "play", Some(Enter), song), ("x", "remove", Some(Char('x')), mine), ("J/K or drag", "move", None, mine && a.queue.added.len() > 1), tab],
                 (2, _) => vec![("up/down", "scroll", None, true), ("L", "larger", Some(Char('L')), true), ("click a line", "go there", None, a.lit().is_some()), tab],
                 (_, Mode::Lyrics) => vec![("up/down", "scroll", None, true), ("click a line", "go there", None, a.lit().is_some()), ("y", if a.set.karaoke.on { "karaoke off" } else { "karaoke" }, Some(Char('y')), true), esc],
+                (_, Mode::Artists | Mode::Which) if !song => {
+                    use crate::ui::app::follow::FollowRow;
+                    let enter = match r {
+                        Some(Row::Follow(FollowRow::News(_))) => "open",
+                        Some(Row::Follow(FollowRow::Artist(_))) => "open their newest",
+                        Some(Row::Follow(FollowRow::Choice(n))) => if a.artists.follows(*n) { "stop following" } else { "follow" },
+                        _ => "choose",
+                    };
+                    let mut v = vec![("enter", enter, Some(Enter), r.is_some_and(Row::can))];
+                    if matches!(r, Some(Row::Follow(FollowRow::Artist(_)))) {
+                        v.push(("x", "stop following", Some(Char('x')), true));
+                    }
+                    v.extend([("up/down", "move", None, true), esc]);
+                    v
+                }
                 (_, Mode::Page(q)) if !song => {
                     let what = match r {
                         Some(Row::Set(s)) if App::steps(*s) => ("left/right", "change", None, true),
@@ -1286,7 +1306,15 @@ impl Draw<'_> {
             let s = self.s.right(a.w - 2, y, "all keys", th.pen(Dim));
             self.s.text(s - 2, y, 1, "?", th.pen(Accent).bold());
             self.s.hit(s - 3, y, 12, Act::Key(Char('?')));
-            s - 4
+            // What came while Home is open waits. This stays for as long as it does.
+            let mut end = s - 4;
+            if a.mode == Mode::Page(Page::Home) && a.artists.held() {
+                let s = self.s.right(end, y, "new music", th.pen(Dim));
+                self.s.text(s - 2, y, 1, "H", th.pen(Accent).bold());
+                self.s.hit(s - 2, y, 11, Act::Key(Char('H')));
+                end = s - 4;
+            }
+            end
         } else {
             a.w - 1
         };
