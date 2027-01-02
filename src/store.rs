@@ -84,6 +84,8 @@ pub struct Settings {
     pub offline: crate::keep::Rules,
     /// Connect to the headphones themselves, for their batteries and switches.
     pub earphones: bool,
+    /// What happens by itself around headphones.
+    pub habits: crate::buds::place::Habits,
 }
 
 /// How the YouTube page is used.
@@ -107,7 +109,7 @@ impl Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), karaoke: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), focus: Default::default(), ambient: String::new(), hearing: Default::default(), tube: Tube::default(), room_name: String::new(), room_late: 0, closed_apple: false, listen: None, beat: true, even: true, offline: Default::default(), earphones: true }
+        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), karaoke: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), focus: Default::default(), ambient: String::new(), hearing: Default::default(), tube: Tube::default(), room_name: String::new(), room_late: 0, closed_apple: false, listen: None, beat: true, even: true, offline: Default::default(), earphones: true, habits: Default::default() }
     }
 }
 
@@ -132,6 +134,7 @@ impl Settings {
         if self.offline == kept.offline {
             self.offline = file.offline;
         }
+        self.habits.theirs(&kept.habits, file.habits);
         let was = self.hearing.clone();
         if self.hearing == kept.hearing {
             self.hearing = file.hearing;

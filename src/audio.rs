@@ -167,6 +167,8 @@ struct Shared {
     /// Microseconds from now until the sound the device takes now is heard.
     late: AtomicU32,
     broken: AtomicBool,
+    /// Nothing is heard until it is clear which output this is.
+    hold: AtomicBool,
     moods: crate::mood::Moods,
     energy: Energy,
     /// Quiet and loud songs sound equally loud.
@@ -254,6 +256,7 @@ impl Output {
             heard: Mutex::new(Heard { last: vec![0.0; BACK], at: BACK as u64, from: BACK as u64, when: Instant::now() }),
             late: AtomicU32::new(0),
             broken: AtomicBool::new(false),
+            hold: AtomicBool::new(false),
             moods: crate::mood::all().clone(),
             energy: Energy::default(),
             even: Even::default(),
@@ -342,7 +345,7 @@ impl Output {
         if self.stream.is_some() && self.device.as_ref() == Some(&id) && !self.shared.broken.load(Relaxed) {
             return Ok(());
         }
-        self.stream = None;
+        (self.stream, self.device) = (None, None);
         self.shared.broken.store(false, Relaxed);
         let (s, e) = (self.shared.clone(), self.shared.clone());
         let mut dsp = Dsp::new(RATE);
@@ -709,6 +712,34 @@ impl Output {
         let r = self.shared.ring.lock().unwrap();
         !r.ended && r.sound.is_empty() && r.play.dry()
     }
+    /// The speakers are open, though they may be the wrong ones by now.
+    pub fn is_open(&self) -> bool {
+        self.stream.is_some()
+    }
+    pub fn plays_on(&self, id: &str) -> bool {
+        self.device.as_deref() == Some(id)
+    }
+    pub fn close(&mut self) {
+        (self.stream, self.device) = (None, None);
+        self.shared.broken.store(false, Relaxed);
+    }
+    /// Silence, in which the song doesn't go on.
+    pub fn set_hold(&self, on: bool) {
+        self.shared.hold.store(on, Relaxed);
+    }
+    pub fn held(&self) -> bool {
+        self.shared.hold.load(Relaxed)
+    }
+    /// As if it played on this one, without opening it.
+    #[cfg(test)]
+    pub fn pretend(&mut self, id: &str) {
+        self.device = Some(id.into());
+    }
+    /// As when Windows took the device away.
+    #[cfg(test)]
+    pub fn break_off(&self) {
+        self.shared.broken.store(true, Relaxed);
+    }
     pub fn broken(&self) -> bool {
         self.shared.broken.load(Relaxed)
     }
@@ -881,7 +912,9 @@ fn fill(s: &Shared, dsp: &mut Dsp, out: &mut [f32]) {
     let k = s.karaoke.load(Relaxed);
     dsp.set_karaoke(karaoke::Settings { on: k > 0, strength: k.saturating_sub(1) });
     dsp.set_volume(s.volume.load(Relaxed));
-    if !s.paused.load(Relaxed) && !s.desk.on() {
+    // Windows moves the sound to the next output by itself, before anybody here knows which one that is: until then it is silent.
+    let lost = s.broken.load(Relaxed) || s.hold.load(Relaxed);
+    if !s.paused.load(Relaxed) && !s.desk.on() && !lost {
         let mut ring = s.ring.lock().unwrap();
         let r = &mut *ring;
         let change = r.until(out.len() / 2);

@@ -110,7 +110,7 @@ pub struct Device {
 }
 
 fn device(o: &Output) -> Device {
-    Device { key: o.address.map_or_else(|| o.id.clone(), |a| format!("bluetooth:{a:012x}")), kind: o.kind, name: o.name.clone() }
+    Device { key: o.key(), kind: o.kind, name: o.name.clone() }
 }
 
 pub enum News {

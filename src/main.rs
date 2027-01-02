@@ -301,6 +301,7 @@ fn run() -> Result<(), String> {
     main.app.hear.desk = main.engine.out.desk();
     main.command(Cmd::Hearing);
     main.command(Cmd::Even);
+    main.command(Cmd::Habits);
     let keys = Mutex::new(main.tx.clone());
     main.panel = media::Panel::new(move |p| {
         let _ = keys.lock().unwrap().send(Msg::Press(p));
@@ -628,6 +629,13 @@ impl Main {
             pace.step("late");
             self.arrive(&mut batch);
             self.engine.watch();
+            // Before anything else is done: a pause, and the volume of this output, come before its first sound.
+            if let Some(m) = self.engine.moved.take() {
+                self.news();
+                self.app.output_moved(m.gone, m.key);
+                self.commands();
+                self.engine.follow();
+            }
             pace.step("sound device");
             if self.engine.spotify.as_ref().is_some_and(|s| s.dead()) {
                 self.engine.spotify_gone();
@@ -1261,6 +1269,11 @@ impl Main {
                     b.order(o);
                 }
             }
+            Cmd::Near(o) => {
+                let tx = self.tx.clone();
+                buds::near::work(o, move |n| _ = tx.send(Msg::App(Event::Near(n))));
+            }
+            Cmd::Habits => self.engine.set_habits(self.app.set.habits.gone, self.app.set.habits.apart),
             Cmd::Pod(o) => self.aside(move |tx| podcast::work(o, |n| _ = tx.send(Msg::App(Event::Pod(n))))),
         }
     }
@@ -1425,6 +1438,10 @@ impl Main {
     /// A media key was pressed.
     fn press(&mut self, p: media::Press) {
         use media::Press::*;
+        // Many earphones send a key of their own when one is taken out, and Windows turns it into the opposite of what is now.
+        if matches!(p, PlayPause | Play | Pause) && self.app.ears_echo() {
+            return;
+        }
         match p {
             PlayPause => self.app.set_playing(!self.app.means_to_play()),
             Play => self.app.set_playing(true),
@@ -1665,8 +1682,12 @@ impl Main {
             // Another window may have signed in or out since; only a change made here counts.
             if let Some(s) = store::news("config.json", &self.kept.0) {
                 let (was, even) = ((self.app.set.listen, self.app.set.mixes()), self.app.set.even);
+                let habits = self.app.set.habits.clone();
                 if self.app.set.theirs(&self.kept.0, s) {
                     self.app.cmds.push(Cmd::Hearing);
+                }
+                if self.app.set.habits != habits {
+                    self.app.cmds.push(Cmd::Habits);
                 }
                 if self.app.set.even != even {
                     self.app.cmds.push(Cmd::Even);

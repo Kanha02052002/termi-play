@@ -14,6 +14,10 @@ pub mod jbl;
 pub mod le;
 #[cfg(not(alone))]
 pub mod link;
+#[cfg(not(alone))]
+pub mod near;
+#[cfg(not(alone))]
+pub mod place;
 pub mod more;
 pub mod nothing;
 pub mod oppo;

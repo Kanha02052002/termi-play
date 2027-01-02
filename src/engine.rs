@@ -1,5 +1,6 @@
 //! Plays songs: gets them ready, hands them to the speakers, and reports what happened.
 use crate::audio::{Feed, Output};
+use crate::buds::place::{self, Answer, Place};
 use crate::dsp::{Equalizer, FFT};
 use crate::model::{Service, Track};
 use crate::mood::mark::Played;
@@ -16,6 +17,18 @@ use std::time::{Duration, Instant};
 
 /// A song that is open, or the reason it isn't. The bool says it will never work.
 pub type Opened = Result<Box<Song>, (String, bool)>;
+
+/// The music comes to another output.
+#[derive(Debug, PartialEq)]
+pub struct Moved {
+    /// The headphones are gone: it should wait.
+    pub gone: bool,
+    /// Which one it is now, when that is known and new.
+    pub key: Option<String>,
+}
+
+/// Windows needs milliseconds for the answer. After this the music doesn't wait for it.
+const PATIENCE: Duration = Duration::from_secs(3);
 
 pub enum News {
     Started(Track),
@@ -60,9 +73,20 @@ pub struct Engine {
     jobs: u64,
     wanted: Option<(Track, f64)>,
     told: bool,
-    checked: Instant,
-    /// The answer to which speakers are in use, while Windows is asked.
-    asked: Option<Receiver<Option<String>>>,
+    /// None: ask at once.
+    checked: Option<Instant>,
+    /// The answer to which speakers are in use, while Windows is asked, and since when.
+    asked: Option<(Receiver<Answer>, Instant)>,
+    /// It takes too long, so the music didn't wait for it.
+    tired: bool,
+    outputs: Arc<dyn place::World>,
+    /// Where the music plays, as far as that is known.
+    here: Option<Place>,
+    /// Pause when the headphones are gone; and each output has its own volume.
+    guard: bool,
+    apart: bool,
+    /// The sound has to go elsewhere. Once the screen knows, `follow` takes it there.
+    pub moved: Option<Moved>,
     pub spotify: Option<crate::spotify::Spotify>,
     pub news: Vec<News>,
     /// Saved copies of YouTube songs, by the song's id.
@@ -288,7 +312,7 @@ impl Engine {
     pub fn new(tx: Sender<Msg>, eq: Equalizer, around: Surround, volume: u16) -> Engine {
         let out = Output::new();
         out.set_volume(volume);
-        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), asked: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, twins: Twins::default(), next: None, owed: None, again: false, later: None, copy: None, sound: 0, cue: None, kept: None, even: false, #[cfg(test)] deaf: false }
+        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Some(Instant::now()), asked: None, tired: false, outputs: Arc::new(place::Windows), here: None, guard: false, apart: false, moved: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, twins: Twins::default(), next: None, owed: None, again: false, later: None, copy: None, sound: 0, cue: None, kept: None, even: false, #[cfg(test)] deaf: false }
     }
 
     /// What plays or is about to must be found again.
@@ -569,6 +593,11 @@ impl Engine {
         if self.deaf {
             return true;
         }
+        // Whether it may go on at another output is decided in `watch`, in a moment.
+        if self.out.is_open() {
+            return true;
+        }
+        self.checked = None;
         if let Err(e) = self.out.open(&self.eq, &self.around) {
             self.wanted = None;
             self.fade = 0.0;
@@ -576,6 +605,8 @@ impl Engine {
             self.news.push(News::Failed(t.clone(), e, false));
             return false;
         }
+        // Its own volume comes before its first sound.
+        self.out.set_hold(self.apart);
         true
     }
 
@@ -987,32 +1018,71 @@ impl Engine {
             self.news.push(News::Ended);
         }
         // Follow a change of headphones or speakers.
-        let wait = if self.out.broken() { 300 } else { 2000 };
+        let wait = if self.out.broken() || self.out.held() { 300 } else { 2000 };
         let desk = self.out.desk();
         if self.out.broken() {
             desk.lose();
         }
-        if (self.now.is_some() || desk.on()) && self.checked.elapsed() > Duration::from_millis(wait) {
-            self.checked = Instant::now();
+        if (self.now.is_some() || desk.on() || self.apart || self.out.broken()) && self.checked.is_none_or(|c| c.elapsed() > Duration::from_millis(wait)) {
+            self.checked = Some(Instant::now());
             if self.asked.is_none() {
                 let (tx, rx) = std::sync::mpsc::channel();
-                self.asked = Some(rx);
-                let _ = std::thread::Builder::new().name("speakers".into()).stack_size(256 << 10).spawn(move || tx.send(Output::default_id()));
+                (self.asked, self.tired) = (Some((rx, Instant::now())), false);
+                let (w, here) = (self.outputs.clone(), self.here.clone());
+                let _ = std::thread::Builder::new().name("speakers".into()).stack_size(512 << 10).spawn(move || tx.send(place::ask(here.as_ref(), &*w)));
             }
         }
-        match self.asked.as_ref().map(|a| a.try_recv()) {
-            Some(Ok(id)) => {
+        let was = self.here.as_ref().filter(|h| self.guard && h.private() && self.out.plays_on(&h.id)).is_some();
+        match self.asked.as_ref().map(|a| (a.0.try_recv(), a.1.elapsed())) {
+            Some((Ok(a), _)) => {
                 self.asked = None;
-                if self.out.elsewhere(id.as_ref()) {
+                let elsewhere = self.out.elsewhere(a.id.as_ref());
+                if elsewhere {
                     desk.lose();
                 }
-                if self.now.is_some() && self.out.elsewhere(id.as_ref()) {
-                    let _ = self.out.open(&self.eq, &self.around);
+                let key = a.place.as_ref().map(|p| p.key.clone());
+                // Without any output there is nothing to compare the next one with.
+                if a.place.is_some() || a.id.is_none() {
+                    self.here = a.place;
+                }
+                let gone = was && a.gone;
+                if gone || key.is_some() || elsewhere || self.out.held() {
+                    self.moved = Some(Moved { gone, key });
                 }
             }
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => self.asked = None,
+            Some((Err(std::sync::mpsc::TryRecvError::Disconnected), _)) => self.asked = None,
+            // Nobody knows whether the headphones are still there, so this counts as gone.
+            Some((_, since)) if since > PATIENCE && !self.tired && (self.out.broken() || self.out.held()) => {
+                self.tired = true;
+                self.moved = Some(Moved { gone: was && self.out.broken(), key: None });
+            }
             _ => {}
         }
+    }
+
+    /// Let the sound go where Windows plays now. Volume and equalizer are right by now, and it is paused if it has to be.
+    pub fn follow(&mut self) {
+        #[cfg(test)]
+        if self.deaf {
+            self.out.close();
+            return self.out.set_hold(false);
+        }
+        if self.now.is_some() {
+            let _ = self.out.open(&self.eq, &self.around);
+        } else if self.out.broken() && !self.out.desk().on() {
+            self.out.close();
+        }
+        self.out.set_hold(false);
+    }
+
+    /// What the settings say about headphones that are gone, and about a volume for each output.
+    pub fn set_habits(&mut self, guard: bool, apart: bool) {
+        self.guard = guard;
+        if apart && !self.apart {
+            // Told once more which one it is.
+            (self.here, self.checked) = (None, None);
+        }
+        self.apart = apart;
     }
 
     /// A song of Spotify or Apple Music is playing from YouTube.
@@ -1088,6 +1158,125 @@ mod tests {
         assert!(out[2000..].iter().all(|x| *x == 0.0), "it is silent");
     }
 
+    /// The output Windows plays to, and all that are there.
+    struct Outs(Mutex<(Option<crate::buds::output::Output>, Vec<String>)>);
+
+    impl place::World for Outs {
+        fn id(&self) -> Option<String> {
+            self.0.lock().unwrap().0.as_ref().map(|o| format!("wasapi:{}", o.id))
+        }
+        fn look(&self) -> Option<crate::buds::output::Output> {
+            self.0.lock().unwrap().0.clone()
+        }
+        fn there(&self, id: &str) -> bool {
+            self.0.lock().unwrap().1.iter().any(|x| x == id)
+        }
+    }
+
+    /// A song plays in headphones, and the engine knows that.
+    fn in_headphones(guard: bool, apart: bool) -> (Engine, Arc<Outs>) {
+        let outs = Arc::new(Outs(Mutex::default()));
+        let mut e = Engine::new(channel().0, Equalizer::default(), Surround::default(), 50);
+        (e.deaf, e.outputs) = (true, outs.clone());
+        e.set_habits(guard, apart);
+        to(&outs, "head", &["head", "speakers"]);
+        e.turn = e.out.start(10.0);
+        e.now = Some((Track { service: Service::YouTube, id: "x".into(), title: "x".into(), artist: "x".into(), secs: 200, cover: None }, Player::YouTube(channel().0, Arc::default())));
+        assert!(e.out.feed().push(e.turn, &[0.1; 88200]));
+        e.out.pretend("wasapi:head");
+        e.checked = None;
+        assert!(answer(&mut e).is_some_and(|m| !m.gone && m.key.is_some()));
+        (e, outs)
+    }
+
+    fn to(outs: &Outs, id: &str, there: &[&str]) {
+        use crate::buds::output::{Kind, Output};
+        let kind = if id == "head" { Kind::Wired } else { Kind::Speakers };
+        *outs.0.lock().unwrap() = (Some(Output { id: id.into(), kind, name: id.into(), address: None, services: vec![], product: None, battery: None }), there.iter().map(|s| s.to_string()).collect());
+    }
+
+    /// What is told after Windows was asked once.
+    fn answer(e: &mut Engine) -> Option<Moved> {
+        e.checked = None;
+        for _ in 0..2000 {
+            e.watch();
+            if e.asked.is_none() || e.moved.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        e.moved.take()
+    }
+
+    #[test]
+    fn nothing_is_heard_from_the_speakers_when_the_headphones_are_gone() {
+        for (guard, there, gone) in [(true, &["speakers"][..], true), (true, &["speakers", "head"][..], false), (false, &["speakers"][..], false)] {
+            let (mut e, outs) = in_headphones(guard, false);
+            let (mut d, mut tone, mut out) = (crate::dsp::Dsp::new(RATE), crate::hearing::Tone::new(&e.out.desk()), vec![0.0; 8820]);
+            e.out.pull(&mut d, &mut tone, &mut out);
+            assert!(out.iter().any(|x| *x != 0.0));
+            let mut rest = crate::dsp::Dsp::new(RATE);
+            let at = e.out.position();
+            // Windows plays on through the speakers by itself. That is silent, and the song waits.
+            to(&outs, "speakers", there);
+            e.out.break_off();
+            e.out.pull(&mut rest, &mut tone, &mut out);
+            assert!(out.iter().all(|x| *x == 0.0));
+            assert!((e.out.position() - at).abs() < 0.02, "{} {at}", e.out.position());
+            let m = answer(&mut e).expect("it has to go elsewhere");
+            assert!(m.gone == gone && m.key.is_some(), "{guard} {there:?}");
+            e.out.set_paused(m.gone);
+            e.follow();
+            e.out.pull(&mut rest, &mut tone, &mut out);
+            assert_eq!(out.iter().all(|x| *x == 0.0), gone);
+        }
+    }
+
+    #[test]
+    fn the_volume_of_an_output_comes_before_its_first_sound() {
+        let (mut e, outs) = in_headphones(true, true);
+        to(&outs, "speakers", &["speakers"]);
+        e.out.set_hold(true);
+        let (mut d, mut tone, mut out) = (crate::dsp::Dsp::new(RATE), crate::hearing::Tone::new(&e.out.desk()), vec![0.0; 882]);
+        e.out.pull(&mut d, &mut tone, &mut out);
+        assert!(out.iter().all(|x| *x == 0.0) && e.out.held());
+        // Nothing plays yet, and still it is known which one it is.
+        e.now = None;
+        assert!(answer(&mut e).is_some_and(|m| m.key.is_some()));
+        assert!(e.out.held(), "until the volume is set");
+        e.follow();
+        assert!(!e.out.held());
+    }
+
+    #[test]
+    fn windows_that_does_not_answer_is_not_waited_for() {
+        struct Hangs;
+        impl place::World for Hangs {
+            fn id(&self) -> Option<String> {
+                std::thread::sleep(Duration::from_secs(20));
+                None
+            }
+            fn look(&self) -> Option<crate::buds::output::Output> {
+                None
+            }
+            fn there(&self, _: &str) -> bool {
+                false
+            }
+        }
+        let (mut e, _outs) = in_headphones(true, false);
+        e.outputs = Arc::new(Hangs);
+        e.out.break_off();
+        e.checked = None;
+        e.watch();
+        assert!(e.moved.is_none());
+        let Some(long) = Instant::now().checked_sub(PATIENCE * 2) else { return };
+        e.asked.as_mut().unwrap().1 = long;
+        e.watch();
+        assert_eq!(e.moved.take(), Some(Moved { gone: true, key: None }));
+        e.watch();
+        assert!(e.moved.is_none(), "told once, and no second thread is started");
+    }
+
     /// A file of drums, what is known of it, and its track.
     fn drums(name: &str, bpm: f64, first: f64, secs: u32) -> Track {
         let path = std::env::temp_dir().join(format!("termi-play-beat-{name}-{}.wav", std::process::id()));
@@ -1126,7 +1315,7 @@ mod tests {
         let (a, b) = (drums(&format!("{name}-a"), 120.0, 0.137, 70), drums(&format!("{name}-b"), 124.0, 0.21, 62));
         let mut e = Engine::new(channel().0, Equalizer::default(), Surround::default(), 100);
         // Nobody asks for the speakers here.
-        e.checked = Instant::now() + Duration::from_secs(3600);
+        e.checked = Some(Instant::now() + Duration::from_secs(3600));
         e.turn = e.out.start(50.0);
         let song = |t: &Track| Box::new(Song::open_file(Path::new(&*t.id)).unwrap());
         let s = song(&a);
@@ -1451,7 +1640,7 @@ mod tests {
             }
             let mut e = Engine::new(channel().0, Equalizer::default(), Surround::default(), 100);
             e.deaf = true;
-            e.checked = Instant::now() + Duration::from_secs(3600);
+            e.checked = Some(Instant::now() + Duration::from_secs(3600));
             let t = |id: &str| Track { service: Service::YouTube, id: format!("{kind} {id}").into(), title: id.into(), artist: "".into(), secs: 200, cover: None };
             e.turn = e.out.start(150.0);
             e.now = Some((t("a"), Player::YouTube(channel().0, Arc::default())));

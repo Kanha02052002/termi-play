@@ -30,6 +30,11 @@ pub struct Output {
 }
 
 impl Output {
+    /// The same whenever this device is back. Of a Bluetooth device it holds the address, so it isn't for the log.
+    pub fn key(&self) -> String {
+        self.address.map_or_else(|| self.id.clone(), |a| format!("bluetooth:{a:012x}"))
+    }
+
     pub fn airpods(&self) -> bool {
         matches!(self.product, Some((1, 0x004c, _) | (2, 0x05ac, _))) || self.name.to_lowercase().contains("airpods")
     }
@@ -98,16 +103,16 @@ fn product(node: &str) -> Option<(u16, u16, u16)> {
 }
 
 #[cfg(not(alone))]
-pub use ask::{Com, id, look};
+pub use ask::{Com, blue_all, id, look, there};
 
 #[cfg(not(alone))]
 mod ask {
     use super::{Output, address, kind, product, service};
     use windows::Win32::Foundation::PROPERTYKEY;
-    use windows::Win32::Media::Audio::{IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
+    use windows::Win32::Media::Audio::{DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_UNPLUGGED, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
     use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ};
     use windows::Win32::System::Variant::VT_UI4;
-    use windows_core::GUID;
+    use windows_core::{GUID, HSTRING};
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT, CM_Get_DevNode_PropertyW, CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS};
     use windows_sys::Win32::Foundation::DEVPROPKEY;
 
@@ -143,15 +148,40 @@ mod ask {
         }
     }
 
-    fn output() -> Option<(IMMDevice, String)> {
+    fn all() -> Option<IMMDeviceEnumerator> {
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() }
+    }
+
+    fn named(d: IMMDevice) -> Option<(IMMDevice, String)> {
         unsafe {
-            let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-            let d = all.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
             let p = d.GetId().ok()?;
             let id = p.to_string().ok();
             CoTaskMemFree(Some(p.0.cast()));
             Some((d, id?))
         }
+    }
+
+    fn output() -> Option<(IMMDevice, String)> {
+        named(unsafe { all()?.GetDefaultAudioEndpoint(eRender, eConsole).ok()? })
+    }
+
+    /// Whether this output can play now: plugged in, or connected.
+    pub fn there(id: &str) -> bool {
+        // The sound's own threads don't have Windows' parts ready.
+        let _com = Com::new();
+        all().and_then(|a| unsafe { a.GetDevice(&HSTRING::from(id)).ok()?.GetState().ok() }) == Some(DEVICE_STATE_ACTIVE)
+    }
+
+    /// Every paired Bluetooth output, and whether it is connected.
+    pub fn blue_all() -> Vec<(Output, bool)> {
+        let on = DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_UNPLUGGED.0);
+        let Some(list) = all().and_then(|a| unsafe { a.EnumAudioEndpoints(eRender, on).ok() }) else { return Vec::new() };
+        let n = unsafe { list.GetCount() }.unwrap_or(0).min(64);
+        (0..n).filter_map(|i| {
+            let (d, id) = named(unsafe { list.Item(i).ok()? })?;
+            let on = unsafe { d.GetState() } == Ok(DEVICE_STATE_ACTIVE);
+            about(d, id, true).map(|o| (o, on))
+        }).collect()
     }
 
     /// Which output it is now. Quick.
@@ -215,6 +245,11 @@ mod ask {
     /// Everything Windows has about the output it plays to.
     pub fn look() -> Option<Output> {
         let (device, id) = output()?;
+        about(device, id, false)
+    }
+
+    /// `only`: nothing but Bluetooth is wanted.
+    fn about(device: IMMDevice, id: String, only: bool) -> Option<Output> {
         let end = node(&format!("SWD\\MMDEVAPI\\{id}"));
         let of = |k: &DEVPROPKEY| property(end?, k);
         let parent = of(&PARENT).map(|b| text(&b)).unwrap_or_default();
@@ -222,6 +257,8 @@ mod ask {
         let mut o = Output { id, kind: kind(form(&device), bus, None, ""), name: of(&NAME).map(|b| text(&b)).unwrap_or_default(), address: None, services: Vec::new(), product: None, battery: None };
         if bus.to_ascii_uppercase().starts_with("BTH") {
             blue(&mut o, &parent, of(&THING), form(&device), bus);
+        } else if only {
+            return None;
         }
         o.name = crate::together::clean(&o.name, 60);
         Some(o)
