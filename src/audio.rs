@@ -1,6 +1,7 @@
 //! The one output device. Both services push sound into a short buffer; the device takes it from there.
 use crate::dsp::{Dsp, Equalizer, FFT};
 use crate::energy::Energy;
+use crate::even::{Even, boost};
 use crate::karaoke;
 use crate::mix::{self, Glide, Hand, Hits, Low, Plan};
 use crate::practice::{KEPT, Mark, Play};
@@ -106,6 +107,14 @@ impl Ring {
         self.old.as_mut().filter(|o| o.turn == turn).map(|o| &mut o.sound)
     }
 
+    /// How this song is played, if it still is or soon will be.
+    fn song(&mut self, turn: u64) -> Option<&mut Play> {
+        if self.turn == turn {
+            return Some(&mut self.play);
+        }
+        self.next.as_mut().filter(|n| n.turn == turn).map(|n| &mut n.play).or(self.old.as_mut().filter(|o| o.turn == turn).map(|o| &mut o.play))
+    }
+
     /// How many of the next frames belong to this song alone, when the next one comes in within so many; and whether it comes in because this one is over.
     fn until(&mut self, frames: usize) -> Option<(usize, bool)> {
         let n = self.next.as_mut().filter(|n| n.fits != Some(false))?;
@@ -160,6 +169,8 @@ struct Shared {
     broken: AtomicBool,
     moods: crate::mood::Moods,
     energy: Energy,
+    /// Quiet and loud songs sound equally loud.
+    even: Even,
     /// A new hearing profile, and the tones of its test.
     ears: Mutex<Option<Option<Curves>>>,
     desk: Arc<Desk>,
@@ -183,7 +194,12 @@ impl Feed {
     pub fn push(&self, turn: u64, mut sound: &[f32]) -> bool {
         self.0.energy.add(turn, sound);
         self.0.moods.add(turn, sound);
+        let gain = self.0.even.add(turn, sound);
         let mut r = self.0.ring.lock().unwrap();
+        // It can have been switched off in this very moment.
+        if let Some(p) = gain.filter(|_| self.0.even.on()).and_then(|g| r.song(turn).map(|p| (p, g))) {
+            p.0.even.aim(p.1);
+        }
         while !sound.is_empty() {
             let Some(to) = r.of(turn) else { return false };
             let n = (HOLD - to.len().min(HOLD)).min(sound.len());
@@ -200,6 +216,7 @@ impl Feed {
     pub fn end(&self, turn: u64) {
         self.0.energy.end(turn);
         self.0.moods.end(turn);
+        self.0.even.end(turn);
         let mut r = self.0.ring.lock().unwrap();
         if r.turn == turn {
             r.ended = true;
@@ -238,6 +255,7 @@ impl Output {
             broken: AtomicBool::new(false),
             moods: crate::mood::all().clone(),
             energy: Energy::default(),
+            even: Even::default(),
             ears: Mutex::new(None),
             desk: Arc::default(),
         });
@@ -256,6 +274,32 @@ impl Output {
     /// How loud the songs are at each place.
     pub fn energy(&self) -> Energy {
         self.shared.energy.clone()
+    }
+
+    /// How loud the songs are as a whole, and the gain of each.
+    pub fn even(&self) -> Even {
+        self.shared.even.clone()
+    }
+
+    /// The sound of this turn will be this song's. To be told before any of it comes, so that its gain is there from the first sample.
+    pub fn level(&self, turn: u64, t: &crate::model::Track, at: f64, other: u64, eq: &Equalizer, around: &Surround) {
+        let gain = self.shared.even.begin(turn, t, at, other, boost(self.shared.volume.load(Relaxed), eq, around.kind != crate::spatial::Kind::Off));
+        if let Some(p) = self.shared.ring.lock().unwrap().song(turn) {
+            p.even.set(gain);
+        }
+    }
+
+    pub fn set_even(&self, on: bool) {
+        let all = self.shared.even.switch(on);
+        let mut r = self.shared.ring.lock().unwrap();
+        for (turn, gain) in all {
+            if let Some(p) = r.song(turn) {
+                p.even.switch(gain);
+            }
+        }
+        if let Some(o) = r.old.as_mut().filter(|_| !on) {
+            o.play.even.switch(0.0);
+        }
     }
 
     fn default_device() -> Option<(cpal::Device, String)> {
@@ -310,7 +354,9 @@ impl Output {
 
     /// Another place in the same song. A part that is repeated stays.
     pub fn jump(&self, at_secs: f64) -> u64 {
-        self.begin(at_secs, 0.0, true)
+        let (was, turn) = (self.turn(), self.begin(at_secs, 0.0, true));
+        self.shared.even.jump(was, turn, at_secs);
+        turn
     }
 
     /// The same, while the song before fades out for so many seconds.
@@ -326,6 +372,7 @@ impl Output {
         std::mem::swap(&mut r.play, &mut play);
         if same {
             r.play.take_part(&mut play);
+            r.play.even = play.even;
         } else {
             r.song += 1;
         }
@@ -481,6 +528,12 @@ impl Output {
     #[cfg(test)]
     pub fn speed(&self) -> f64 {
         self.shared.ring.lock().unwrap().play.stretch.speed()
+    }
+
+    /// The gain of the newest song, in dB.
+    #[cfg(test)]
+    pub fn gain(&self) -> f32 {
+        self.shared.ring.lock().unwrap().play.even.now()
     }
 
     /// Start or end a part that is repeated, or let it go. Gives the second to jump to when its sound isn't here.

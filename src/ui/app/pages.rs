@@ -271,6 +271,7 @@ impl App {
         let mut o = vec![head("PLAYING")];
         o.extend([Fade, Beat, Switch, Endless, Skip, Lyrics].map(Row::Set));
         o.push(press('N', "Focus: work and breaks in turns"));
+        o.push(Row::Set(Even));
         o.extend([press('E', "Equalizer"), press('S', "Surround sound"), press('y', if self.set.karaoke.on { "Turn karaoke off" } else { "Karaoke" }), Row::Set(Singer), press('Y', "Speed, pitch and repeating a part"), Row::Blank, head("DOWNLOADS")]);
         o.extend([Dir, Name, Folders, AtOnce, Exists, PlaySaved, Tags, Cover, Words].map(Row::Set));
         o.extend([Row::Blank, head("LOOK")]);
@@ -307,6 +308,7 @@ impl App {
             SetRow::Ambient => ("Ambient light", self.ambient_set().into(), "the cover's colours around the edges: off, soft or full"),
             SetRow::Speed | SetRow::Pitch | SetRow::Loop => self.practice_row(r),
             SetRow::Listen => ("Listen ahead", on(s.listen == Some(true)), "listen to the music on this PC in the background, to find songs by a description"),
+            SetRow::Even => self.even_row(),
         }
     }
 
@@ -355,6 +357,10 @@ impl App {
             SetRow::Listen => {
                 s.listen = Some(s.listen != Some(true));
                 self.cmds.push(Cmd::Learn);
+            }
+            SetRow::Even => {
+                s.even = !s.even;
+                self.cmds.push(Cmd::Even);
             }
             SetRow::Dir => {
                 let was = s.saving.dir.as_ref().map_or(String::new(), |p| p.display().to_string());

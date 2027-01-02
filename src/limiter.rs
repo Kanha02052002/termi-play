@@ -82,6 +82,11 @@ impl Limiter {
         (l * gain, r * gain)
     }
 
+    #[cfg(test)]
+    pub fn gain(&self) -> f32 {
+        self.gain
+    }
+
     /// Frames between in and out.
     pub fn delay(&self) -> usize {
         self.late.len()

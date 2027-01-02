@@ -78,7 +78,7 @@ pub fn all() -> &'static Moods {
 }
 
 /// Names a song by a number, so the file holds no titles, paths or addresses. It must stay the same for ever (FNV-1a), and is the same as in the energy line.
-fn key(t: &Track) -> u64 {
+pub(crate) fn key(t: &Track) -> u64 {
     t.service.name().bytes().chain([0]).chain(t.id.bytes()).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
@@ -333,6 +333,11 @@ pub struct Item {
 impl Item {
     pub fn key(&self) -> u64 {
         self.key
+    }
+
+    /// Which sound the file gives, with this stamp.
+    pub fn other(&self, stamp: u64) -> u64 {
+        self.other.unwrap_or(stamp)
     }
 
     /// Nothing at all is known of it.

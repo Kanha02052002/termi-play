@@ -173,6 +173,12 @@ impl Dsp {
         self.karaoke.delay() + self.limiter.delay()
     }
 
+    /// How far the limiter holds the sound down now.
+    #[cfg(test)]
+    pub fn held(&self) -> f32 {
+        1.0 - self.limiter.gain()
+    }
+
     /// Frames between what `heard` sees and out.
     pub fn rest(&self) -> usize {
         self.limiter.delay()

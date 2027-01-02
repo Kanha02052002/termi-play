@@ -491,7 +491,7 @@ fn a_file_that_ended_the_program_is_not_read_again() {
     m.read_next(Some(true), false);
     let next = || { let mut n = m.next(&t, &p).unwrap(); n.mains = || true; n };
     let todo = || { let mut l = m.todo([(t.clone(), p.clone())].into_iter()); l.mains = || true; l };
-    r.read(&t, p.clone(), m.want(&t, 0));
+    r.read(&t, p.clone(), m.want(&t, 0), None);
     r.soon(next());
     r.idle(todo());
     assert!(wait(|| m.1.now() == (State::Done, 0, 1, 1)), "{:?}", m.1.now());
@@ -911,4 +911,29 @@ fn live_judged_songs() {
             Err(e) => println!("{words}: {e}"),
         }
     }
+}
+
+/// The song that plays next is read for its loudness also when its tempo is known, but the others aren't read again for that.
+#[test]
+fn the_next_song_is_read_for_its_loudness_too() {
+    let p = wav("loud", &drums(steady(120.0, 0.2), 35.0, 0.5).stereo());
+    let (m, r, t, even) = (Moods::default(), reader(), song("a", 35), crate::even::Even::default());
+    r.level(&even);
+    m.read_next(Some(true), false);
+    let next = || { let mut n = m.next(&t, &p).unwrap(); n.mains = || true; n };
+    r.soon(next());
+    assert!(wait(|| m.of(&t).is_some()));
+    even.switch(true);
+    assert!(even.want(&t, 0).is_some(), "it was off");
+    // What this reader has read once it doesn't read again, so this is another one.
+    let r = reader();
+    r.level(&even);
+    let mut idle = m.todo(std::iter::empty());
+    (idle.items, idle.mains) = (VecDeque::from([m.item(&t, p.clone())]), || true);
+    r.idle(idle);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(even.want(&t, 0).is_some());
+    r.soon(next());
+    assert!(wait(|| even.want(&t, 0).is_none()));
+    let _ = std::fs::remove_file(p);
 }

@@ -1193,7 +1193,7 @@ pub fn words(w: &Wanted) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     const SP: &str = "spotify:track:3nqQXoyQOWXiESFLlDF1hG";
@@ -1593,6 +1593,12 @@ mod tests {
             count(-(l.size() as isize));
             unsafe { std::alloc::System.dealloc(p, l) }
         }
+    }
+    /// Bytes that this thread takes at most while it does this, beside what it had. Any memory at all shows.
+    pub fn most_taken(f: impl FnOnce()) -> isize {
+        let before = HELD.with(|h| { h.set((h.get().0, h.get().0)); h.get().0 });
+        f();
+        HELD.with(|h| h.get().1) - before
     }
     #[global_allocator]
     static COUNTING: Counting = Counting;
