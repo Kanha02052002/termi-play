@@ -246,3 +246,181 @@ fn a_connection_that_breaks_is_no_end() {
         assert_eq!(e.is_ok(), fine, "{said}: {e:?}");
     }
 }
+
+// ---- found in the second review ----
+
+fn read(b: impl MediaSource + 'static) -> Result<usize, String> {
+    walk(Box::new(b), 0.0)
+}
+
+/// The packets from this second on.
+fn walk(b: Box<dyn MediaSource>, from: f64) -> Result<usize, String> {
+    let mut r = reader(b, "podcast-m4a").ok_or("refused")?;
+    if from > 0.0 {
+        let time = symphonia::core::units::Time::try_from_secs_f64(from).unwrap();
+        r.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: None }).map_err(|e| e.to_string())?;
+    }
+    let mut n = 0;
+    while r.next_packet().map_err(|e| e.to_string())?.is_some() {
+        n += 1;
+        assert!(n < 3_000_000, "it never ends");
+    }
+    Ok(n)
+}
+
+fn memory(b: Vec<u8>) -> std::io::Cursor<Vec<u8>> {
+    std::io::Cursor::new(b)
+}
+
+/// The same boxes with what `f` puts in their place.
+fn remade(b: &[u8], f: &dyn Fn(&[u8], &[u8]) -> Option<Vec<u8>>) -> Vec<u8> {
+    let (mut o, mut i) = (Vec::new(), 0);
+    while i + 8 <= b.len() {
+        let n = u32::from_be_bytes(b[i..i + 4].try_into().unwrap()) as usize;
+        let (kind, body) = (&b[i + 4..i + 8], &b[i + 8..i + n]);
+        match f(kind, body) {
+            Some(new) => o.extend(new),
+            None if matches!(kind, b"trak" | b"mdia" | b"minf" | b"stbl") => o.extend(bx(kind, &remade(body, f))),
+            None => o.extend(bx(kind, body)),
+        }
+        i += n;
+    }
+    o
+}
+
+/// A whole book: so many packets of one byte, 47 in each chunk, and pictures in the index.
+fn book(packets: u32, pictures: usize) -> Vec<u8> {
+    let chunks = packets.div_ceil(47);
+    let moov = |from: u32| {
+        let inner = remade(&M4A[36..1182], &|kind, _| Some(match kind {
+            b"stts" => bx(b"stts", &words(&[0, 1, packets, 1024])),
+            b"stsc" => bx(b"stsc", &words(&[0, 1, 1, 47, 1])),
+            b"stsz" => bx(b"stsz", &[words(&[0, 0, packets]), words(&vec![1; packets as usize])].concat()),
+            b"stco" => bx(b"stco", &[words(&[0, chunks]), words(&(0..chunks).map(|c| from + c * 47).collect::<Vec<_>>())].concat()),
+            _ => return None,
+        }));
+        bx(b"moov", &[bx(b"udta", &vec![7; pictures]), inner].concat())
+    };
+    let from = 28 + moov(0).len() as u32 + 8;
+    [&M4A[..28], &moov(from), &bx(b"mdat", &vec![1; packets as usize])].concat()
+}
+
+/// So many tracks, and fragments of so many packets for the first one.
+fn fragments(tracks: u32, parts: u32, packets: u32) -> Vec<u8> {
+    let (mut moov, mut trex) = (Vec::new(), Vec::new());
+    for n in 1..=tracks {
+        moov.extend(remade(&M4A[36..1182], &|kind, b| match kind {
+            b"mvhd" if n > 1 => Some(vec![]),
+            b"udta" => Some(vec![]),
+            b"tkhd" => Some(bx(kind, &[&b[..12], &n.to_be_bytes(), &b[16..]].concat())),
+            b"stts" | b"stsc" | b"stco" => Some(bx(kind, &words(&[0, 0]))),
+            b"stsz" => Some(bx(kind, &words(&[0, 0, 0]))),
+            b"edts" => Some(vec![]),
+            _ => None,
+        }));
+        trex.extend(bx(b"trex", &words(&[0, n, 1, 1024, 1, 0])));
+    }
+    moov.extend(bx(b"mvex", &trex));
+    let mut o = [&M4A[..28], &bx(b"moov", &moov)].concat();
+    for n in 0..parts {
+        let trun = bx(b"trun", &[words(&[0x201, packets, 8 + 16 + 8 + 16 + 20 + packets * 4 + 8]), words(&vec![1; packets as usize])].concat());
+        let traf = bx(b"traf", &[bx(b"tfhd", &words(&[0x20000, 1])), trun].concat());
+        o.extend(bx(b"moof", &[bx(b"mfhd", &words(&[0, n + 1])), traf].concat()));
+        o.extend(bx(b"mdat", &vec![1; packets as usize]));
+    }
+    o
+}
+
+#[test]
+fn ogg_is_left_out() {
+    let e = open(&of(include_bytes!("../samples/jump.ogg").to_vec()), 0).err().expect("it was opened");
+    assert_eq!(e, ("This kind of sound (Ogg) isn't supported for podcasts yet.".into(), true));
+}
+
+/// A server can answer anything else when it is asked for the same place again.
+struct Two {
+    b: [std::io::Cursor<Vec<u8>>; 2],
+    place: u64,
+    times: usize,
+}
+
+impl Read for Two {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let at = self.b[0].position();
+        let n = self.b[self.times.min(1)].read(out)?;
+        self.b.iter_mut().for_each(|b| b.set_position(at + n as u64));
+        self.times += (at..at + n as u64).contains(&self.place) as usize;
+        Ok(n)
+    }
+}
+
+impl Seek for Two {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let at = self.b[0].seek(to)?;
+        self.b[1].set_position(at);
+        Ok(at)
+    }
+}
+
+impl MediaSource for Two {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+    fn byte_len(&self) -> Option<u64> {
+        self.b[0].byte_len()
+    }
+}
+
+#[test]
+fn only_what_was_checked_is_read() {
+    let mut good = M4A.to_vec();
+    good.resize(80 << 20, 0);
+    let mut bad = good.clone();
+    bad[811..815].copy_from_slice(&(60u32 << 20).to_be_bytes());
+    let two = Two { b: [memory(good), memory(bad)], place: 812, times: 0 };
+    let (r, most) = peak(|| read(two));
+    assert_eq!(r, Ok(109));
+    assert!(most < 4 << 20, "{} MB", most >> 20);
+}
+
+#[test]
+fn many_tracks_are_refused_and_a_day_in_fragments_is_not() {
+    let b = memory(fragments(6000, 500, 1));
+    let (r, most) = peak(|| read(b));
+    assert!(r.is_err() && most < 20 << 20, "{r:?} {} MB", most >> 20);
+    assert_eq!(read(memory(fragments(3, 5, 10))), Ok(50));
+    // 24 hours in parts of 4 seconds.
+    let b = memory(fragments(1, 21_600, 172));
+    let (r, most) = peak(|| walk(Box::new(b), 86_000.0));
+    assert!(r.is_ok() && most < 50 << 20, "{r:?} {} MB", most >> 20);
+}
+
+#[test]
+fn a_long_book_with_pictures_opens() {
+    let b = memory(book(48_000 * 36_000 / 1024, 3 << 20));
+    let (r, most) = peak(|| walk(Box::new(b), 36_000.0));
+    assert!(r.as_ref().is_ok_and(|n| *n > 10_000), "{r:?}");
+    assert!(most < 50 << 20, "{} MB", most >> 20);
+}
+
+#[test]
+fn packets_without_a_size_or_without_an_end_are_refused() {
+    for trun in [&[0, u32::MAX][..], &[0, 4_000_000], &[0x100, 2, 1024, 1024]] {
+        let b = in_parts(trun, &[1; 100]);
+        assert!(within(20, move || read(memory(b))).is_err(), "{trun:x?}");
+    }
+}
+
+#[test]
+fn the_length_of_the_feed_counts_unless_it_is_absurd() {
+    let s = of([silent(10, 160, false, 30.0), silent(9, 128, false, 870.0)].concat());
+    let mut o = open(&s, 900).unwrap();
+    assert_eq!(o.secs, 900);
+    o.seek(500.0).unwrap();
+    let n = rest(&mut o);
+    assert!((n - 400.0).abs() < 8.0, "{n}");
+    for said in [45, 7200] {
+        let secs = open(&s, said).unwrap().secs;
+        assert!((700..1000).contains(&secs), "{said}: {secs}");
+    }
+}

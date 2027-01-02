@@ -94,10 +94,14 @@ fn tag(b: &[u8], h: &Head) -> Option<Tag> {
     Some(Tag { frames, bytes, delay })
 }
 
-/// The length in seconds: a guess counts only as long as it isn't far from what the feed says.
+/// Whether what the feed says about the length can't be: a feed can mean minutes or write nonsense.
+fn absurd(guess: f64, said: f64) -> bool {
+    guess > 0.0 && !(guess / 2.0..=guess * 2.0).contains(&said)
+}
+
+/// The length in seconds. What the feed says is better than a guess, as long as it can be.
 pub fn agreed(guess: f64, said: u32) -> f64 {
-    let said = said as f64;
-    if guess > 0.0 && (said == 0.0 || (guess - said).abs() <= said / 4.0) { guess } else { said }
+    if absurd(guess, said as f64) { guess } else { said as f64 }
 }
 
 pub struct Mp3 {
@@ -137,23 +141,25 @@ impl Mp3 {
         }
         m.start = m.place();
         // How many seconds so many bytes are, by the first frames.
-        let (mut bytes, mut secs) = (0, 0.0);
-        for _ in 0..LOOK {
-            let Ok(Some(h)) = m.frame() else { break };
-            bytes += h.size;
-            secs += h.samples as f64 / h.rate as f64;
-            m.pass(h.size);
-        }
-        m.go(m.start).ok()?;
+        let each = m.each();
         let whole = len.map_or(0, |l| l.saturating_sub(m.start)) as f64;
-        let guess = if bytes > 0 { whole * secs / bytes as f64 } else { 0.0 };
+        let mut guess = whole * each.unwrap_or(0.0);
         // A header is right when it knows how long the file is. One without that has to be possible at least.
         let says = t.as_ref().and_then(|t| t.frames).map_or(0.0, |n| n as f64 * h.samples as f64 / h.rate as f64);
-        let secs = match t.and_then(|t| t.bytes).filter(|_| says > 0.0) {
-            Some(b) if len.is_some_and(|l| (l - top).abs_diff(b as u64) <= (b as u64 / 50).max(4096)) => says,
-            None if says > 0.0 && (8_000.0..330_000.0).contains(&(whole * 8.0 / says)) => agreed(says, said),
-            _ => agreed(guess, said),
+        let right = says > 0.0 && match t.and_then(|t| t.bytes) {
+            Some(b) => len.is_some_and(|l| (l - top).abs_diff(b as u64) <= (b as u64 / 50).max(4096)),
+            None => (8_000.0..330_000.0).contains(&(whole * 8.0 / says)) && (said == 0 || (says - said as f64).abs() <= said as f64 / 4.0),
         };
+        // An advertisement in front can be quite another sound than the rest. So before the feed is called wrong, three more places are looked at.
+        if !right && said > 0 && absurd(guess, said as f64) {
+            let more: Option<f64> = (1..4).map(|n| {
+                m.go(m.start + whole as u64 / 4 * n).ok()?;
+                m.each()
+            }).sum();
+            guess = more.map_or(0.0, |s| (s + each.unwrap_or(0.0)) * whole / 4.0);
+        }
+        m.go(m.start).ok()?;
+        let secs = if right { says } else { agreed(guess, said) };
         m.length = (secs * h.rate as f64) as i64;
         let mut p = AudioCodecParameters::new();
         p.for_codec(CODEC_ID_MP3).with_sample_rate(h.rate).with_channels(layouts::CHANNEL_LAYOUT_STEREO);
@@ -163,6 +169,18 @@ impl Mp3 {
         }
         m.again();
         Some(m)
+    }
+
+    /// Seconds for each byte, by the frames from here on.
+    fn each(&mut self) -> Option<f64> {
+        let (mut bytes, mut secs) = (0, 0.0);
+        for _ in 0..LOOK {
+            let Ok(Some(h)) = self.frame() else { break };
+            bytes += h.size;
+            secs += h.samples as f64 / h.rate as f64;
+            self.pass(h.size);
+        }
+        (bytes > 0).then(|| secs / bytes as f64)
     }
 
     fn place(&self) -> u64 {
@@ -393,6 +411,6 @@ mod tests {
     fn only_a_header_that_fits_is_believed() {
         let t = tag(&include_bytes!("../samples/jump.mp3")[20..202], &head(&[0xff, 0xfb, 0x40, 0xc4]).unwrap()).unwrap();
         assert_eq!((t.frames, t.bytes, t.delay), (Some(97), Some(10318), 529 + 576));
-        assert_eq!((agreed(100.0, 0), agreed(100.0, 90), agreed(100.0, 1000), agreed(0.0, 7)), (100.0, 100.0, 1000.0, 7.0));
+        assert_eq!((agreed(100.0, 0), agreed(100.0, 90), agreed(100.0, 1000), agreed(0.0, 7)), (100.0, 90.0, 100.0, 7.0));
     }
 }
