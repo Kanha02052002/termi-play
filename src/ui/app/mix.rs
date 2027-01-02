@@ -417,7 +417,7 @@ mod tests {
     /// The change on the beat can begin later than the ordinary fade would. After a refusal that one takes what is left.
     #[test]
     fn a_refusal_leaves_the_ordinary_fade_all_the_time_there_is() {
-        for (fade, start, refused, long) in [(12, 191.6, 191.2, 8.8), (8, 191.6, 191.2, 8.0), (2, 197.1, 196.7, 2.0)] {
+        for (fade, start, refused, long) in [(12, 191.6, 186.5, 12.0), (12, 191.6, 191.2, 8.8), (8, 191.6, 191.2, 8.0), (2, 197.1, 196.7, 2.0)] {
             let mut a = near_end();
             a.set.fade = fade;
             a.hear(Event::Mixing(song("b", 200), Some(start)));

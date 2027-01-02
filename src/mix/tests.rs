@@ -410,9 +410,9 @@ fn a_tempo_that_is_a_little_wrong_keeps_the_hits_together_to_the_end() {
 #[test]
 fn the_song_before_is_heard_to_its_end() {
     for fade in [12.0, 8.0, 2.0] {
-        for fits in [true, false] {
-            // Refused, because the next song has another tempo than was thought.
-            let (one, two) = (drums(120.0, 0.137, LONG), drums(if fits { 124.0 } else { 125.5 }, 0.2, 60.0));
+        // Refused, because one of them has another tempo than was thought.
+        for (fits, a, b) in [(true, 120.0, 124.0), (false, 120.0, 125.5), (false, 121.5, 124.0)] {
+            let (one, two) = (drums(a, 0.137, LONG), drums(b, 0.2, 60.0));
             let mut s = Sim::new();
             s.plays(&one.side(0), FROM);
             let p = plan(FROM, late(120.0, 0.137, LONG, 0.9), LONG as u32, place(124.0, 0.2, 0.9), 60, fade).unwrap();
@@ -426,8 +426,9 @@ fn the_song_before_is_heard_to_its_end() {
             let left = LONG - s.o.position();
             if !fits {
                 // What the program does then: the ordinary fade, as long as was chosen or as is left.
-                // Never less than the change on the beat would have had.
-                assert!(s.o.uncue(turn) && left >= f64::min(fade, p.len as f64 / R + ROUND), "{fade}: {left} s are left for it");
+                // What speaks against the next song is known long before. The sound of the playing one is only there shortly before the change:
+                // then it is never less than that would have had.
+                assert!(s.o.uncue(turn) && left >= if b != 124.0 { fade + 1.0 } else { f64::min(fade, p.len as f64 / R + ROUND) }, "{fade}, {a} {b}: {left} s are left for it");
                 println!("{fade} s, refused: the ordinary fade has {:.2} s", left.min(fade));
                 s.decks.pop();
                 s.go((left - fade).max(0.0));

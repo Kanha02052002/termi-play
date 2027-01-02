@@ -808,7 +808,7 @@ impl Engine {
 
     pub fn seek(&mut self, at: f64) {
         // A place in the song before means nothing in this one.
-        if self.uncue() {
+        if self.uncue() || self.untold() {
             return;
         }
         if let Some(p) = self.last.take() {
@@ -843,7 +843,7 @@ impl Engine {
 
     /// Start, end or let go the part that is repeated.
     pub fn mark(&mut self, m: crate::practice::Mark) {
-        if self.uncue() {
+        if self.uncue() || self.untold() {
             return;
         }
         if let Some(at) = self.out.mark(m) {
@@ -853,7 +853,7 @@ impl Engine {
 
     /// Repeat this part, which was marked before.
     pub fn set_part(&mut self, from: f64, to: Option<f64>) {
-        if self.uncue() {
+        if self.uncue() || self.untold() {
             return;
         }
         if let Some(at) = self.out.set_part(from, to) {
@@ -1373,6 +1373,25 @@ mod tests {
         assert!(p.e.place().is_none() && p.e.heard_place().is_none(), "the news still waits");
         p.news();
         assert!(p.e.place().is_some_and(|t| t < 0.1));
+    }
+
+    #[test]
+    fn a_jump_before_the_news_was_told_does_not_move_the_new_song() {
+        use crate::practice::Mark;
+        let jumps: [fn(&mut Engine); 3] = [|e| e.seek(30.0), |e| e.set_part(20.0, Some(30.0)), |e| { e.mark(Mark::Start); e.mark(Mark::End); }];
+        for (i, jump) in jumps.into_iter().enumerate() {
+            let mut p = two(&format!("untold{i}"));
+            p.e.mix(p.b.clone(), 5.0);
+            p.go(20.0, |e| e.settling());
+            assert!(p.e.arrive());
+            let turn = p.e.turn;
+            jump(&mut p.e);
+            assert!(p.e.turn == turn && p.e.out.position() < 0.1 && p.e.out.part().is_none() && p.e.out.fading(), "{i}");
+            // Once it is told, a jump means this song.
+            p.news();
+            p.e.seek(30.0);
+            assert!((p.e.out.position() - 30.0).abs() < 1e-3, "{i}");
+        }
     }
 
     /// The song didn't come in on the beat, so its decoder has read on already and has to go back to the start.

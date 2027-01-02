@@ -69,6 +69,8 @@ struct Next {
     plan: Plan,
     /// Whether the hits of both are where they should be. None until that was looked at.
     fits: Option<bool>,
+    /// What was found in the next song's own sound: how late its hits are, and by what share they are further apart.
+    own: Option<(f64, f64)>,
 }
 
 impl Old {
@@ -409,7 +411,7 @@ impl Output {
         }
         r.turns += 1;
         let turn = r.turns;
-        r.next = Some(Next { sound, turn, play, ended: false, plan, fits: None });
+        r.next = Some(Next { sound, turn, play, ended: false, plan, fits: None, own: None });
         Some(turn)
     }
 
@@ -667,6 +669,30 @@ fn full(s: &Shared, dsp: &Dsp) -> f32 {
     if s.paused.load(Relaxed) { 0.0 } else { (s.volume.load(Relaxed).min(crate::dsp::MAX_VOLUME) as f32 / 100.0).powi(3) * dsp.ears.level() }
 }
 
+/// Whether the hits of the next song are where they were planned. Its first two seconds are here long before the change, so when they aren't,
+/// the ordinary fade still has all of its time. None when nobody asks any more.
+fn judge_next(s: &Shared, turn: u64) -> Option<()> {
+    const PIECE: usize = mix::BLOCK * 32;
+    let (there, (b, each)) = s.ring.lock().unwrap().next.as_ref().filter(|n| n.turn == turn).map(|n| (n.sound.len() / 2, n.plan.beats[1]))?;
+    let (mut new, mut piece) = (Hits::default(), Vec::with_capacity(PIECE * 2));
+    for at in (0..there.saturating_sub(PIECE)).step_by(PIECE) {
+        piece.clear();
+        let r = s.ring.lock().unwrap();
+        piece.extend(r.next.as_ref().filter(|n| n.turn == turn)?.sound.range(at * 2..(at + PIECE) * 2));
+        drop(r);
+        new.add(&piece);
+    }
+    let own = new.beside(b, each).zip(new.stretch(each));
+    let mut r = s.ring.lock().unwrap();
+    let n = r.next.as_mut().filter(|n| n.turn == turn && n.fits.is_none())?;
+    n.own = own;
+    if own.is_none() {
+        n.fits = Some(false);
+        return None;
+    }
+    Some(())
+}
+
 /// Whether the hits of the playing song and of the next one are where they were planned, and if so, the last correction. Returns how long to wait
 /// before asking again; None when that is settled.
 fn judge(s: &Shared, turn: u64) -> Option<Duration> {
@@ -676,15 +702,19 @@ fn judge(s: &Shared, turn: u64) -> Option<Duration> {
     /// The speakers take some while it is copied, a piece at a time: they never wait for more than one.
     const PIECE: usize = mix::BLOCK * 32;
     const MARGIN: u64 = RATE as u64 / 20;
-    let (plan, first, last, there) = {
+    let asks = s.ring.lock().unwrap().next.as_ref().filter(|n| n.turn == turn && n.fits.is_none()).map(|n| n.own.is_none() && (n.ended || n.sound.len() / 2 >= HOLD / 2 - RATE as usize / 4))?;
+    if asks {
+        judge_next(s, turn)?;
+    }
+    let (plan, first, last, own) = {
         let mut r = s.ring.lock().unwrap();
         let (place, first, here, ended) = (r.play.place(0) as i64, r.play.next_frame(), r.sound.len() as u64 / 2, r.ended);
         let n = r.next.as_mut().filter(|n| n.turn == turn && n.fits.is_none())?;
         let gap = n.plan.start as i64 - place;
         if gap > EARLY + RATE as i64 / 50 {
-            return Some(Duration::from_secs_f64(((gap - EARLY) as f64 / RATE as f64).min(0.5)));
+            return Some(Duration::from_secs_f64(((gap - EARLY) as f64 / RATE as f64).min(if n.own.is_some() { 0.5 } else { 0.1 })));
         }
-        let (last, there) = (first + here, n.sound.len() / 2);
+        let last = first + here;
         if ended && last <= n.plan.start {
             // It is over before the change. The next one follows then, without a fade and without a gap.
             return None;
@@ -699,12 +729,10 @@ fn judge(s: &Shared, turn: u64) -> Option<Duration> {
             n.fits = Some(false);
             return None;
         }
-        if (last < n.plan.start + AFTER && !ended) || (there < HOLD / 2 - RATE as usize / 4 && !n.ended) {
-            return Some(Duration::from_millis(20));
-        }
-        (n.plan, first + MARGIN, last, there)
+        let Some(own) = n.own.filter(|_| last >= n.plan.start + AFTER || ended) else { return Some(Duration::from_millis(20)) };
+        (n.plan, first + MARGIN, last, own)
     };
-    let (mut old, mut new, mut piece) = (Hits::default(), Hits::default(), Vec::with_capacity(PIECE * 2));
+    let (mut old, mut piece) = (Hits::default(), Vec::with_capacity(PIECE * 2));
     let mut whole = true;
     for at in (first..last.saturating_sub(PIECE as u64)).step_by(PIECE) {
         piece.clear();
@@ -721,18 +749,11 @@ fn judge(s: &Shared, turn: u64) -> Option<Duration> {
         drop(r);
         old.add(&piece);
     }
-    for at in (0..there.saturating_sub(PIECE)).step_by(PIECE) {
-        piece.clear();
-        let r = s.ring.lock().unwrap();
-        piece.extend(r.next.as_ref().filter(|n| n.turn == turn)?.sound.range(at * 2..(at + PIECE) * 2));
-        drop(r);
-        new.add(&piece);
-    }
-    let [(at, every), (b, each)] = plan.beats;
+    let (at, every) = plan.beats[0];
     let from = first as f64 / RATE as f64;
     let off = || {
-        let found = (old.beside((at - from).rem_euclid(every), every)?, new.beside(b, each)?);
-        mix::together(old.stretch(every)?, new.stretch(each)?, plan.len as f64 / RATE as f64).then_some(found)
+        let found = (old.beside((at - from).rem_euclid(every), every)?, own.0);
+        mix::together(old.stretch(every)?, own.1, plan.len as f64 / RATE as f64).then_some(found)
     };
     let off = if whole { off() } else { None };
     let mut r = s.ring.lock().unwrap();
