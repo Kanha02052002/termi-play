@@ -200,9 +200,10 @@ mod tests {
         assert!(run(&d.fake("exit /b 1"), "anc", LONG).unwrap_err().contains("isn't running"));
         assert!(run(&d.fake("exit /b 7"), "anc", LONG).unwrap_err().contains('7'));
         assert!(run(&d.0.join("none.exe"), "anc", LONG).is_err());
-        let slow = d.fake("ping -n 30 127.0.0.1 > nul");
+        // Never ends by itself, and needs no other program that could fail on its own.
+        let slow = d.fake(":again\r\ngoto again");
         let start = Instant::now();
-        assert!(run(&slow, "anc", Duration::from_millis(300)).unwrap_err().contains("didn't answer"));
+        assert_eq!(run(&slow, "anc", Duration::from_millis(300)), Err("PodPC didn't answer in time.".into()));
         assert!(start.elapsed() < Duration::from_secs(15));
         // Its words don't fill anything up.
         assert_eq!(run(&d.fake("for /l %%i in (1,1,3000) do echo Noise control: anc, and some more words to fill a pipe"), "anc", LONG), Ok(()));
