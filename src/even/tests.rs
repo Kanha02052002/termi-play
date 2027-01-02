@@ -350,6 +350,32 @@ fn a_song_whose_talking_is_skipped_is_known_as_well_and_its_talking_does_no_harm
 }
 
 #[test]
+fn a_jump_into_a_loud_part_never_heard_cuts_nothing() {
+    let (mut k, t, sound) = (Deck::new(true), song("a", 100), music(&[(-14.0, 60.0), (1.0, 5.0)], 4));
+    let l = know(&k.o, &t, &sound[..60 * R * 2]);
+    k.o.even().lock().book = Book(vec![(key(&t), Loud { heard: 0.97, ..l })]);
+    let turn = k.begin(&t, 0.0, 0.0);
+    k.play(&mut [(turn, &sound, 0)], 1.0, |_, _, _| {});
+    let first = k.o.gain();
+    let turn = k.o.jump(60.0);
+    let (mut all, mut gains) = (Vec::new(), Vec::new());
+    k.play(&mut [(turn, &sound, 60 * R * 2)], 2.0, |o, _, out| {
+        all.extend(out);
+        gains.push(o.gain());
+    });
+    println!("{first} dB, then {} to {}, {} cut", gains[0], gains[gains.len() - 1], cut(&all));
+    assert!(first > 5.0 && cut(&all) == 0, "{first}, {} cut", cut(&all));
+}
+
+#[test]
+fn a_part_without_an_end_is_cut_to_a_day() {
+    let mut m = Meter::new(0);
+    m.leave(&Part { from: 5.0, to: f32::MAX });
+    assert_eq!(m.left, [(50, 864_000)]);
+    assert_eq!(m.gone(), 86_395.0);
+}
+
+#[test]
 fn a_raised_song_makes_room_when_something_after_it_gets_louder() {
     let full = Equalizer { on: true, gain: [12.0; 10], headroom: false, width: 200, ..Equalizer::default() };
     let round = Surround { kind: Kind::EightD, ..Surround::default() };
@@ -380,12 +406,12 @@ fn a_raised_song_makes_room_when_something_after_it_gets_louder() {
                     work += d.held() as f64;
                 });
                 let low = *gains.last().unwrap();
-                // And back, slowly.
+                // And back, as when the user switches: the sound got quieter in this moment anyway.
                 set(&k, false);
-                k.play(&mut at, 12.0, |o, _, _| gains.push(o.gain()));
+                k.play(&mut at, 0.6, |o, _, _| gains.push(o.gain()));
                 let (up, down) = gains.windows(2).fold((0f32, 0f32), |a, w| (a.0.max(w[1] - w[0]), a.1.min(w[1] - w[0])));
                 println!("{name}, {level}: {first:.2} dB, then {low:.2}, then {:.2}", gains.last().unwrap());
-                assert!(up <= SLOW / 100.0 + 1e-4 && down > -0.45, "{up} {down}");
+                assert!(up <= SWITCH / 100.0 + 1e-3 && down > -0.45, "{up} {down}");
                 assert!((gains.last().unwrap() - first).abs() < 0.01);
                 work
             });

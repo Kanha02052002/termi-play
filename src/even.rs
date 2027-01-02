@@ -57,11 +57,13 @@ pub struct Lift {
     pace: Option<f32>,
     played: u64,
     rest: f32,
+    /// The song goes on at another place, and nothing of it was heard there yet.
+    fresh: bool,
 }
 
 impl Lift {
     pub fn new() -> Lift {
-        Lift { now: 0.0, goal: 0.0, gain: 1.0, pace: None, played: 0, rest: REST }
+        Lift { now: 0.0, goal: 0.0, gain: 1.0, pace: None, played: 0, rest: REST, fresh: false }
     }
 
     /// This gain from the first sample on.
@@ -80,10 +82,18 @@ impl Lift {
         (self.pace, self.played, self.rest) = ((self.now != db).then_some(SWITCH), self.played.min(1), REST);
     }
 
-    /// There is less room for peaks than before, or more: down at once, and up as slowly as ever.
+    /// There is less room for peaks than before, or more, as the user changed something: soon, but without a step. Where nothing was heard yet there is none, and it is there at once.
     pub fn room(&mut self, db: f32) {
         self.aim(db);
-        self.pace = if self.now > db { Some(ROOM) } else if self.now < db { self.pace.filter(|p| *p == SWITCH).or(Some(SLOW)) } else { None };
+        if self.fresh {
+            (self.now, self.gain) = (db, times(db));
+        }
+        self.pace = (self.now != db).then_some(if self.now > db { ROOM } else { SWITCH });
+    }
+
+    /// The same song at another place.
+    pub fn jump(&mut self) {
+        self.fresh = true;
     }
 
     #[cfg(test)]
@@ -94,6 +104,7 @@ impl Lift {
     pub fn run(&mut self, out: &mut [[f32; 2]]) {
         let free = self.played;
         self.played += out.len() as u64;
+        self.fresh &= out.is_empty();
         if self.now == self.goal {
             if self.gain != 1.0 {
                 out.as_flattened_mut().iter_mut().for_each(|x| *x *= self.gain);
@@ -280,7 +291,9 @@ impl Meter {
 
     /// This is left out because the user wants it so.
     fn leave(&mut self, p: &Part) {
-        let p = ((p.from.max(0.0) * 10.0) as usize, (p.to.max(0.0) * 10.0).ceil() as usize);
+        // A mark can be anywhere when nobody knows how long the song is.
+        let most = (LONGEST / PART as u64) as usize;
+        let p = (((p.from.max(0.0) * 10.0) as usize).min(most), ((p.to.max(0.0) * 10.0).ceil() as usize).min(most));
         if !self.left.contains(&p) {
             self.left.push(p);
         }
