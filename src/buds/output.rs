@@ -270,7 +270,7 @@ mod ask {
             println!("{:?}, \"{}\", Bluetooth: {}, battery: {:?}, {} ms", o.kind, o.name, o.address.is_some(), o.battery, from.elapsed().as_millis());
             assert_eq!(id(), Some(o.id));
             // What is paired is found by the thing it belongs to. Without addresses or names.
-            for name in on_bus("BTHENUM").iter().filter(|n| n.contains("\\DEV_")) {
+            for name in on_bus("BTHENUM").iter().filter(|n| n.to_ascii_uppercase().contains("\\DEV_")) {
                 let mut o = Output { id: String::new(), kind: super::super::Kind::Wireless, name: String::new(), address: None, services: Vec::new(), product: None, battery: None };
                 blue(&mut o, "BTHHFENUM\\X", property(node(name).unwrap(), &THING), Some(5), "BTHHFENUM");
                 println!("paired: {:?}, found: {}, {} services, battery {:?}", o.kind, o.address == address(name), o.services.len(), o.battery);
