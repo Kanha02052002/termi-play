@@ -2346,7 +2346,9 @@ fn export_screens() {
         let mut a = App::new(Settings::default(), Library { saved: (0..14).map(song).collect(), playlists: vec![("PLa".into(), "Rainy evenings".into()), ("PLb".into(), "Focus".into())], ..Library::default() }, 7);
         a.resize(160, 42);
         let id = a.own.create("Road trip");
-        (0..14).for_each(|i| assert!(a.own.add(id, &song(i))));
+        // One file of the listener's own in the picture of the playlist.
+        let mine = || Track { service: Service::Local, id: "D:/Music/Rooftop demo.mp3".into(), title: "Rooftop demo".into(), artist: "Kian".into(), secs: 172, cover: None };
+        (0..14).for_each(|i| assert!(a.own.add(id, &if which == 3 && i == 4 { mine() } else { song(i) })));
         a.show_own();
         a.open_list(0);
         a.key(Key::Enter);
@@ -2383,7 +2385,7 @@ fn export_screens() {
             }
             14 => {
                 a.key(Key::Char('W'));
-                keys(&mut a, "calm, no singing, 25 minutes");
+                keys(&mut a, "calm, slow, 25 minutes");
                 a.key(Key::Enter);
             }
             15 => {
@@ -2454,7 +2456,7 @@ fn export_screens() {
                         a.hear(Event::Found(n, Service::YouTube, Ok(found(Service::YouTube, [("Night Market (live on the pier)", "Anaya Rao", 312), ("Night Bus Home (remix)", "Pocket Radio", 268), ("A night at Studio Nine, full set", "Lift Music Club", 2714), ("Nightjar (rehearsal)", "Mira Vale", 284), ("Raat Ki Rail (Night Train)", "Anaya Rao", 275), ("Midnight Saffron", "Kite Season", 222), ("Night Shift", "Low Tide Trio", 240)]))));
                     }
                     if let Cmd::Describe(l, songs) = &c {
-                        let of = |t: &Track| SONGS.iter().position(|s| s.0 == &*t.title).map(|i| crate::mood::Mood { bpm: 74.0 + i as f64 * 3.0, energy: if matches!(i % 5, 1 | 3) { 0.8 } else { 0.1 }, voice: if i % 4 == 3 { 0.9 } else { 0.05 }, sure: 0.9, clear: 0.9, beat_at: 0.0 });
+                        let of = |t: &Track| SONGS.iter().position(|s| s.0 == &*t.title).map(|i| crate::mood::Mood { bpm: 74.0 + i as f64 * 2.0, energy: if matches!(i % 5, 1 | 3) { 0.8 } else { 0.1 }, voice: if i % 4 == 3 { 0.9 } else { 0.05 }, sure: 0.9, clear: 0.9, beat_at: 0.0 });
                         a.hear(Event::Described(Box::new(crate::mood::words::answer(l, songs, of, |_| false, true, 3))));
                     }
                     if let Cmd::Together(n, crate::together::Order::Open { .. }) = &c {
