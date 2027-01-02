@@ -1514,7 +1514,7 @@ impl App {
         if self.load_error.is_some() {
             self.open_list(self.open);
         }
-        if let Some(id) = self.loading.clone() {
+        if let Some(id) = self.loading.clone().or_else(|| self.smart_waits()) {
             self.start_all = Some(id);
             return self.say("It plays as soon as its songs are here.");
         }

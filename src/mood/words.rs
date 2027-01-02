@@ -48,7 +48,7 @@ impl Is {
             Is::Sad => ("sad", "here: slow and soft"),
             Is::Happy => ("happy", "here: lively and not slow"),
             Is::Slow => ("slow", "under 95 beats a minute"),
-            Is::Medium => ("medium tempo", "90 to 125 beats a minute"),
+            Is::Medium => ("medium", "90 to 125 beats a minute"),
             Is::Fast => ("fast", "over 125 beats a minute"),
             Is::Dance => ("for dancing", "lively, over 100 beats a minute"),
             Is::Focus => ("for working", "not loud, little singing"),

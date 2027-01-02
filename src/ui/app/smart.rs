@@ -192,11 +192,14 @@ impl App {
             s.unsaved = None;
             let was = s.lists.all.clone();
             match s.lists.save(&mut s.base) {
-                Ok(()) => {
+                Ok(over) => {
                     s.told = false;
                     if was != s.lists.all {
                         s.stale = true;
                         self.show_own();
+                    }
+                    if let Some(name) = over {
+                        self.warn(format!("Two windows gave {} more than {RULES} rules together, so some were left out. Press O there to check them.", cut(&name, 40)));
                     }
                 }
                 Err(e) => {
@@ -222,6 +225,7 @@ impl App {
 
     /// Once a second: when something changed, note which songs are new, and look up the songs of the list on screen again.
     pub(super) fn smart_tick(&mut self) {
+        self.smart_unwait();
         self.smart_answered();
         if self.t - self.smart.looked < LOOK {
             return;
@@ -249,7 +253,7 @@ impl App {
             self.smart_note();
         }
         // A list that is still on its way is waited for, whatever is in front of it.
-        if (shown || self.loading.is_some()) && self.smart.old.get() {
+        if (shown || self.loading.is_some() || self.start_all.is_some()) && self.smart.old.get() {
             self.smart_again();
         }
         if self.smart.note.get() {
@@ -276,6 +280,21 @@ impl App {
     /// A thread looks through the songs.
     pub(super) fn smart_busy(&self) -> bool {
         self.smart.aside.borrow().is_some()
+    }
+
+    /// The open list while its songs are being looked up: what it shows until then may be of yesterday.
+    pub(super) fn smart_waits(&self) -> Option<ListId> {
+        let (l, s) = (self.smart_open()?, &self.smart);
+        let asked = s.aside.borrow().as_ref().is_some_and(|a| a.list.is_some() || a.turn != s.turn.get());
+        (asked || (s.old.get() && self.smart_many())).then_some(ListId::Smart(l.id))
+    }
+
+    /// Nothing waits for a smart playlist that is gone or no longer open.
+    fn smart_unwait(&mut self) {
+        let open = self.shelves.get(self.open).map(|f| f.id.clone());
+        for w in [&mut self.loading, &mut self.start_all] {
+            w.take_if(|id| matches!(id, ListId::Smart(_)) && Some(&*id) != open.as_ref());
+        }
     }
 
     /// The songs of a list on this PC. None when they come later: with many songs a thread looks up those of a smart playlist.
@@ -345,7 +364,8 @@ impl App {
         let list = self.shared(List { from, name, tracks });
         self.held(1, |a| (a.list, a.loading) = (list, None));
         if self.start_all.take_if(|s| *s == ListId::Smart(id)).is_some() {
-            self.play_open();
+            self.misses = 0;
+            self.play_all(self.list.clone());
         }
     }
 
@@ -1029,6 +1049,98 @@ mod tests {
         all.sort_by(f64::total_cmp);
         println!("50,000 songs, on the screen's thread: {:.1} ms, at most {:.1} ms", all[4], all[8]);
         assert!(all[4] < 33.0, "{all:?}");
+    }
+
+    #[test]
+    fn play_waits_for_the_songs_of_today() {
+        let mut a = app(5);
+        a.library.saved = (0..12_000).map(song).collect();
+        a.smart_job(SmartJob::Make(3));
+        a.smart_edit(|l| (l.order, l.limit) = (Order::Chance, Limit::Songs(50)));
+        a.close_all();
+        arrive(&mut a);
+        let (n, yesterday) = (a.open, a.list.tracks.clone());
+        a.play_shelf(n);
+        arrive(&mut a);
+        pass(&mut a, 20.0);
+        assert!(a.now() == yesterday.first() && yesterday.len() == 50);
+        a.clock += DAY;
+        a.open_list(0);
+        a.play_shelf(n);
+        // The list of before stays on the screen, and nothing of it starts.
+        assert!(a.list.tracks == yesterday && !a.cmds.iter().any(|c| matches!(c, Cmd::Start(..))), "{}", a.msg);
+        assert!(a.msg.contains("as soon as its songs are here"));
+        arrive(&mut a);
+        pass(&mut a, 20.0);
+        assert!(a.list.tracks != yesterday && a.now() == a.list.tracks.first());
+        assert_eq!(a.queue.context.as_ref().unwrap().list.tracks, a.list.tracks);
+        // Another list is opened, or this one is deleted: nothing starts later.
+        for delete in [false, true] {
+            let now = a.now().cloned();
+            a.clock += DAY;
+            a.play_shelf(n);
+            assert!(a.start_all.is_some());
+            if delete { a.smart_job(SmartJob::Delete) } else { a.open_list(0) }
+            arrive(&mut a);
+            pass(&mut a, 1500.0);
+            assert!(a.start_all.is_none() && a.loading.is_none() && a.now() == now.as_ref(), "{delete}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_is_gone_is_not_waited_for_behind_a_page() {
+        let mut a = app(5);
+        a.library.saved = (0..12_000).map(song).collect();
+        a.smart_job(SmartJob::Make(3));
+        a.close_all();
+        a.play_shelf(a.open);
+        assert!(a.loading.is_some() && a.start_all.is_some());
+        // Another window deleted it while a page is in front.
+        a.show_page(Page::Home);
+        a.smart.lists.all.clear();
+        a.show_own();
+        (0..3).for_each(|_| pass(&mut a, 1500.0));
+        assert!(a.loading.is_none() && a.start_all.is_none());
+    }
+
+    #[test]
+    fn no_value_is_cut_without_pictures() {
+        let mut all = vec![Order::Newest.told().0.to_string(), Order::Most.told().0.into(), Order::Longest.told().0.into(), Order::Chance.told().0.into()];
+        for (mut r, _) in KINDS.into_iter().filter(|k| !k.0.typed()) {
+            (0..40).for_each(|_| r.change(-1));
+            for _ in 0..40 {
+                all.push(r.told().1);
+                r.change(1);
+            }
+        }
+        assert!(all.iter().all(|v| width(v) <= 11), "{:?}", all.iter().find(|v| width(v) > 11));
+        assert!(all.iter().any(|v| v == "medium"));
+    }
+
+    #[test]
+    fn rules_left_out_by_two_windows_are_told() {
+        let _one = crate::smart::FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let p = crate::store::data_dir().join("smart.json");
+        let _ = std::fs::remove_file(&p);
+        let mut a = fresh(3);
+        (0..3).for_each(|_| a.smart_add(Rule::AtMost(0)));
+        a.smart_keep(true);
+        let mut b = app(3);
+        b.smart_load();
+        b.show_own();
+        b.open = b.shelves.iter().position(|f| matches!(f.id, ListId::Smart(_))).unwrap();
+        a.smart_add(Rule::Here(true));
+        a.smart_keep(true);
+        // Five together are no reason for a word, eight are.
+        b.smart_add(Rule::Sung(true));
+        b.smart_keep(true);
+        let quiet = !b.msg.contains("more than 6");
+        (0..2).for_each(|_| a.smart_add(Rule::Here(true)));
+        a.smart_keep(true);
+        b.smart_add(Rule::Longer(360));
+        b.smart_keep(true);
+        let _ = std::fs::remove_file(&p);
+        assert!(quiet && b.msg.contains("more than 6") && b.msg.contains("Smart playlist") && b.smart.lists.all[0].rules.len() == RULES, "{quiet} {}", b.msg);
     }
 
     /// Wait for the thread, ten seconds at most.

@@ -404,8 +404,8 @@ fn mix(x: u64) -> u64 {
 // ---- the lists, and their file ----
 
 impl Smart {
-    /// Take in what another window changed in this list since both had `was`. Where both changed the same thing, mine stays.
-    fn join(&mut self, was: &Smart, theirs: &Smart) {
+    /// Take in what another window changed in this list since both had `was`. Where both changed the same thing, mine stays. True when rules were left out because there were too many.
+    fn join(&mut self, was: &Smart, theirs: &Smart) -> bool {
         fn one<T: PartialEq + Clone>(mine: &mut T, was: &T, theirs: &T) {
             if mine == was {
                 mine.clone_from(theirs);
@@ -416,6 +416,9 @@ impl Smart {
         one(&mut self.order, &was.order, &theirs.order);
         one(&mut self.limit, &was.limit, &theirs.limit);
         self.rules = join_rules(&self.rules, &was.rules, &theirs.rules);
+        let over = self.rules.len() > RULES;
+        self.rules.truncate(RULES);
+        over
     }
 }
 
@@ -431,7 +434,7 @@ fn places(was: &[Rule], now: &[Rule]) -> Vec<Option<usize>> {
     at
 }
 
-/// The rules with the changes of both. A rule that one window took out and the other changed stays.
+/// The rules with the changes of both, maybe more than a list can have. A rule that one window took out and the other changed stays.
 fn join_rules(mine: &[Rule], was: &[Rule], theirs: &[Rule]) -> Vec<Rule> {
     let (here, there) = (places(was, mine), places(was, theirs));
     let mut o: Vec<Rule> = Vec::new();
@@ -447,7 +450,6 @@ fn join_rules(mine: &[Rule], was: &[Rule], theirs: &[Rule]) -> Vec<Rule> {
     let more: Vec<Rule> = new(theirs, &there).into_iter().filter(|r| !added.contains(r)).collect();
     o.extend(added);
     o.extend(more);
-    o.truncate(RULES);
     o
 }
 
@@ -504,12 +506,15 @@ impl Lists {
         store::load(FILE)
     }
 
-    /// Write them. What another window changed since `base` comes in.
-    pub fn save(&mut self, base: &mut Lists) -> Result<(), String> {
+    /// Write them. What another window changed since `base` comes in. Gives the name of a list that would have had too many rules then, so some were left out.
+    pub fn save(&mut self, base: &mut Lists) -> Result<Option<String>, String> {
+        let mut over = None;
         if let Some(file) = store::current::<Lists>(FILE)? {
             for m in &mut self.all {
                 if let (Some(was), Some(theirs)) = (base.get(m.id), file.get(m.id)) {
-                    m.join(was, theirs);
+                    if m.join(was, theirs) {
+                        over = Some(m.name.clone());
+                    }
                 }
             }
             store::merge(&mut self.all, &base.all, file.all, |a, b| a.id == b.id, |a, b| a == b);
@@ -517,7 +522,7 @@ impl Lists {
         }
         store::save(FILE, self)?;
         *base = self.clone();
-        Ok(())
+        Ok(over)
     }
 }
 
@@ -674,6 +679,10 @@ fn joined(mine: Dates, fresh: &[u64], file: Option<Dates>) -> Dates {
 }
 
 // ---- days ----
+
+/// Tests that write the file take turns.
+#[cfg(test)]
+pub static FILES: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 thread_local! {
@@ -921,9 +930,6 @@ mod tests {
         let d = joined(of(&[(1, 9), (2, 9), (3, 9)]), &[2, 3], Some(of(&[(2, 8), (5, 8)])));
         assert_eq!((d.since, d.songs.get(&1), d.songs[&2].0, d.songs[&3].0, d.songs[&5].0), (Some(8), None, 8, 9, 8));
     }
-
-    /// A file of its own for each test, since they run side by side.
-    static FILES: Mutex<()> = Mutex::new(());
 
     /// Both windows begin with the same list, change it, and write it one after the other.
     fn both(start: Smart, a: impl Fn(&mut Smart), b: impl Fn(&mut Smart)) -> Smart {
