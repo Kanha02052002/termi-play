@@ -5,6 +5,7 @@ use super::{Charge, Control, State, Talk, What};
 pub mod abmate;
 pub mod baseus;
 pub mod gaia;
+pub mod pixel;
 pub mod qcy;
 pub mod race;
 #[cfg(test)]
@@ -12,7 +13,7 @@ pub mod trial;
 
 /// None when they are not of this brand, or a model that is not known well enough.
 pub fn find(name: &str, services: &[u128]) -> Option<Box<dyn Talk>> {
-    let all: [fn(&str, &[u128]) -> Option<Box<dyn Talk>>; 5] = [gaia::find, race::find, abmate::find, qcy::find, baseus::find];
+    let all: [fn(&str, &[u128]) -> Option<Box<dyn Talk>>; 6] = [gaia::find, race::find, abmate::find, qcy::find, baseus::find, pixel::find];
     all.iter().find_map(|f| f(name, services))
 }
 

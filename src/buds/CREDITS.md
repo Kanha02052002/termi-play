@@ -22,6 +22,11 @@ which has read boAt's and GOBOULT's apps.
 
 Facts from PairFree (GPL-3.0, Omega-Destroyer/PairFree) and, through it, Gadgetbridge (AGPL-3.0) for the Air S, Air Pro 4 and Free Pro 3.
 
+## Google Pixel Buds
+
+pbpctrl (MIT or Apache-2.0, Copyright (c) Maximilian Luz; github.com/qzed/pbpctrl): frames, calls and the names of their fields, and two examples of
+frames. Facts from PairFree (GPL-3.0): numbers of the settings, Google's presets, and the values of an owner's Pixel Buds Pro.
+
 ## QCY
 
 Recorded messages of a MeloBuds N70 from OpenQCY-Desktop (MIT, Copyright (c) 2026 GiorgioRafael); notes on the MeloBuds Pro from qcy-control (MIT,
