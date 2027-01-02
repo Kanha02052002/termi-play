@@ -425,7 +425,7 @@ impl Default for Moods {
 pub fn other(t: &Track, stamp: u64) -> u64 {
     match t.service {
         Service::Local => stamp,
-        Service::Spotify => 1,
+        Service::Spotify | Service::Apple => 1,
         Service::YouTube => 0,
     }
 }

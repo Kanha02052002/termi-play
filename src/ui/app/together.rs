@@ -233,8 +233,12 @@ impl App {
         self.cmds.push(Cmd::Together(self.together.n, o));
     }
 
-    /// The YouTube song that is heard in place of the one that was chosen, if there is one.
+    /// The song that is heard in place of the one that was chosen, if there is one.
     pub fn room_copy(&mut self, c: Option<(String, u32)>) {
+        // The playing song can go on from another service: the room hears of it as of a new one.
+        if c != self.together.copy {
+            self.together.song = None;
+        }
         self.together.copy = c;
     }
 
@@ -592,7 +596,7 @@ impl App {
     // ---- staying together ----
 
     /// Called in every turn of the main loop, and again when something was done in it.
-    /// `place` is what comes out of the speakers now, also of the song before while the next one loads. None when nothing plays.
+    /// `place` is what comes out of the speakers now, also of the song before while the next one loads. None when it isn't known: then the song counts as heard.
     pub fn together_step(&mut self, now: Instant, place: Option<f64>) {
         let at = place.unwrap_or(self.at) - self.set.room_late as f64 / 1000.0;
         match self.together.part {
@@ -620,11 +624,11 @@ impl App {
         f.on
     }
 
-    /// The song as it is heard here. A Spotify song that comes from YouTube is told as that one, so that all hear the same recording.
+    /// The song as it is heard here. A song of Spotify or Apple Music that comes from elsewhere is told as that one, so that all hear the same recording.
     fn told_song(&self) -> Option<Song> {
         let t = self.now()?;
         match &self.together.copy {
-            Some((id, secs)) if self.borrowed && t.service == Service::Spotify => Song::of(&Track { service: Service::YouTube, id: id.as_str().into(), secs: if *secs > 0 { *secs } else { t.secs }, ..t.clone() }),
+            Some((id, secs)) if matches!(t.service, Service::Spotify | Service::Apple) && (self.borrowed || id.starts_with("spotify:")) => Song::of(&Track { service: if self.borrowed { Service::YouTube } else { Service::Spotify }, id: id.as_str().into(), secs: if *secs > 0 { *secs } else { t.secs }, ..t.clone() }),
             _ => Song::of(t),
         }
     }
@@ -1447,6 +1451,28 @@ mod tests {
     }
 
     #[test]
+    fn a_song_that_is_looked_for_after_a_refusal_counts_as_loading() {
+        let mut a = host();
+        for i in 1..20 {
+            told(&mut a, 30.0, 33.0 + i as f64 * 0.03);
+        }
+        a.at = 33.57;
+        assert!(a.together.told.as_ref().is_some_and(|m| m.playing && !m.loads));
+        // Spotify refused it. Nothing plays until it is found elsewhere, and the screen still means to play.
+        for _ in 0..30 {
+            a.advance(30.0, &[0.0; BANDS]);
+            a.at = 33.57;
+            a.together_step(Instant::now(), Some(a.at));
+        }
+        assert!(a.sounding() && a.together.told.as_ref().is_some_and(|m| !m.playing && m.loads), "{:?}", a.together.told);
+        // It is heard again.
+        for i in 0..20 {
+            told(&mut a, 30.0, 33.57 + i as f64 * 0.03);
+        }
+        assert!(a.together.told.as_ref().is_some_and(|m| m.playing && !m.loads));
+    }
+
+    #[test]
     fn a_tiny_step_back_is_no_loading() {
         let mut a = host();
         told(&mut a, 30.0, 33.0);
@@ -1498,6 +1524,53 @@ mod tests {
         a.room_copy(Some(("abcdefghi_-".into(), 207)));
         let s = told(&mut a, 30.0, 1.03).unwrap().song.unwrap();
         assert_eq!((s.at, s.id.as_str(), s.secs, s.title.as_str()), (At::YouTube, "abcdefghi_-", 207, "Song 9"));
+    }
+
+    fn apple(i: usize) -> Track {
+        Track { service: Service::Apple, id: format!("apple:{i}").into(), ..t(i) }
+    }
+
+    #[test]
+    fn a_host_tells_what_an_apple_song_plays_from() {
+        let mut a = host();
+        a.launch(None, apple(9), 0.0, false);
+        a.queue.now.as_mut().unwrap().track = apple(9);
+        a.hear(Event::Started(apple(9)));
+        // Not known yet, or a saved copy: the guests look for it by its name.
+        let m = told(&mut a, 30.0, 1.0).unwrap();
+        let s = m.song.unwrap();
+        assert_eq!((s.at, s.id.as_str(), s.title.as_str()), (At::Elsewhere, "", "Song 9"));
+        // From Spotify.
+        a.room_copy(Some(("spotify:track:3nqQXoyQOWXiESFLlDF1hG".into(), 0)));
+        let n = told(&mut a, 30.0, 1.03).unwrap();
+        let s = n.song.unwrap();
+        assert_eq!((s.at, s.id.as_str(), s.secs), (At::Spotify, "spotify:track:3nqQXoyQOWXiESFLlDF1hG", 200));
+        assert!(n.turn > m.turn);
+        // Spotify refused it, and it goes on from YouTube.
+        a.borrow(true);
+        a.room_copy(Some(("abcdefghi_-".into(), 207)));
+        let o = told(&mut a, 30.0, 1.06).unwrap();
+        let s = o.song.unwrap();
+        assert_eq!((s.at, s.id.as_str(), s.secs, s.title.as_str()), (At::YouTube, "abcdefghi_-", 207, "Song 9"));
+        assert!(o.turn > n.turn);
+    }
+
+    #[test]
+    fn a_guest_hears_an_apple_song_as_one_that_plays_here() {
+        let mut a = guest();
+        let s = Song::of(&apple(80)).unwrap();
+        news(&mut a, News::Now(Moment { song: Some(s.clone()), ..moment(2, 80, 0.0, &[]) }));
+        step(&mut a, 800.0);
+        assert!(orders(&mut a).contains(&Order::Find(s.clone())));
+        news(&mut a, News::Found(s, Some(t(81))));
+        step(&mut a, 800.0);
+        assert_eq!(starts(&a).first().map(|s| s.0), Some(81));
+        assert!(!a.cmds.iter().any(|c| matches!(c, Cmd::Start(t, _) if t.service == Service::Apple)));
+        // The guest's own Apple song goes to the room by its name only.
+        a.cmds.clear();
+        a.add(&apple(5), false);
+        step(&mut a, 30.0);
+        assert!(orders(&mut a).contains(&Order::Add(Song { at: At::Elsewhere, id: String::new(), ..Song::of(&t(5)).unwrap() })));
     }
 
     #[test]
