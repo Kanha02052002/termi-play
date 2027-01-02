@@ -215,7 +215,7 @@ function drawBars(b, t, dt) {
 
 // ---- 107 blocks become the player ----
 
-const melt = $('.melt'), proof = $('.proof'), MANY = Math.round(428 / 4), FEW = Math.round(30 / 4);
+const melt = $('.melt'), proof = $('.proof'), MANY = Math.round(467 / 4), FEW = Math.round(15 / 4);
 let meltWas = '';
 function drawMelt(p, force) {
   const w = melt.clientWidth, h = melt.clientHeight, dpr = Math.min(2, devicePixelRatio || 1);
