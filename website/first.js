@@ -42,15 +42,19 @@ $('.other').hidden = !system || /win/i.test(system) || matchMedia('(pointer: coa
 
 const touch = matchMedia('(pointer: coarse)').matches;
 all('.copy').forEach(b => b.onclick = async () => {
-  const row = b.closest('.line'), command = $('code', row), next = $('.steps p', row.parentElement);
-  try { await navigator.clipboard.writeText(command.textContent); b.textContent = 'Copied'; next.textContent = 'Copied. Now do this:'; row.classList.add('hit'); document.dispatchEvent(new Event('copied')); }
-  catch { getSelection().selectAllChildren(command); b.textContent = touch ? 'Hold to copy' : 'Press Ctrl+C'; next.textContent = touch ? 'Hold the line, copy, then:' : 'Press Ctrl+C, then:'; }
+  const row = b.closest('.line'), command = $('code', row), next = $('.steps p', row.parentElement.matches('li') ? row : row.parentElement);
+  // What to do next takes the place of the small line below. It is there before it is filled, so that it is read out.
+  const then = t => { next?.closest('.next')?.classList.add('done'); setTimeout(() => { (next || $('.said')).textContent = t; }, 50); };
+  try { await navigator.clipboard.writeText(command.textContent); b.textContent = 'Copied'; then(next ? 'Copied. Now do this:' : 'Copied'); row.classList.add('hit'); document.dispatchEvent(new Event('copied')); }
+  catch { getSelection().selectAllChildren(command); b.textContent = touch ? 'Hold to copy' : 'Press Ctrl+C'; then(touch ? 'Hold the line, copy, then:' : 'Press Ctrl+C, then:'); }
   setTimeout(() => { b.textContent = 'Copy'; row.classList.remove('hit'); }, 2500);
 });
 if (matchMedia('(pointer: coarse) and (max-width: 860px)').matches) {
   const address = location.href.split('#')[0];
   $('.acts .send').hidden = $('.touch').hidden = false;
   $('.acts a.main').hidden = true;
+  root.classList.add('phone');
+  $('.pc').open = false;
   // As with Copy, the button itself says what happened.
   const tell = (b, t) => { b.style.minWidth = `${b.offsetWidth}px`; b.textContent = $('.said').textContent = t; setTimeout(() => { b.textContent = 'Send myself the link'; b.style.minWidth = ''; $('.said').textContent = ''; }, 2500); };
   all('.send').forEach(b => b.onclick = async () => {
@@ -60,4 +64,9 @@ if (matchMedia('(pointer: coarse) and (max-width: 860px)').matches) {
     } catch (e) { if (e.name !== 'AbortError') prompt('Copy this link, and open it on your PC:', address); }
   });
 }
+// A link to something folded unfolds it.
+function unfold(goal) { for (let d = goal?.closest('details'); d; d = d.parentElement.closest('details')) d.open = true; }
+function arrived() { const goal = document.getElementById(location.hash.slice(1)); if (goal?.closest('details')) { unfold(goal); goal.scrollIntoView(); } }
+addEventListener('hashchange', arrived);
+arrived();
 root.classList.add('ready');
