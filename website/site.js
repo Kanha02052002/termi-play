@@ -177,25 +177,27 @@ class Lens {
     this.cam = this.goal = null;
   }
   aim(el) {
-    const [x, y, w] = el.dataset.view.split(',').map(Number), which = +el.dataset.to, wear = el.dataset.wear ? dress(el.dataset.wear) : look;
-    this.goal = { x, y, w };
+    const [x, y, w, h] = el.dataset.view.split(',').map(Number), which = +el.dataset.to;
+    this.goal = { x, y, w, h };
     if (!this.cam || still()) this.cam = { ...this.goal };
-    if (which !== this.view.which || wear.name !== this.view.look.name) this.view.paint(wear, which, 280);
+    if (which !== this.view.which) this.view.paint(look, which, 280);
     this.place();
   }
+  // Exactly these columns and rows, as large as fits: no letter is cut in half.
   place() {
     if (!this.cam) return;
-    const k = this.el.clientWidth / (this.cam.w * 10);
-    this.view.canvas.style.transform = `scale(${k}) translate(${-this.cam.x * 10}px, ${-this.cam.y * 20}px)`;
+    const { x, y, w, h } = this.cam, { clientWidth: a, clientHeight: b } = this.el, k = Math.min((a - 16) / (w * 10), (b - 16) / (h * 20)), c = this.view.canvas.style;
+    c.transform = `translate(${(a - w * 10 * k) / 2}px, ${(b - h * 20 * k) / 2}px) scale(${k}) translate(${-x * 10}px, ${-y * 20}px)`;
+    c.clipPath = `inset(${y * 20}px ${(W - x - w) * 10}px ${(H - y - h) * 20}px ${x * 10}px)`;
   }
   move(dt) {
-    const { cam, goal } = this;
-    if (!cam || ['x', 'y', 'w'].every(k => Math.abs(goal[k] - cam[k]) < .01)) return;
-    for (const k of ['x', 'y', 'w']) cam[k] += (goal[k] - cam[k]) * (1 - Math.exp(-dt * 7));
+    const { cam, goal } = this, keys = ['x', 'y', 'w', 'h'];
+    if (!cam || keys.every(k => goal[k] === cam[k])) return;
+    for (const k of keys) cam[k] = Math.abs(goal[k] - cam[k]) < .01 ? goal[k] : cam[k] + (goal[k] - cam[k]) * (1 - Math.exp(-dt * 7));
     this.place();
   }
 }
-const tour = new Lens($('.walk .lens')), proofs = new Lens($('.credits .lens'));
+const tour = new Lens($('.walk .lens'));
 
 // ---- the large bars: they stand on the window, and lean towards the pointer ----
 
@@ -236,7 +238,7 @@ function drawMelt(p, force) {
   const w = melt.clientWidth, h = melt.clientHeight, dpr = Math.min(2, devicePixelRatio || 1), big = w > 700;
   const key = [Math.round(proof.getBoundingClientRect().top), w, h, look.name].join();
   // The window in it plays on, so the last part is always drawn.
-  if (key === meltWas && !force && p < .68) return;
+  if (key === meltWas && !force && p < .76) return;
   meltWas = key;
   if (melt.width !== Math.round(w * dpr) || melt.height !== Math.round(h * dpr)) { melt.width = Math.round(w * dpr); melt.height = Math.round(h * dpr); }
   const c = melt.getContext('2d');
@@ -267,15 +269,20 @@ function drawMelt(p, force) {
     return;
   }
   // The blocks start to come while the stage is still arriving.
-  const r = proof.getBoundingClientRect(), early = innerHeight * .7, fill = clamp((68 - r.top + early) / (early + (r.height - innerHeight) * .18)) * MANY;
-  const drain = smooth((p - .2) / .24) * (MANY - FEW - ROUND), sort = smooth((p - .4) / .08), flat = smooth((p - .6) / .14), open = smooth((p - .7) / .24);
-  // The window they become. On phones it is a part of it, large enough to read.
-  const wide = big ? W : 38, cell = big ? Math.min((w - 4) / W, (h - 4) / H / 2) : (w - 4) / wide, high = Math.min(H, Math.floor((h - 4) / cell / 2)), top = H - high, row = cell * 2;
-  const ww = wide * cell, wh = high * row, wx = (w - ww) / 2, wy = (h - wh) / 2, ly = wy + (36.5 - top) * row;
+  const r = proof.getBoundingClientRect(), early = innerHeight * .7, fill = clamp((68 - r.top + early) / (early + (r.height - innerHeight) * .15)) * MANY;
+  // One after the other: the heavy blocks go, the others take their colours, their names come and go, and only then they travel.
+  const drain = smooth((p - .16) / .25) * (MANY - FEW - ROUND), sort = smooth((p - .41) / .06), move = smooth((p - .46) / .05), names = smooth((p - .49) / .04) * (1 - smooth((p - .61) / .04)), flat = smooth((p - .65) / .14), open = smooth((p - .77) / .2);
+  // The window they become. On phones it is the queue and the player below it, large enough to read.
+  const wide = big ? W : 38, cell = big ? Math.min((w - 4) / W, (h - 4) / H / 2) : (w - 4) / wide, row = cell * 2, from = big ? 0 : 2, below = big ? 6 : 4, above = big ? 36 : Math.min(15, Math.floor((h - 4) / row) - below), high = above + below;
+  const ww = wide * cell, wh = high * row, wx = (w - ww) / 2, wy = (h - wh) / 2, ly = wy + (above + .5) * row;
   if (open > 0) {
     // Whole rows at a time, outwards from the line.
-    const up = Math.round((36 - top) * open), down = Math.round(6 * open);
-    c.drawImage(hero.canvas, 0, (36 - up) * hero.ch, wide * hero.cw, (up + down) * hero.ch, wx, wy + (36 - top - up) * row, ww, (up + down) * row);
+    const up = Math.round(above * open), down = Math.round(below * open), { cw, ch } = hero;
+    const draw = (y, n, to, cols = wide) => { if (n > 0) c.drawImage(hero.canvas, 0, y * ch, cols * cw, n * ch, wx, wy + to * row, cols * cell, n * row); };
+    draw(from + above - up, up, above - up, big ? W : 37);
+    draw(36, big ? down : Math.min(3, down), above);
+    // The player's last row, as far as its words fit.
+    if (!big && down > 3) draw(39, 1, above + 3, 27);
   }
   const left = 1 - smooth((open - .1) / .3);
   note.style.opacity = left;
@@ -288,7 +295,7 @@ function drawMelt(p, force) {
     const go = to => { [x, y, a, b] = [x, y, a, b].map((v, n) => v + (to[n] - v) * flat); };
     c.globalAlpha = 1;
     if (!stays) { c.fillStyle = bulk; c.fillRect(x, y + b * (1 - size) / 2, a, b * size); continue; }
-    if (i >= FEW && !big) { const to = place(i - FEW + 2 * cols); x += (to[0] - x) * sort; y += (to[1] - y) * sort; }
+    if (i >= FEW && !big) { const to = place(i - FEW + 2 * cols); x += (to[0] - x) * move; y += (to[1] - y) * move; }
     if (i < FEW) {
       const th = Math.max(3, row / 5);
       go([wx + i * ww / FEW, ly - th / 2, ww / FEW + .5, th]);
@@ -305,7 +312,7 @@ function drawMelt(p, force) {
     c.fillRect(x, y, a, b * size);
     if (i < FEW) { c.globalAlpha = left * sort; c.fillStyle = mine; c.fillRect(x, y, a, b * size); }
   }
-  c.globalAlpha = sort * (1 - smooth((p - .58) / .06));
+  c.globalAlpha = names;
   if (c.globalAlpha > 0) {
     say('TermiPlay', place(0)[0], gy + bh + 2);
     if (big) say('the terminal window', place(FEW)[0], gy + bh + 2); else say('the terminal window', place(0)[0], gy + 3 * bh + 2);
@@ -385,15 +392,19 @@ S.groups.flatMap(g => g.themes).sort((a, b) => rank(a) - rank(b) || a[2] - b[2] 
   b.onclick = () => change(middle(b), () => { chosen = t[0]; });
   picks.append(b);
 });
-picks.addEventListener('keydown', e => {
-  const list = all('button:not([hidden])', picks), at = list.indexOf(document.activeElement);
+// A set of buttons is one stop for Tab, and the arrow keys go through it.
+const rove = box => box.addEventListener('keydown', e => {
+  const list = all('button:not([hidden])', box), at = list.indexOf(document.activeElement);
   const to = { ArrowRight: at + 1, ArrowDown: at + 1, ArrowLeft: at - 1, ArrowUp: at - 1, Home: 0, End: list.length - 1 }[e.key];
   if (to === undefined || at < 0) return;
   e.preventDefault();
+  // Further up, a key would end the gliding that this starts.
+  e.stopPropagation();
   const b = list[(to + list.length) % list.length];
-  b.focus();
+  b.focus({ preventScroll: box !== picks });
   b.click();
 });
+[picks, $('.place'), ...all('.tries')].forEach(rove);
 
 every.hidden = false;
 function showAll(on = true) {
@@ -438,7 +449,7 @@ let step = null, line = -2, part = -2;
 let held = null;
 function enter(at) {
   step = at;
-  steps.forEach((s, i) => { s.classList.toggle('now', s === at); if (s === at) dots[i].setAttribute('aria-current', 'step'); else dots[i].removeAttribute('aria-current'); });
+  steps.forEach((s, i) => { s.classList.toggle('now', s === at); dots[i].tabIndex = s === at ? 0 : -1; if (s === at) dots[i].setAttribute('aria-current', 'step'); else dots[i].removeAttribute('aria-current'); });
   if (!narrow.matches) tour.aim(at);
 }
 function follow() {
@@ -454,7 +465,7 @@ function follow() {
 }
 
 // An entry with more than one picture.
-all('.swap').forEach(s => { const tries = all('.tries button', s); tries.forEach(b => { b.onclick = () => { tries.forEach(o => o.setAttribute('aria-pressed', o === b)); s.dataset.to = b.dataset.to; if (b.dataset.view) { s.dataset.view = b.dataset.view; s.dataset.near = b.dataset.near; } held = scrollY; enter(s); if (s.own) { const top = b.getBoundingClientRect().top; own(s); scrollBy(0, b.getBoundingClientRect().top - top); } }; }); });
+all('.swap').forEach(s => { const tries = all('.tries button', s); tries.forEach(b => { b.onclick = () => { tries.forEach(o => { o.setAttribute('aria-checked', o === b); o.tabIndex = o === b ? 0 : -1; }); s.dataset.to = b.dataset.to; if (b.dataset.view) { s.dataset.view = b.dataset.view; s.dataset.near = b.dataset.near; } held = scrollY; enter(s); if (s.own) { const top = b.getBoundingClientRect().top; own(s); scrollBy(0, b.getBoundingClientRect().top - top); } }; }); });
 
 // On phones every entry has its own picture, above its text. They are made when they are needed.
 function own(s) {
@@ -479,15 +490,10 @@ function phone() {
   if (narrow.matches) for (const s of steps) if (!s.own) { s.own = []; own(s); }
 }
 
-// Each credit shows what came of it.
-const credits = all('.credits dl div');
-function credit(el) { credits.forEach(c => c.classList.toggle('now', c === el)); proofs.aim(el); }
-credits.forEach(c => { c.addEventListener('pointerenter', () => credit(c)); c.addEventListener('focusin', () => credit(c)); });
-
 // ---- arriving, once ----
 
-const waiting = [...all('#tour h2, #themes h2, #install h2'), ...all('.rest, .picks, .wide table, .credits, .line')];
-all('.rest > .lists li, .credits dl div').forEach(e => e.style.setProperty('--i', [...e.parentElement.children].indexOf(e)));
+const waiting = [...all('#tour h2, #themes h2, #install h2, #inspired h2'), ...all('.rest, .picks, .wide table, .credits, .line')];
+all('.rest > .lists li, .credits div').forEach(e => e.style.setProperty('--i', [...e.parentElement.children].indexOf(e)));
 const arrive = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) { e.target.classList.remove('wait'); arrive.unobserve(e.target); } }), { rootMargin: '1000000px 0px -18% 0px' });
 const watch = new IntersectionObserver(es => es.forEach(e => {
   const v = views.find(v => v.canvas === e.target || v.canvas.closest('.lens') === e.target) || bars.find(b => b.canvas === e.target);
@@ -496,18 +502,12 @@ const watch = new IntersectionObserver(es => es.forEach(e => {
 [...views.map(v => v.canvas.closest('.lens') || v.canvas), ...bars.map(b => b.canvas), proof].forEach(e => watch.observe(e));
 
 // ---- smooth scrolling ----
-// The mouse wheel glides. Touchpads, touch and the keyboard already scroll well and are left alone.
+// Only links and buttons glide. Anything the reader does ends it.
 
 // Browsers round where the page is, so the exact place is kept here.
 let to = null, at = 0;
 const glide = y => { if (to === null) at = scrollY; to = clamp(y, 0, root.scrollHeight - innerHeight); };
-addEventListener('wheel', e => {
-  const notch = e.deltaMode === 1 || (Math.abs(e.deltaY) >= 80 && Number.isInteger(e.deltaY));
-  if (calm.matches || e.ctrlKey || e.shiftKey || !notch || e.deltaX) { to = null; return; }
-  e.preventDefault();
-  glide((to ?? scrollY) + e.deltaY * (e.deltaMode === 1 ? 33 : 1));
-}, { passive: false });
-['pointerdown', 'touchstart', 'keydown', 'popstate'].forEach(n => addEventListener(n, () => { to = null; }, { passive: true }));
+['wheel', 'pointerdown', 'touchstart', 'keydown', 'popstate'].forEach(n => addEventListener(n, () => { to = null; }, { passive: true }));
 addEventListener('click', e => {
   const a = e.target.closest('a[href^="#"]'), goal = a && $(a.hash);
   if (!goal || a.classList.contains('skip') || e.ctrlKey || e.metaKey || e.shiftKey) return;
@@ -537,12 +537,11 @@ function tick(ms) {
       for (const b of layers) b.canvas.style.transform = `translate3d(0, ${Math.min(scrollY * (b.far ? .34 : .18), 190)}px, 0)`;
     }
     tour.move(dt);
-    proofs.move(dt);
     const p = proof.seen ? proofAt() : 0;
     if (proof.seen) drawMelt(p);
     const n = Math.floor(ms / 1000 * FPS), next = n !== shown && !paused ? n : null;
     shown = n;
-    for (const v of views) if (v.sweep || v.seen || v === hero && p > .68) v.tick(performance.now(), next);
+    for (const v of views) if (v.sweep || v.seen || v === hero && p > .76) v.tick(performance.now(), next);
     if (!paused || bars.some(b => ms / 1000 - b.born < 1)) for (const b of bars) if (b.seen) drawBars(b, ms / 1000, dt);
   }
   else if (!paused) {
@@ -552,7 +551,7 @@ function tick(ms) {
   }
   requestAnimationFrame(tick);
 }
-addEventListener('resize', () => { if (!look) return; tour.place(); proofs.place(); drawMelt(proofAt(), true); bars.forEach(b => drawBars(b, performance.now() / 1000, .1)); });
+addEventListener('resize', () => { if (!look) return; tour.place(); drawMelt(proofAt(), true); bars.forEach(b => drawBars(b, performance.now() / 1000, .1)); });
 
 // ---- start ----
 
@@ -562,7 +561,6 @@ ready.finally(() => {
   wear();
   if (scrollY < 200) hero.paint(look, 0, 800);
   bars.forEach(b => { b.born = performance.now() / 1000; });
-  credit(credits[0]);
   all('[data-logo]').forEach(c => c.getContext('2d').drawImage(signs[c.dataset.logo], 0, 0, 48, 48));
   phone();
   narrow.addEventListener('change', phone);
@@ -573,6 +571,8 @@ ready.finally(() => {
   // The blocks only have a size from here on.
   drawMelt(proofAt(), true);
   requestAnimationFrame(tick);
-  more();
+  // The other screens come when the tour is a screen and a half away.
+  const near = new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)) { near.disconnect(); more(); } }, { rootMargin: '150% 0px' });
+  [$('#tour'), $('#themes')].forEach(e => near.observe(e));
 });
 document.addEventListener('copied', () => bars.forEach(b => { if (b.seen) b.kick = 1; }));
