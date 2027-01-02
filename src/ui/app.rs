@@ -1552,7 +1552,7 @@ impl App {
         o.extend(self.own.all.iter().rev().filter(|p| Some(p.id) != open).map(|p| Row::Do(Job::Into(p.id), format!("{}   {}", p.name, count(p.tracks.len(), "song")), None)));
         o.push(Row::Do(Job::NewList, "New playlist".into(), None));
         if let [t] = &self.adding[..] {
-            o.extend([Row::Blank, self.follow_song_row(t)]);
+            o.extend(self.follow_song_row(t).into_iter().flat_map(|r| [Row::Blank, r]));
         }
         if self.adding.len() == 1 {
             let mut theirs = self.account_lists();
@@ -2439,6 +2439,7 @@ impl App {
         (self.sel[1], self.off[1]) = self.spots[p as usize];
         self.go(1);
         self.fix(1);
+        self.follow_open();
         if matches!(p, Page::Home | Page::Explore) && self.explore.is_none() && !std::mem::replace(&mut self.exploring, true) {
             self.cmds.push(Cmd::Explore(None));
         }

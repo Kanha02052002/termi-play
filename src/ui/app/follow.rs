@@ -1,6 +1,7 @@
 //! Followed artists on the screen: what is new from them on Home, the page with all of them, and when the next one is looked at.
 use super::*;
 use crate::follow::{Artist, Change, Choice, Follows, MOST, News, Order, Release, Who};
+use std::collections::HashMap;
 
 /// New things on Home, and on the page of the artists.
 const FEW: usize = 5;
@@ -14,7 +15,23 @@ const LATER: f64 = 60.0 * 60_000.0;
 const WAIT: f64 = 5.0 * 60_000.0;
 /// What was on the screen for less than this wasn't seen.
 const GLANCE: f64 = 1_500.0;
-const DAY: u64 = 24 * 60 * 60;
+const DAY: i64 = 24 * 60 * 60;
+/// After so many failures one after the other there is no sense in asking for the next artist.
+const ENOUGH: usize = 3;
+/// Songs of which it is remembered who sings them.
+const SONGS: usize = 200;
+
+/// Somebody wants to know now what is new.
+#[derive(Default)]
+struct Hunt {
+    found: usize,
+    /// Who had their turn, and what went wrong: whose page first, and why.
+    done: Vec<String>,
+    wrong: usize,
+    first: Option<(String, String)>,
+    /// Failures since the last page that could be read.
+    row: usize,
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum FollowJob {
@@ -44,6 +61,17 @@ pub struct Artists {
     pub all: Follows,
     /// What is new, newest first: the artist and the place in their news.
     order: Vec<(usize, usize)>,
+    /// What Home shows of it. It changes only when Home is opened, so that nothing moves under the mouse.
+    home: Vec<String>,
+    /// What is on the screen and isn't seen yet, and since when; the last tick; and what keeps its mark until the page is left.
+    shown: (Vec<String>, f64),
+    then: f64,
+    lit: Vec<String>,
+    /// Artists with something new that nobody was told about yet.
+    told: Vec<String>,
+    /// Who sings a song, by their ids, as far as YouTube Music or the listener said so; and the song that is asked about.
+    sings: HashMap<String, Vec<String>>,
+    about: Option<String>,
     /// Changes of this window that aren't known to be in the file.
     left: Vec<Change>,
     sent: bool,
@@ -51,18 +79,20 @@ pub struct Artists {
     /// When somebody may be looked at again.
     next: f64,
     busy: bool,
-    /// Somebody wants to know now: how much was found so far.
-    hunt: Option<usize>,
+    hunt: Option<Hunt>,
     waits: Option<&'static str>,
-    failed: Option<String>,
+    /// Whose page couldn't be read last, and why.
+    failed: Option<(String, String)>,
     /// The question who is meant, and its answer.
     asked: u32,
     pub who: Option<Result<Who, String>>,
+    /// Seconds from world time to the time here.
+    pub zone: i64,
 }
 
 impl Default for Artists {
     fn default() -> Artists {
-        Artists { all: Follows::default(), order: Vec::new(), left: Vec::new(), sent: false, unkept: false, next: START, busy: false, hunt: None, waits: None, failed: None, asked: 0, who: None }
+        Artists { all: Follows::default(), order: Vec::new(), home: Vec::new(), shown: (Vec::new(), 0.0), then: 0.0, lit: Vec::new(), told: Vec::new(), sings: HashMap::new(), about: None, left: Vec::new(), sent: false, unkept: false, next: START, busy: false, hunt: None, waits: None, failed: None, asked: 0, who: None, zone: 0 }
     }
 }
 
@@ -72,13 +102,21 @@ impl Artists {
         all.tidy();
         let mut a = Artists { all, ..Artists::default() };
         a.sort();
+        a.open_home();
         a
+    }
+
+    fn open_home(&mut self) {
+        self.home = (0..self.order.len().min(FEW)).filter_map(|n| Some(self.news(n)?.1.id.clone())).collect();
     }
 
     fn sort(&mut self) {
         self.all.artists.sort_by_cached_key(|a| a.name.to_lowercase());
         self.order = self.all.artists.iter().enumerate().flat_map(|(i, a)| (0..a.news.len()).map(move |n| (i, n))).collect();
         self.order.sort_by_key(|&(i, n)| std::cmp::Reverse(self.all.artists[i].news[n].found));
+        // What two of them made together is there once.
+        let mut had = HashSet::new();
+        self.order.retain(|&(i, n)| had.insert(self.all.artists[i].news[n].id.as_str()));
         self.order.truncate(MANY);
     }
 
@@ -92,9 +130,41 @@ impl Artists {
         self.who.as_ref()?.as_ref().ok()?.all.get(i)
     }
 
-    fn named(&self, name: &str) -> Option<&Artist> {
-        let name = name.trim().to_lowercase();
-        self.all.artists.iter().find(|a| a.name.to_lowercase() == name)
+    /// Whether somebody to choose from is followed already.
+    pub fn follows(&self, i: usize) -> bool {
+        self.choice(i).is_some_and(|c| self.all.get(&c.id).is_some())
+    }
+
+    /// The same thing can be there for two artists.
+    fn copies(&self, id: &str) -> impl Iterator<Item = (&Artist, &Release)> {
+        self.all.artists.iter().filter_map(move |a| Some((a, a.news.iter().find(|r| r.id == id)?)))
+    }
+
+    fn unseen(&self, id: &str) -> bool {
+        self.copies(id).all(|(_, r)| !r.seen)
+    }
+
+    /// Whether it is marked as new. What was seen keeps its mark until the page is left.
+    pub fn is_new(&self, n: usize) -> bool {
+        self.news(n).is_some_and(|(_, r)| self.unseen(&r.id) || self.lit.contains(&r.id))
+    }
+
+    /// The artists of a song that are followed, and how many sing it. Only ids count: others may have the same name.
+    fn singers(&self, t: &Track) -> (Vec<&Artist>, usize) {
+        if let Some(all) = self.sings.get(&*t.id) {
+            return (all.iter().filter_map(|i| self.all.get(i)).collect(), all.len());
+        }
+        // A new single that came from their own page.
+        let name = t.artist.to_lowercase();
+        let one = self.all.artists.iter().find(|a| a.name.to_lowercase() == name && a.news.iter().any(|r| r.song.as_ref().is_some_and(|s| s.id == t.id)));
+        (one.into_iter().collect(), 1)
+    }
+
+    fn remember(&mut self, song: String, by: Vec<String>) {
+        if self.sings.len() >= SONGS {
+            self.sings.clear();
+        }
+        self.sings.insert(song, by);
     }
 
     /// What must still be written when the window closes.
@@ -111,20 +181,21 @@ fn about(r: &Release) -> String {
 impl App {
     // ---- rows ----
 
-    fn follow_news(&self, most: usize) -> impl Iterator<Item = Row<'_>> {
-        (0..self.artists.order.len().min(most)).filter_map(|n| {
-            let r = self.artists.news(n)?.1;
-            Some(r.song.as_ref().map_or(Row::Follow(FollowRow::News(n)), |t| Row::Song(t, From::News(n))))
-        })
+    fn follow_new(&self, n: usize) -> Option<Row<'_>> {
+        let r = self.artists.news(n)?.1;
+        Some(r.song.as_ref().map_or(Row::Follow(FollowRow::News(n)), |t| Row::Song(t, From::News(n))))
     }
 
-    /// Its part of Home; nothing while nothing is new.
+    /// Its part of Home; nothing while nothing is new. What comes while Home is open waits until it is opened again.
     pub(super) fn follow_home(&self) -> Vec<Row<'_>> {
-        if self.artists.order.is_empty() {
-            return Vec::new();
+        let a = &self.artists;
+        let at = |id: &String| (0..a.order.len()).find(|n| a.news(*n).is_some_and(|(_, r)| r.id == *id));
+        let new: Vec<_> = a.home.iter().filter_map(at).filter_map(|n| self.follow_new(n)).collect();
+        if new.is_empty() {
+            return new;
         }
         let mut o = vec![Row::Head("NEW FROM YOUR ARTISTS".into(), String::new())];
-        o.extend(self.follow_news(FEW));
+        o.extend(new);
         o.extend([Row::Do(Job::Follow(FollowJob::All), "Everything new from them".into(), None), Row::Blank]);
         o
     }
@@ -141,7 +212,7 @@ impl App {
         let mut o = Vec::new();
         if !a.order.is_empty() {
             o.push(Row::Head("NEW FROM YOUR ARTISTS".into(), String::new()));
-            o.extend(self.follow_news(MANY));
+            o.extend((0..a.order.len()).filter_map(|n| self.follow_new(n)));
             o.push(Row::Blank);
         }
         o.push(Row::Head("ARTISTS YOU FOLLOW".into(), if n > 0 { format!("{n} of {MOST}") } else { String::new() }));
@@ -157,8 +228,8 @@ impl App {
             o.push(go(FollowJob::ByItself, format!("Look by itself once a day: {}", if a.all.by_itself { "on" } else { "off" })));
             o.push(if a.hunt.is_some() {
                 Row::Note("Looking, one artist after the other...".into())
-            } else if let Some(e) = &a.failed {
-                Row::Warn(format!("The last try didn't work: {e}"))
+            } else if let Some((who, e)) = &a.failed {
+                Row::Warn(format!("The page of {who} couldn't be read: {e}"))
             } else if let Some(w) = a.waits.filter(|_| a.all.by_itself) {
                 Row::Note(format!("It waits, because {w}."))
             } else {
@@ -173,7 +244,7 @@ impl App {
             None => vec![Row::Blank, Row::Note("Looking for the artist on YouTube Music...".into())],
             Some(Err(e)) => vec![Row::Blank, Row::Warn(e.clone()), Row::Do(Job::Follow(FollowJob::Find), "Try another name".into(), None)],
             Some(Ok(w)) => {
-                let mut o = vec![Row::Blank, Row::Note(if w.exact { "Choose who to follow:" } else { "Nobody has exactly this name. Is it one of these?" }.into()), Row::Blank];
+                let mut o = vec![Row::Blank, Row::Note(if w.all.len() == 1 && self.artists.follows(0) { "You follow this artist already." } else if w.exact { "Choose who to follow:" } else { "Nobody has exactly this name. Is it one of these?" }.into()), Row::Blank];
                 o.extend((0..w.all.len()).map(|i| Row::Follow(FollowRow::Choice(i))));
                 o
             }
@@ -181,9 +252,19 @@ impl App {
     }
 
     /// The line in the menu of a song.
-    pub(super) fn follow_song_row(&self, t: &Track) -> Row<'_> {
+    pub(super) fn follow_song_row(&self, t: &Track) -> Option<Row<'_>> {
+        // That is nobody.
+        if matches!(t.artist.trim().to_lowercase().as_str(), "various artists" | "various") {
+            return None;
+        }
         let who = if t.artist.trim().is_empty() { "the artist of this song".into() } else { cut(&t.artist, 40) };
-        Row::Do(Job::Follow(FollowJob::Song), if self.artists.named(&t.artist).is_some() { format!("Stop following {who}") } else { format!("Follow {who}") }, None)
+        let (all, of) = self.artists.singers(t);
+        let text = match &all[..] {
+            [] => format!("Follow {who}"),
+            [a] if of == 1 => format!("Stop following {}", cut(&a.name, 40)),
+            _ => format!("Follow or stop following {who}"),
+        };
+        Some(Row::Do(Job::Follow(FollowJob::Song), text, None))
     }
 
     /// The line under the results of a search. It waits for them, so that enter can't mean it by mistake.
@@ -214,7 +295,7 @@ impl App {
             FollowRow::News(n) => {
                 if let Some((_, r)) = self.artists.news(n) {
                     let (id, name) = (r.id.clone(), r.name.clone());
-                    self.follow_saw(&[n]);
+                    self.follow_used(n);
                     self.open_guest_list(Service::YouTube, ListId::YouTube(id), name);
                 }
             }
@@ -226,7 +307,11 @@ impl App {
             FollowRow::Choice(i) => {
                 if let Some(c) = self.artists.choice(i).cloned() {
                     self.close_overlay();
-                    self.follow_start(&c);
+                    // Of several with one name, this one sings the song.
+                    if let Some(song) = self.artists.about.take() {
+                        self.artists.remember(song, vec![c.id.clone()]);
+                    }
+                    if self.artists.all.get(&c.id).is_some() { self.unfollow(&c.id) } else { self.follow_start(&c) }
                 }
             }
         }
@@ -238,9 +323,17 @@ impl App {
             FollowJob::Song => {
                 let Some(t) = self.adding.first().cloned() else { return };
                 self.close_overlay();
-                match self.artists.named(&t.artist).map(|a| a.id.clone()) {
+                let one = match self.artists.singers(&t) {
+                    (all, 1) => all.first().map(|a| a.id.clone()),
+                    _ => None,
+                };
+                match one {
                     Some(id) => self.unfollow(&id),
-                    None => self.follow_ask(|n| Order::Who(n, t)),
+                    None => {
+                        let song = t.id.to_string();
+                        self.follow_ask(|n| Order::Who(n, t));
+                        self.artists.about = Some(song);
+                    }
                 }
             }
             FollowJob::Typed => {
@@ -257,10 +350,10 @@ impl App {
                     return;
                 }
                 if self.artists.all.next(self.clock, true).is_none() {
-                    return self.say("Everybody was looked at today. New music rarely comes twice a day.");
+                    return self.say("Everybody was looked at in the last 20 hours. New music rarely comes twice a day.");
                 }
                 let a = &mut self.artists;
-                (a.hunt, a.failed, a.next) = (Some(0), None, self.t);
+                (a.hunt, a.failed, a.next) = (Some(Hunt::default()), None, self.t);
                 self.say("Looking for new music...");
             }
             FollowJob::ByItself => {
@@ -278,7 +371,7 @@ impl App {
 
     fn follow_ask(&mut self, o: impl FnOnce(u32) -> Order) {
         self.artists.asked += 1;
-        self.artists.who = None;
+        (self.artists.who, self.artists.about) = (None, None);
         if self.mode != Mode::Which {
             self.overlay(Mode::Which);
         }
@@ -336,28 +429,83 @@ impl App {
 
     // ---- seen ----
 
-    fn follow_saw(&mut self, which: &[usize]) {
-        let all: Vec<_> = which.iter().filter_map(|n| self.artists.news(*n)).filter(|(_, r)| !r.seen).map(|(a, r)| (a.id.clone(), r.id.clone())).collect();
+    fn follow_saw(&mut self, which: &[String]) {
+        let a = &self.artists;
+        let all: Vec<_> = which.iter().flat_map(|id| a.copies(id)).filter(|(_, r)| !r.seen).map(|(a, r)| (a.id.clone(), r.id.clone())).collect();
         if !all.is_empty() {
             self.follow_change(Change::Seen(all));
         }
     }
 
-    /// Home or the page of the artists is left: what was on the screen has been seen.
+    /// Opened or played: it isn't new any more.
+    fn follow_used(&mut self, n: usize) {
+        let Some(id) = self.artists.news(n).map(|(_, r)| r.id.clone()) else { return };
+        self.artists.lit.retain(|l| *l != id);
+        self.follow_saw(&[id]);
+    }
+
+    fn follow_here(&self) -> bool {
+        matches!(self.mode, Mode::Page(Page::Home) | Mode::Artists)
+    }
+
+    /// What is new and really on the screen, not yet seen. In a narrow window the lyrics or the queue can be there instead.
+    fn follow_shown(&self) -> Vec<String> {
+        let drawn = self.follow_here() && !self.wide && !self.small() && self.slots().iter().any(|s| s.0 == 1);
+        if !drawn || !(0..self.artists.order.len()).any(|n| self.artists.news(n).is_some_and(|(_, r)| self.artists.unseen(&r.id))) {
+            return Vec::new();
+        }
+        let rows = self.rows(1);
+        let at = self.offsets(&rows).0;
+        let view = self.off[1]..self.off[1] + self.lines(1);
+        rows.iter().zip(at).filter(|(_, at)| view.contains(at)).filter_map(|(r, _)| match r {
+            Row::Song(_, From::News(n)) | Row::Follow(FollowRow::News(n)) => Some(&self.artists.news(*n)?.1.id),
+            _ => None,
+        }).filter(|id| self.artists.unseen(id)).cloned().collect()
+    }
+
+    /// What stays on the screen for a moment has been seen. Something else on it starts that moment again.
+    fn follow_glance(&mut self, before: f64) {
+        let ids = self.follow_shown();
+        if ids != self.artists.shown.0 {
+            self.artists.shown = (ids, before);
+        }
+        if !self.artists.shown.0.is_empty() && self.t - self.artists.shown.1 >= GLANCE {
+            let ids = std::mem::take(&mut self.artists.shown.0);
+            self.artists.lit.extend(ids.iter().cloned());
+            self.follow_saw(&ids);
+        }
+    }
+
+    /// Home or the page of the artists is left.
     pub(super) fn follow_seen(&mut self) {
-        if self.artists.order.is_empty() || !matches!(self.mode, Mode::Page(Page::Home) | Mode::Artists) || self.t - self.view < GLANCE {
+        self.follow_glance(self.t);
+        self.artists.shown = (Vec::new(), self.t);
+        if self.follow_here() {
+            self.artists.lit.clear();
+        }
+    }
+
+    /// A page was opened. Home then shows what came in the meantime.
+    pub(super) fn follow_open(&mut self) {
+        if self.mode == Mode::Page(Page::Home) {
+            self.artists.told.clear();
+            self.follow_hold(Artists::open_home);
+        }
+    }
+
+    /// Tell who has something new, as soon as no other message is there.
+    fn follow_tell(&mut self) {
+        if self.artists.told.is_empty() || !self.msg.is_empty() {
             return;
         }
-        let seen: Vec<usize> = {
-            let rows = self.rows(1);
-            let at = self.offsets(&rows).0;
-            let view = self.off[1]..self.off[1] + self.lines(1);
-            rows.iter().zip(at).filter(|(_, at)| view.contains(at)).filter_map(|(r, _)| match r {
-                Row::Song(_, From::News(n)) | Row::Follow(FollowRow::News(n)) => Some(*n),
-                _ => None,
-            }).collect()
+        let all = std::mem::take(&mut self.artists.told);
+        let who = match &all[..] {
+            [a] => a.clone(),
+            [a, b] => format!("{a} and {b}"),
+            [a, rest @ ..] => format!("{a} and {} others", rest.len()),
+            [] => return,
         };
-        self.follow_saw(&seen);
+        self.say(format!("New from {who}. {}", if self.mode == Mode::Page(Page::Home) { "Press H to show it." } else { "It is on Home." }));
     }
 
     /// A song of them is chosen to play; the other new songs follow it.
@@ -369,14 +517,20 @@ impl App {
 
     pub(super) fn follow_pick(&mut self, n: usize) -> Option<Pick> {
         let (l, i) = self.follow_list(n)?;
-        self.follow_saw(&[n]);
+        self.follow_used(n);
         self.queue.pick_in_list(&l, i)
+    }
+
+    /// The program closes: what still has to be written.
+    pub fn follow_close(&mut self) -> Vec<Change> {
+        self.follow_seen();
+        self.artists.left()
     }
 
     // ---- the file, and looking ----
 
     fn follow_change(&mut self, c: Change) {
-        self.follow_kept(|a| a.all.make(&c));
+        self.follow_hold(|a| a.all.make(&c));
         self.artists.left.push(c);
         self.follow_send();
     }
@@ -388,9 +542,19 @@ impl App {
         }
     }
 
-    /// Rows come and go; the cursor stays on its row, and that row on its line.
+    /// Something changed that nobody did here. When that moves rows, a click that was meant for the rows before does nothing.
     fn follow_kept(&mut self, f: impl FnOnce(&mut Artists)) {
-        let here = matches!(self.mode, Mode::Page(Page::Home) | Mode::Artists);
+        let rows = |a: &App| if a.follow_here() { a.rows(1).iter().enumerate().map(|(i, r)| a.same_of(r, i)).collect() } else { Vec::new() };
+        let was = rows(self);
+        self.follow_hold(f);
+        if rows(self) != was {
+            self.rows_moved();
+        }
+    }
+
+    /// Rows come and go; the cursor stays on its row, and that row on its line.
+    fn follow_hold(&mut self, f: impl FnOnce(&mut Artists)) {
+        let here = self.follow_here();
         let line = |a: &App| a.offsets(&a.rows(1)).0.get(a.sel[1]).copied().unwrap_or(0) as isize;
         let was = if here { line(self) - self.off[1] as isize } else { 0 };
         self.held(1, |a| {
@@ -435,10 +599,17 @@ impl App {
                 if n != self.artists.asked || self.mode != Mode::Which || self.artists.who.is_some() {
                     return;
                 }
-                if let Ok(Who { all, exact: true }) = &r && let [one] = &all[..] {
-                    let one = one.clone();
-                    self.close_overlay();
-                    return self.follow_start(&one);
+                // The page closes, or its rows come, without anybody having done it.
+                self.rows_moved();
+                if let Ok(Who { all, exact: true }) = &r {
+                    if let Some(song) = self.artists.about.clone() {
+                        self.artists.remember(song, all.iter().map(|c| c.id.clone()).collect());
+                    }
+                    if let [one] = &all[..] && self.artists.all.get(&one.id).is_none() {
+                        let one = one.clone();
+                        self.close_overlay();
+                        return self.follow_start(&one);
+                    }
                 }
                 self.artists.who = Some(r);
                 self.top();
@@ -447,52 +618,83 @@ impl App {
     }
 
     fn follow_looked(&mut self, id: &str, r: Result<Option<usize>, String>) {
-        let name = self.artists.all.get(id).map_or(String::new(), |a| cut(&a.name, 40));
-        let (t, hunt) = (self.t, self.artists.hunt);
+        let name = self.artists.all.get(id).map_or("somebody".into(), |a| if a.name.is_empty() { "somebody".into() } else { cut(&a.name, 40) });
+        let t = self.t;
         let a = &mut self.artists;
         (a.busy, a.waits) = (false, None);
+        if let Some(h) = &mut a.hunt {
+            h.done.push(id.into());
+            a.next = t + SHORT;
+            match &r {
+                Ok(n) => (h.found, h.row) = (h.found + n.unwrap_or(0), 0),
+                Err(e) => {
+                    (h.wrong, h.row) = (h.wrong + 1, h.row + 1);
+                    h.first.get_or_insert((name.clone(), e.clone()));
+                }
+            }
+        } else {
+            (a.failed, a.next) = (None, t + if r.is_ok() { REST } else { LATER });
+        }
         match r {
-            Err(e) => {
-                (a.failed, a.hunt, a.next) = (Some(e.clone()), None, t + LATER);
-                if hunt.is_some() {
-                    self.warn(e);
+            Ok(Some(1..)) => {
+                if a.hunt.is_some() {
+                    self.msg.clear();
                 }
+                self.artists.told.retain(|n| *n != name);
+                self.artists.told.push(name);
+                self.follow_tell();
             }
-            Ok(n) => {
-                let n = n.unwrap_or(0);
-                (a.failed, a.next) = (None, t + if hunt.is_some() { SHORT } else { REST });
-                a.hunt = hunt.map(|h| h + n);
-                if n > 0 && (hunt.is_some() || self.msg.is_empty()) {
-                    self.say(format!("New from {name}. It is on Home."));
-                }
+            Ok(_) => {}
+            Err(e) => a.failed = Some((name, e)),
+        }
+        if self.artists.hunt.as_ref().is_some_and(|h| h.row >= ENOUGH) {
+            self.follow_hunted();
+        }
+    }
+
+    /// Everybody had their turn, or it makes no sense to go on.
+    fn follow_hunted(&mut self) {
+        let Some(h) = self.artists.hunt.take() else { return };
+        match h.first {
+            Some((who, e)) => {
+                let all = if h.wrong > 1 { format!("{} pages couldn't be read, the first is that of {who}: {e}", h.wrong) } else { format!("The page of {who} couldn't be read: {e}") };
+                self.artists.failed = Some((who, e));
+                self.warn(all);
             }
+            None if h.found == 0 => self.say("Nothing new from your artists."),
+            None => {}
         }
     }
 
     /// Asked with every picture: the time first.
     pub(super) fn follow_tick(&mut self) {
+        let before = std::mem::replace(&mut self.artists.then, self.t);
+        self.follow_glance(before);
+        self.follow_tell();
         if self.t < self.artists.next || self.artists.busy {
             return;
         }
         self.follow_send();
         let a = &mut self.artists;
-        let who = a.all.next(self.clock, a.hunt.is_some()).map(|w| (w.id.clone(), a.hunt.is_some() || w.asked == 0)).filter(|w| w.1 || a.all.by_itself);
+        let who = match &a.hunt {
+            // One that fails doesn't hold up the others.
+            Some(h) => a.all.next_of(self.clock, true, &|id| !h.done.iter().any(|d| d == id)).map(|w| (w.id.clone(), true)),
+            None => a.all.next(self.clock, false).map(|w| (w.id.clone(), w.asked == 0)).filter(|w| w.1 || a.all.by_itself),
+        };
         let Some((id, by_hand)) = who else {
             a.next = self.t + WAIT;
-            if a.hunt.take() == Some(0) {
-                self.say("Nothing new from your artists.");
-            }
-            return;
+            return self.follow_hunted();
         };
         a.busy = true;
         self.cmds.push(Cmd::Follow(Order::Look(id, by_hand)));
     }
 
-    /// When an artist was last looked at, for their row.
+    /// When an artist was last looked at, for their row, in days as they are here.
     pub fn follow_when(&self, a: &Artist) -> String {
-        match (self.clock / DAY).saturating_sub(a.looked / DAY) {
+        let day = |secs: u64| (secs as i64).saturating_add(self.artists.zone).div_euclid(DAY);
+        match day(self.clock) - day(a.looked) {
             _ if a.looked == 0 => "not yet".into(),
-            0 => "today".into(),
+            ..=0 => "today".into(),
             1 => "yesterday".into(),
             n => format!("{n} days ago"),
         }
@@ -512,6 +714,8 @@ mod tests {
     use super::*;
     use crate::follow::{Page as Seen, tests::{NOW, followed, id, page, song}};
     use crate::ui::draw::draw;
+
+    const DAY: u64 = super::DAY as u64;
 
     fn app() -> App {
         let mut a = App::new(Settings::default(), Library { saved: vec![Track { artist: "Nirvana".into(), ..song("flSkZ95XJ3E") }], ..Library::default() }, 7);
@@ -555,6 +759,13 @@ mod tests {
     }
     /// Two are followed, and one of them has two new singles: the newer one is a song.
     fn with_news(a: &mut App) -> Follows {
+        let f = arrive(a);
+        if a.mode == Mode::Page(Page::Home) {
+            a.show_page(Page::Home);
+        }
+        f
+    }
+    fn arrive(a: &mut App) -> Follows {
         let mut f = Follows { artists: vec![followed(1, &page(true, &[("A", 2026)])), followed(2, &page(true, &[("X", 1979)]))], by_itself: true };
         f.artists[1].name = "Abba".into();
         let mut p = page(true, &[("New song", 2027), ("New single", 2027), ("A", 2026)]);
@@ -587,6 +798,7 @@ mod tests {
         assert!(!screen(&a).contains("NEW FROM"));
         look(&mut file, 1, NOW + DAY, page(true, &[("B", 2027), ("A", 2026)]));
         a.hear(Event::Follow(News::Kept(Box::new(file.clone()), 0)));
+        a.show_page(Page::Home);
         let s = screen(&a);
         assert!(s.contains("NEW FROM YOUR ARTISTS") && s.contains("Nirvana · Single, 2027"), "{s}");
         // The same song's menu takes it back, and u brings back everything.
@@ -774,7 +986,7 @@ mod tests {
         assert!(looked.len() == 3 && looked.windows(2).all(|w| w[1].1 - w[0].1 >= REST) && a.msg.is_empty(), "{looked:?}");
         // By hand there is nobody left today.
         a.follow_job(FollowJob::Now);
-        assert!(a.msg.contains("looked at today") && a.artists.hunt.is_none());
+        assert!(a.msg.contains("looked at in the last 20 hours") && a.artists.hunt.is_none());
         // Switched off, on its battery, and after something went wrong.
         let start = || {
             let mut a = app();
@@ -787,9 +999,12 @@ mod tests {
         pass(&mut a, 600_000.0);
         assert!(orders(&mut a).is_empty());
         a.follow_job(FollowJob::Now);
-        pass(&mut a, 30.0);
-        assert!(matches!(&orders(&mut a)[..], [Order::Look(_, true)]));
-        a.hear(Event::Follow(News::Looked(id(1), Err("No connection.".into()))));
+        for n in 1..=3 {
+            assert!(a.artists.hunt.is_some());
+            pass(&mut a, SHORT);
+            assert!(matches!(&orders(&mut a)[..], [Order::Look(i, true)] if *i == id(n)));
+            a.hear(Event::Follow(News::Looked(id(n), Err("No connection.".into()))));
+        }
         assert!(a.bad && a.artists.hunt.is_none());
         let mut a = start();
         pass(&mut a, 30.0);
@@ -802,21 +1017,35 @@ mod tests {
         assert_eq!(orders(&mut a).len(), 1);
         a.hear(Event::Follow(News::Looked(id(1), Err("No connection.".into()))));
         pass(&mut a, 30.0 * 60_000.0);
-        assert!(orders(&mut a).is_empty() && !a.bad && screen(&a).contains("The last try didn't work: No connection."));
+        assert!(orders(&mut a).is_empty() && !a.bad && screen(&a).contains("The page of Nirvana couldn't be read: No connection."));
     }
 
     #[test]
     fn the_cursor_stays_when_something_new_comes() {
-        let mut a = app();
-        a.resize(100, 20);
-        a.key(Key::End);
-        // Not on the lowest line: there it would stay anyway.
-        (0..4).for_each(|_| a.key(Key::Up));
-        let line = |a: &App| a.offsets(&a.rows(1)).0[a.sel[1]] - a.off[1];
-        let (was, row) = (line(&a), format!("{:?}", a.same(1)));
-        assert!(a.off[1] > 0);
-        with_news(&mut a);
-        assert_eq!((line(&a), format!("{:?}", a.same(1))), (was, row));
+        // On Home when it is opened again, and on the page of the artists at once.
+        for m in [Mode::Page(Page::Home), Mode::Artists] {
+            let mut a = app();
+            a.resize(100, 20);
+            if m == Mode::Artists {
+                a.artists = Artists::new(Follows { artists: (1..=20).map(|n| followed(n, &page(true, &[("A", 2026)]))).collect(), by_itself: true });
+                a.follow_job(FollowJob::Open);
+            }
+            a.key(Key::End);
+            // Not on the lowest line: there it would stay anyway.
+            (0..4).for_each(|_| a.key(Key::Up));
+            let line = |a: &App| a.offsets(&a.rows(1)).0[a.sel[1]] - a.off[1];
+            let (was, row, n) = (line(&a), format!("{:?}", a.same(1)), a.rows(1).len());
+            assert!(a.off[1] > 0);
+            if m == Mode::Artists {
+                let mut f = a.artists.all.clone();
+                look(&mut f, 1, NOW, page(true, &[("B", 2027), ("A", 2026)]));
+                a.hear(Event::Follow(News::Kept(Box::new(f), 0)));
+            } else {
+                with_news(&mut a);
+            }
+            assert!(a.rows(1).len() > n);
+            assert_eq!((line(&a), format!("{:?}", a.same(1))), (was, row), "{m:?}");
+        }
     }
 
     #[test]
@@ -840,5 +1069,237 @@ mod tests {
                 assert!(tall(&a) && screen(&a).contains("you follow them"), "{w}x{h}");
             }
         }
+    }
+
+    /// The program runs on for this long, with a picture ten times a second.
+    fn watch(a: &mut App, ms: f64) {
+        (0..(ms / 100.0) as usize).for_each(|_| pass(a, 100.0));
+    }
+    fn saw(a: &mut App) -> bool {
+        orders(a).iter().any(|o| matches!(o, Order::Keep(all) if all.iter().any(|c| matches!(c, Change::Seen(_)))))
+    }
+    fn line_of(a: &App, text: &str) -> Option<usize> {
+        let s = draw(a, false);
+        (0..a.h).find(|y| s.row(*y).contains(text))
+    }
+
+    #[test]
+    fn only_what_was_drawn_is_seen() {
+        // Narrow, with the lyrics open: Home isn't there.
+        let mut a = app();
+        a.resize(80, 40);
+        arrive(&mut a);
+        a.show_page(Page::Home);
+        a.go(2);
+        watch(&mut a, 3000.0);
+        assert!(line_of(&a, "NEW FROM").is_none());
+        a.show_page(Page::Played);
+        assert!(!saw(&mut a));
+        // It was read before the lyrics were opened.
+        a.show_page(Page::Home);
+        watch(&mut a, 3000.0);
+        a.go(2);
+        watch(&mut a, 500.0);
+        a.show_page(Page::Played);
+        assert!(saw(&mut a));
+        // It arrives after a long time, and the page is left at once.
+        for m in [Mode::Page(Page::Home), Mode::Artists] {
+            let mut a = app();
+            if m == Mode::Artists {
+                a.follow_job(FollowJob::Open);
+            }
+            watch(&mut a, 60_000.0);
+            arrive(&mut a);
+            pass(&mut a, 30.0);
+            a.show_page(Page::Played);
+            assert!(!saw(&mut a), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn the_selected_row_is_marked_too() {
+        for pics in [true, false] {
+            let mut a = app();
+            with_news(&mut a);
+            a.show_page(Page::Home);
+            for n in 0..2 {
+                a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Song(_, From::News(i)) | Row::Follow(FollowRow::News(i)) if *i == n)).unwrap();
+                let y = line_of(&a, ["A song", "New single"][n]).unwrap();
+                let (from, _) = a.slots().iter().take_while(|s| s.0 != 1).fold((0, 0), |(x, _), s| (x + s.1 + 1, 0));
+                let s = draw(&a, pics).row(y);
+                assert!(s.chars().skip(from).take(4).collect::<String>().contains("new"), "{pics} {n}: {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn home_stands_still_while_it_is_open() {
+        let mut a = app();
+        watch(&mut a, 1000.0);
+        let was = line_of(&a, "New playlist");
+        let mut file = arrive(&mut a);
+        a.hear(Event::Follow(News::Looked(id(1), Ok(Some(2)))));
+        assert!(line_of(&a, "New playlist") == was && line_of(&a, "NEW FROM").is_none());
+        assert!(a.msg.contains("New from Nirvana") && a.msg.contains('H'), "{}", a.msg);
+        // Nor does it move under something that lies over it.
+        a.key(Key::Char('?'));
+        a.hear(Event::Follow(News::Kept(Box::new(file.clone()), 0)));
+        a.key(Key::Esc);
+        assert_eq!(line_of(&a, "New playlist"), was);
+        // Opened again, the cursor is still on its row.
+        a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Do(Job::NewList, ..))).unwrap();
+        a.key(Key::Char('H'));
+        assert!(line_of(&a, "NEW FROM").is_some() && matches!(a.rows(1)[a.sel[1]], Row::Do(Job::NewList, ..)));
+        // The message waits for the one that is there.
+        watch(&mut a, 7000.0);
+        a.say("Something else.");
+        look(&mut file, 2, NOW + DAY, page(true, &[("Y", 2027), ("X", 1979)]));
+        a.hear(Event::Follow(News::Kept(Box::new(file.clone()), 0)));
+        a.hear(Event::Follow(News::Looked(id(2), Ok(Some(1)))));
+        assert!(a.msg == "Something else." && line_of(&a, "NEW FROM").is_some() && !screen(&a).contains("Y  "));
+        watch(&mut a, 7000.0);
+        assert!(a.msg.contains("New from"), "{}", a.msg);
+    }
+
+    #[test]
+    fn a_click_does_nothing_just_after_rows_moved() {
+        let mut a = app();
+        let mut file = arrive(&mut a);
+        a.follow_job(FollowJob::Open);
+        watch(&mut a, 1000.0);
+        let n = a.rows(1).iter().position(|r| matches!(r, Row::Follow(FollowRow::Artist(0)))).unwrap();
+        look(&mut file, 2, NOW + DAY, page(true, &[("Y", 2027), ("X", 1979)]));
+        a.hear(Event::Follow(News::Kept(Box::new(file.clone()), 0)));
+        assert!(a.settling());
+        a.click(Act::Button(1, n + 1), 0.0);
+        assert_eq!(a.artists.all.artists.len(), 2);
+        // Nothing moved: nothing is held up.
+        watch(&mut a, 1000.0);
+        a.hear(Event::Follow(News::Kept(Box::new(file), 0)));
+        assert!(!a.settling());
+    }
+
+    #[test]
+    fn another_artist_of_the_same_name_is_somebody_else() {
+        let mut a = app();
+        a.artists = Artists::new(Follows { artists: vec![followed(1, &page(true, &[("A", 2026)]))], by_itself: true });
+        let menu = |a: &mut App| {
+            a.open_list(0);
+            a.key(Key::Char('o'));
+            a.rows(1).iter().find_map(|r| if let Row::Do(Job::Follow(FollowJob::Song), t, _) = r { Some(t.clone()) } else { None }).unwrap()
+        };
+        assert_eq!(menu(&mut a), "Follow Nirvana", "only the name is the same");
+        choose(&mut a, "Follow Nirvana");
+        a.hear(Event::Follow(News::Who(1, who(&[(2, "Nirvana")]))));
+        assert!(a.artists.all.get(&id(1)).is_some() && a.artists.all.get(&id(2)).is_some());
+        // Now it is known who sings it.
+        assert_eq!(menu(&mut a), "Stop following Nirvana");
+        choose(&mut a, "Stop following");
+        assert!(a.artists.all.get(&id(1)).is_some() && a.artists.all.get(&id(2)).is_none());
+        assert_eq!(menu(&mut a), "Follow Nirvana");
+        // A song by two: both can be reached.
+        choose(&mut a, "Follow Nirvana");
+        a.hear(Event::Follow(News::Who(2, who(&[(1, "Nirvana"), (3, "Abba")]))));
+        a.key(Key::Esc);
+        assert_eq!(menu(&mut a), "Follow or stop following Nirvana");
+        a.key(Key::Esc);
+        // Somebody who is followed already is not followed twice, but can be let go.
+        a.follow_named("Nirvana".into());
+        let n = a.artists.asked;
+        a.hear(Event::Follow(News::Who(n, who(&[(1, "Nirvana")]))));
+        assert!(a.mode == Mode::Which && a.artists.all.artists.len() == 1);
+        pass(&mut a, 600.0);
+        a.key(Key::Enter);
+        assert!(a.artists.all.artists.is_empty() && a.msg.contains("no longer follow"));
+    }
+
+    #[test]
+    fn one_that_cannot_be_read_does_not_hold_up_the_others() {
+        let mut a = app();
+        a.artists = Artists::new(Follows { artists: (1..=3).map(|n| { let mut a = crate::follow::tests::failed(n); a.name = format!("Artist {n}"); a }).collect(), by_itself: false });
+        a.follow_job(FollowJob::Now);
+        assert!(!a.msg.contains("looked at"), "that would be untrue: {}", a.msg);
+        let mut looked = Vec::new();
+        for _ in 0..60 {
+            pass(&mut a, 1000.0);
+            for o in orders(&mut a) {
+                let Order::Look(i, true) = o else { panic!("{o:?}") };
+                let r = if i == id(1) { Err("YouTube answered 404.".into()) } else { Ok(Some(0)) };
+                looked.push(i.clone());
+                a.hear(Event::Follow(News::Looked(i, r)));
+            }
+        }
+        assert_eq!(looked, [id(1), id(2), id(3)], "each once");
+        assert!(a.msg.contains("Artist 1") && a.msg.contains("404"), "{}", a.msg);
+        // Without a connection it doesn't go through all of them.
+        let mut a = app();
+        a.artists = Artists::new(Follows { artists: (1..=9).map(crate::follow::tests::failed).collect(), by_itself: false });
+        a.follow_job(FollowJob::Now);
+        let mut n = 0;
+        for _ in 0..90 {
+            pass(&mut a, 1000.0);
+            for o in orders(&mut a) {
+                let Order::Look(i, _) = o else { panic!("{o:?}") };
+                n += 1;
+                a.hear(Event::Follow(News::Looked(i, Err("No connection.".into()))));
+            }
+        }
+        assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn what_was_seen_is_kept_when_the_program_closes() {
+        let mut a = app();
+        with_news(&mut a);
+        a.show_page(Page::Home);
+        watch(&mut a, 3000.0);
+        assert!(a.follow_close().iter().any(|c| matches!(c, Change::Seen(v) if v.len() == 2)));
+    }
+
+    #[test]
+    fn days_are_those_of_the_place() {
+        let mut a = app();
+        // 1:30 in the night in India, looked at two hours before: there that was yesterday.
+        a.artists.zone = 5 * 3600 + 1800;
+        a.clock = NOW + 20 * 3600;
+        let at = |h: u64| { let mut a = Artist::new(&id(1), ""); a.looked = NOW + h * 3600; a };
+        assert_eq!((a.follow_when(&at(18)), a.follow_when(&at(19))), ("yesterday".into(), "today".into()));
+        a.artists.zone = -8 * 3600;
+        a.clock = NOW + 9 * 3600;
+        assert_eq!((a.follow_when(&at(7)), a.follow_when(&at(8))), ("yesterday".into(), "today".into()));
+    }
+
+    #[test]
+    fn words_say_what_happens() {
+        let mut a = app();
+        let hint = |a: &App| draw(a, false).row(a.h - 1);
+        with_news(&mut a);
+        a.follow_job(FollowJob::Open);
+        for (row, yes, no) in [(FollowRow::News(1), "enter open", "add"), (FollowRow::Artist(0), "x stop following", "add")] {
+            a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Follow(f) if *f == row)).unwrap();
+            let h = hint(&a);
+            assert!(h.contains(yes) && !h.contains(no) && !h.contains("play"), "{h}");
+        }
+        a.close_all();
+        // Nobody is called that.
+        a.library.saved[0].artist = "Various Artists".into();
+        a.open_list(0);
+        a.key(Key::Char('o'));
+        assert!(!a.rows(1).iter().any(|r| matches!(r, Row::Do(Job::Follow(_), ..))));
+    }
+
+    #[test]
+    fn a_single_by_two_of_them_is_there_once() {
+        let mut f = Follows { artists: vec![followed(1, &page(true, &[("A", 2026)])), followed(2, &page(true, &[("A", 2026)]))], by_itself: true };
+        for n in 1..=2 {
+            look(&mut f, n, NOW, page(true, &[("B", 2027), ("A", 2026)]));
+        }
+        let mut a = app();
+        a.artists = Artists::new(f);
+        a.show_page(Page::Home);
+        assert_eq!(a.rows(1).iter().filter(|r| matches!(r, Row::Follow(FollowRow::News(_)))).count(), 1);
+        watch(&mut a, 3000.0);
+        a.show_page(Page::Played);
+        assert!(a.artists.all.artists.iter().all(|x| x.news[0].seen));
     }
 }

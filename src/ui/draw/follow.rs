@@ -3,10 +3,10 @@ use super::*;
 use crate::ui::app::follow::FollowRow;
 
 impl Draw<'_> {
-    /// "new" before the row. Its place is always kept free, so nothing moves when it goes.
-    fn follow_mark(&mut self, n: usize, x: usize, y: usize, bg: Color) {
-        if self.a.artists.news(n).is_some_and(|(_, r)| !r.seen) {
-            let pen = self.th.pen(Accent).on(bg).bold();
+    /// "new" before the row. Its place is always kept free, so nothing moves when it goes. On the selected row it stands where the arrow is.
+    fn follow_mark(&mut self, n: usize, x: usize, y: usize, bg: Color, sel: bool) {
+        if self.a.artists.is_new(n) {
+            let pen = self.th.pen(if sel { SelFg } else { Accent }).on(bg).bold();
             self.s.text(x, y, 3, "new", pen);
         }
     }
@@ -14,8 +14,8 @@ impl Draw<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn follow_song(&mut self, p: usize, i: usize, t: &Track, n: usize, x: usize, y: usize, w: usize, bg: Color, sel: bool) {
         self.song(p, i, t, From::News(n), x, y, w, bg, sel);
-        if !sel && self.a.now() != Some(t) {
-            self.follow_mark(n, x, y, bg);
+        if self.a.now() != Some(t) {
+            self.follow_mark(n, x, y, bg, sel);
         }
     }
 
@@ -29,9 +29,7 @@ impl Draw<'_> {
         match r {
             FollowRow::News(n) => {
                 let Some((who, r)) = a.artists.news(n) else { return };
-                if !sel {
-                    self.follow_mark(n, x, y, bg);
-                }
+                self.follow_mark(n, x, y, bg, sel);
                 self.icon(from, y, Icon::Note, "all", ink(H4));
                 let tw = (room * 6 / 10).min(54);
                 self.s.text(at, y, tw.saturating_sub(2), &r.name, ink(Fg));
@@ -50,7 +48,7 @@ impl Draw<'_> {
                 let Some(c) = a.artists.choice(n) else { return };
                 let tw = (room * 6 / 10).min(54);
                 self.s.text(from, y, tw + 2, &c.name, ink(Fg));
-                self.s.text(at + tw, y, room - tw, if a.artists.all.get(&c.id).is_some() { "you follow them" } else { &c.about }, ink(Dim));
+                self.s.text(at + tw, y, room - tw, if a.artists.follows(n) { "you follow them" } else { &c.about }, ink(Dim));
             }
         }
     }

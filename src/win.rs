@@ -324,8 +324,26 @@ pub fn metered() -> bool {
     }
 }
 
+/// Seconds from world time to the time of this PC, now.
+pub fn zone() -> i64 {
+    use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    unsafe {
+        let mut z: TIME_ZONE_INFORMATION = std::mem::zeroed();
+        // 1 is winter time, 2 is summer time.
+        let more = match GetTimeZoneInformation(&mut z) { 1 => z.StandardBias, 2 => z.DaylightBias, u32::MAX => return 0, _ => 0 };
+        -60 * (z.Bias + more) as i64
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_time_zone_is_told() {
+        let z = super::zone();
+        println!("{z} seconds from world time");
+        assert!(z % 900 == 0 && z.abs() <= 14 * 3600);
+    }
+
     use super::*;
 
     #[test]

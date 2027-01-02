@@ -142,8 +142,8 @@ impl App {
         }
         o.push(go(TubeJob::Find, "Search videos, channels and playlists"));
         if let What::Channel(id) = &v.what {
-            o.push(go(TubeJob::Follow, if self.library.channels.iter().any(|c| c.0 == *id) { "Stop following it here" } else { "Follow it here" }));
-            o.push(Row::Do(Job::Follow(follow::FollowJob::Channel), "Follow this artist: new music on Home".into(), None));
+            o.push(go(TubeJob::Follow, if self.library.channels.iter().any(|c| c.0 == *id) { "Stop following it here" } else { "Follow it here: the channel, for its videos" }));
+            o.push(Row::Do(Job::Follow(follow::FollowJob::Channel), "Follow the artist: new singles and albums on Home".into(), None));
         }
         let shorts = v.entries.iter().filter_map(video).filter(|v| v.mark == Mark::Short).count();
         if start || shorts > 0 {
@@ -843,6 +843,7 @@ mod tests {
         assert!(matches!(&asked(&a)[..], [(What::Channel(id), None)] if id.len() == 24));
         answer(&mut a);
         assert!(has(&a, "PLAYLISTS") && has(&a, "VIDEOS"));
+        assert!(screen(&a).contains("the channel, for its videos") && screen(&a).contains("the artist: new singles and albums on Home"));
         choose(&mut a, "Follow it here");
         assert!(a.library.channels[0].1 == "Someone" && has(&a, "Stop following") && a.cmds.contains(&Cmd::Save));
         // The next video of the channel follows the one that is played.

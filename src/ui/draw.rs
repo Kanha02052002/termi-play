@@ -1256,6 +1256,21 @@ impl Draw<'_> {
                 (0, _) => vec![("enter", "play", Some(Enter), song), ("x", "remove", Some(Char('x')), mine), ("J/K or drag", "move", None, mine && a.queue.added.len() > 1), tab],
                 (2, _) => vec![("up/down", "scroll", None, true), ("L", "larger", Some(Char('L')), true), ("click a line", "go there", None, a.lit().is_some()), tab],
                 (_, Mode::Lyrics) => vec![("up/down", "scroll", None, true), ("click a line", "go there", None, a.lit().is_some()), ("y", if a.set.karaoke.on { "karaoke off" } else { "karaoke" }, Some(Char('y')), true), esc],
+                (_, Mode::Artists | Mode::Which) if !song => {
+                    use crate::ui::app::follow::FollowRow;
+                    let enter = match r {
+                        Some(Row::Follow(FollowRow::News(_))) => "open",
+                        Some(Row::Follow(FollowRow::Artist(_))) => "open their newest",
+                        Some(Row::Follow(FollowRow::Choice(n))) => if a.artists.follows(*n) { "stop following" } else { "follow" },
+                        _ => "choose",
+                    };
+                    let mut v = vec![("enter", enter, Some(Enter), r.is_some_and(Row::can))];
+                    if matches!(r, Some(Row::Follow(FollowRow::Artist(_)))) {
+                        v.push(("x", "stop following", Some(Char('x')), true));
+                    }
+                    v.extend([("up/down", "move", None, true), esc]);
+                    v
+                }
                 (_, Mode::Page(q)) if !song => {
                     let what = match r {
                         Some(Row::Set(s)) if App::steps(*s) => ("left/right", "change", None, true),

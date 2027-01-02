@@ -12,9 +12,13 @@ use std::time::Duration;
 pub const MOST: usize = 100;
 pub const NEWS: usize = 30;
 pub const FILE: &str = "follow.json";
-/// What was seen on an artist's page is remembered as numbers, two for each thing.
-const KNOWN: usize = 100;
+/// What was seen on an artist's page is remembered as numbers, two for each thing. A whole page always has room.
+const KNOWN: usize = 400;
+const SHELVES: usize = 5;
+const SHELF: usize = 40;
 const DAY: u64 = 24 * 60 * 60;
+/// Nobody is asked about again before this much time has passed.
+const PAUSE: u64 = 20 * 60 * 60;
 /// New singles of one look whose song is looked up, so that it can be used like any other song.
 const SONGS: usize = 5;
 /// Artists shown to choose from.
@@ -49,6 +53,8 @@ pub struct Artist {
     pub asked: u64,
     pub looked: u64,
     known: Vec<u32>,
+    /// What turned up below known things at the last look: an old thing that moved up, or a new one in an odd place.
+    unsure: Vec<u32>,
     /// What came out since they are followed, newest first.
     pub news: Vec<Release>,
     /// The newest thing on their page, also from before.
@@ -65,53 +71,73 @@ impl Artist {
         numbers(r).iter().any(|n| self.known.contains(n))
     }
 
+    fn doubts(&self, r: &Release) -> bool {
+        numbers(r).iter().any(|n| self.unsure.contains(n))
+    }
+
     /// What of this page is new. The page names only the year, and shows some ten things of a kind: old ones move up into view.
-    fn fresh(&self, p: &Page) -> Vec<Release> {
+    fn fresh(&self, now: u64, p: &Page) -> Vec<Release> {
         // At the first look everything is from before.
         if self.looked == 0 {
             return Vec::new();
         }
-        // In January there are still things of December to come.
-        let year = year(self.looked.saturating_sub(30 * DAY));
+        // In January there are still things of December to come. When the clock was ahead, that look says nothing about the year.
+        let year = if self.looked > now { year(now) - 1 } else { year(self.looked.saturating_sub(30 * DAY)) };
         let mut seen = HashSet::new();
         p.shelves.iter().flat_map(|s| {
-            let known = s.all.iter().rposition(|r| self.knows(r));
-            let end = match known { Some(k) if s.more => k, _ => s.all.len() };
-            &s.all[..end]
+            // What stands above something that was there before can't have moved up from below.
+            let known = s.all.iter().rposition(|r| self.knows(r)).unwrap_or(0);
+            let end = s.all.iter().rposition(|r| self.knows(r) || self.doubts(r)).filter(|_| s.more).unwrap_or(s.all.len());
+            s.all[..end].iter().enumerate().filter(move |(i, r)| *i < known || !self.doubts(r)).map(|(_, r)| r)
         }).filter(|r| !self.knows(r) && (r.year == 0 || r.year >= year) && seen.insert(&r.id)).cloned().collect()
     }
 
+    /// Nothing can be read where there was something before.
+    fn bare(&self, p: &Page) -> bool {
+        p.all().next().is_none() && !self.known.is_empty()
+    }
+
     fn take(&mut self, now: u64, p: &Page) {
-        let mut new = self.fresh(p);
+        self.asked = now;
+        if !p.name.is_empty() {
+            self.name = p.name.clone();
+        }
+        // The look didn't count: what was there before isn't known yet, or can't be read now.
+        if p.all().next().is_none() {
+            return;
+        }
+        let mut new = self.fresh(now, p);
         new.iter_mut().for_each(|r| (r.found, r.seen) = (now, false));
         let single = |r: &&Release| (r.year, r.kind != "Album");
         if let Some(r) = new.first().or_else(|| if self.last.is_none() { p.all().rev().max_by_key(single) } else { None }) {
             self.last = Some(r.clone());
         }
-        for r in p.all().collect::<Vec<_>>().into_iter().rev() {
+        let unsure = |r: &&Release| self.looked > 0 && !self.knows(r) && (r.year == 0 || r.year + 1 >= year(now)) && !new.iter().any(|n| n.id == r.id);
+        let (unsure, sure): (Vec<_>, Vec<_>) = p.all().partition(unsure);
+        self.unsure = unsure.into_iter().flat_map(numbers).collect();
+        for r in sure.into_iter().rev() {
             let n = numbers(r);
             self.known.retain(|k| !n.contains(k));
             self.known.extend(n);
         }
         new.append(&mut self.news);
         self.news = new;
-        (self.asked, self.looked) = (now, now);
-        if !p.name.is_empty() {
-            self.name = p.name.clone();
-        }
+        self.news.iter_mut().for_each(|r| r.found = r.found.min(now));
+        self.looked = now;
         self.tidy();
     }
 
     fn tidy(&mut self) {
         self.news.truncate(NEWS);
         self.known.drain(..self.known.len().saturating_sub(KNOWN));
+        self.unsure.truncate(KNOWN);
     }
 }
 
-/// By its id, and by its kind and name.
+/// By its id, and by its kind, name and year: another record can have the name of an old one.
 fn numbers(r: &Release) -> [u32; 2] {
     let n = |s: &str| s.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
-    [n(&r.id), n(&format!("{}\n{}", r.kind, r.name.to_lowercase()))]
+    [n(&r.id), n(&format!("{}\n{}\n{}", r.kind, r.name.to_lowercase(), r.year))]
 }
 
 fn year(secs: u64) -> u16 {
@@ -185,14 +211,19 @@ impl Follows {
         }
     }
 
-    /// Whose page to ask for next. Each is asked at most once a day; only someone who was never looked at can be tried again by hand.
+    /// Whose page to ask for next. Each is asked at most once a day; only someone whose last look failed can be tried again by hand.
     pub fn next(&self, now: u64, by_hand: bool) -> Option<&Artist> {
-        self.artists.iter().filter(|a| due(a, now, by_hand)).min_by_key(|a| (a.looked > 0, a.asked))
+        self.next_of(now, by_hand, &|_| true)
+    }
+
+    pub fn next_of(&self, now: u64, by_hand: bool, may: &dyn Fn(&str) -> bool) -> Option<&Artist> {
+        self.artists.iter().filter(|a| due(a, now, by_hand) && may(&a.id)).min_by_key(|a| (a.looked > 0, a.asked))
     }
 }
 
 fn due(a: &Artist, now: u64, by_hand: bool) -> bool {
-    a.asked == 0 || a.asked / DAY != now / DAY || (by_hand && a.looked == 0)
+    // A clock that was wrong doesn't hold it up.
+    a.asked == 0 || a.asked.abs_diff(now) >= PAUSE || (by_hand && a.asked != a.looked)
 }
 
 // ---- reading ----
@@ -225,9 +256,9 @@ fn list_id(s: &str) -> bool {
 fn read(v: &Value) -> Result<Page, String> {
     let name = ["musicImmersiveHeaderRenderer", "musicVisualHeaderRenderer", "musicHeaderRenderer"].iter().find_map(|k| youtube::all(v, k).first().map(|h| tube::text(&h["title"]))).unwrap_or_default();
     let shelves: Vec<Shelf> = youtube::all(v, "musicCarouselShelfRenderer").into_iter().take(20).filter_map(|s| {
-        let all: Vec<Release> = s["contents"].as_array()?.iter().take(40).filter_map(|c| release(&c["musicTwoRowItemRenderer"])).collect();
+        let all: Vec<Release> = s["contents"].as_array()?.iter().take(SHELF).filter_map(|c| release(&c["musicTwoRowItemRenderer"])).collect();
         (!all.is_empty()).then(|| Shelf { all, more: !youtube::all(&s["header"], "moreContentButton").is_empty() })
-    }).collect();
+    }).take(SHELVES).collect();
     if name.is_empty() && shelves.is_empty() { Err(CHANGED.into()) } else { Ok(Page { name, shelves }) }
 }
 
@@ -303,19 +334,24 @@ fn names(s: &str) -> Vec<String> {
     s.split(", ").map(str::trim).filter(|n| !n.is_empty()).take(4).map(String::from).collect()
 }
 
-/// Everybody with this name. When it is the name of several together, everybody in it; and when nobody has it, who comes close.
+/// Everybody with this name. When it is the name of several together, everybody in it; and when nobody has it, or not all of them are there, who comes close.
 fn named(name: &str, search: &dyn Fn(&str) -> Result<Vec<Choice>, String>) -> Result<Who, String> {
     let of = |all: &[Choice], n: &str| all.iter().filter(|c| c.name.to_lowercase() == n.trim().to_lowercase()).cloned().collect::<Vec<_>>();
     let near = search(name)?;
     let mut all = of(&near, name);
     let parts = names(name);
-    if all.is_empty() && parts.len() > 1 {
+    let mut exact = !all.is_empty();
+    if !exact && parts.len() > 1 {
+        exact = true;
         for n in &parts {
-            of(&search(n)?, n).into_iter().for_each(|c| add(&mut all, c));
+            let one = of(&search(n)?, n);
+            exact &= !one.is_empty();
+            one.into_iter().for_each(|c| add(&mut all, c));
         }
     }
-    let exact = !all.is_empty();
-    let all = if exact { all } else { near };
+    if !exact {
+        near.into_iter().for_each(|c| add(&mut all, c));
+    }
     if all.is_empty() { Err("YouTube Music has no artist with this name.".into()) } else { Ok(Who { all, exact }) }
 }
 
@@ -433,17 +469,24 @@ fn look(id: &str, by_hand: bool, now: u64, web: &Web, tell: &dyn Fn(News)) -> Re
     }, kept)?;
     let Some(was) = was else { return Ok(None) };
     let mut page = (web.page)(id)?;
-    let singles: Vec<String> = was.fresh(&page).into_iter().filter(|r| r.kind == "Single").take(SONGS).map(|r| r.id).collect();
+    if was.bare(&page) {
+        return Err(CHANGED.into());
+    }
+    let singles: Vec<String> = was.fresh(now, &page).into_iter().filter(|r| r.kind == "Single").take(SONGS).map(|r| r.id).collect();
     for s in singles {
         std::thread::sleep(web.rest);
         // Without it the single still opens as a list.
         let Some(song) = (web.songs)(&s).ok().filter(|v| v.len() == 1).and_then(|mut v| v.pop()) else { continue };
-        let song = Track { artist: if song.artist.is_empty() { was.name.as_str().into() } else { song.artist.clone() }, ..song };
+        let (title, by) = (tube::clean(&song.title), tube::clean(&song.artist));
+        if title.is_empty() {
+            continue;
+        }
+        let song = Track { title: title.into(), artist: if by.is_empty() { was.name.as_str().into() } else { by.into() }, ..song };
         page.shelves.iter_mut().flat_map(|p| &mut p.all).filter(|r| r.id == s).for_each(|r| r.song = Some(song.clone()));
     }
     let mut new = 0;
     change(|f| {
-        new = f.get(id).map_or(0, |a| a.fresh(&page).len());
+        new = f.get(id).map_or(0, |a| a.fresh(now, &page).len());
         vec![Change::Looked(id.into(), now, page)]
     }, kept)?;
     Ok(Some(new))
@@ -502,6 +545,10 @@ pub mod tests {
         let mut a = Artist::new(&id(n), "Nirvana");
         a.take(NOW - DAY, p);
         a
+    }
+    /// Asked for a minute ago, and nothing came of it.
+    pub fn failed(n: u32) -> Artist {
+        Artist { asked: NOW - 60, ..followed(n, &page(true, &[("A", 2026)])) }
     }
     fn news(a: &Artist) -> Vec<&str> {
         a.news.iter().map(|r| r.name.as_str()).collect()
@@ -605,7 +652,7 @@ pub mod tests {
 
     #[test]
     fn everybody_is_looked_at_once_a_day() {
-        let mut f = Follows { artists: vec![followed(1, &page(true, &[])), followed(2, &page(true, &[])), Artist::new(&id(3), "")], by_itself: true };
+        let mut f = Follows { artists: vec![followed(1, &page(true, &[("A", 2026)])), followed(2, &page(true, &[("A", 2026)])), Artist::new(&id(3), "")], by_itself: true };
         let mut order = Vec::new();
         for k in 0..5 {
             let now = NOW + k * 100;
@@ -614,9 +661,9 @@ pub mod tests {
             order.push(a);
         }
         assert_eq!(order, [id(3), id(1), id(2)]);
-        // Only the one that was never read can be tried again, and by hand.
+        // What wasn't read can be tried again by hand, first the one that never was.
         assert_eq!(f.next(NOW + 900, true).map(|a| a.id.clone()), Some(id(3)));
-        f.make(&Change::Looked(id(3), NOW + 900, page(true, &[])));
+        (1..=3).for_each(|n| f.make(&Change::Looked(id(n), NOW + 900, page(true, &[("A", 2026)]))));
         assert!(f.next(NOW + 901, true).is_none() && f.next(NOW + DAY, false).is_some());
         // The clock was wrong, and is set back.
         assert!(f.next(NOW - 40 * DAY, false).is_some());
@@ -657,6 +704,105 @@ pub mod tests {
         assert!(of_song(&v, "another").is_empty());
     }
 
+    const HOUR: u64 = 60 * 60;
+
+    #[test]
+    fn a_page_that_cannot_be_read_is_no_look() {
+        // Only the name is readable: YouTube writes the rest in another way.
+        let bare = || read(&json!({"header": {"musicImmersiveHeaderRenderer": {"title": {"runs": [{"text": "Nirvana"}]}}}, "contents": [{"newShelfRenderer": {}}]}));
+        let _one = file(&Follows { artists: vec![followed(1, &page(true, &[("A", 2026)])), Artist::new(&id(2), "New")], by_itself: true });
+        let web = Web { page: &|_| bare(), songs: &|_| unreachable!(), rest: Duration::ZERO };
+        let r = look(&id(1), false, NOW, &web, &|_| {});
+        assert!(r.as_ref().is_err_and(|e| e.contains("changed")), "{r:?}");
+        let was = now_in_it().artists[0].clone();
+        assert!(was.looked == NOW - DAY && was.last.is_some());
+        // Nothing at the first look: the next one is the first.
+        look(&id(2), true, NOW, &web, &|_| {}).unwrap();
+        let full = Web { page: &|_| Ok(page(true, &[("B", 2027), ("A", 1991)])), ..web };
+        assert_eq!(look(&id(2), true, NOW + DAY, &full, &|_| {}), Ok(Some(0)));
+        let f = now_in_it();
+        assert!(f.artists[1].news.is_empty() && f.artists[1].looked == NOW + DAY);
+        let _ = std::fs::remove_file(store::data_dir().join(FILE));
+    }
+
+    #[test]
+    fn another_record_with_an_old_name_is_new() {
+        let mut a = followed(1, &page(true, &[("Weezer", 1994), ("Green", 2001)]));
+        let mut p = page(true, &[("Weezer", 2027), ("Green", 2001), ("Weezer", 1994)]);
+        p.shelves[0].all[0].id = "OLAK5uy_another".into();
+        a.take(NOW, &p);
+        assert_eq!(a.news.iter().map(|r| (r.name.as_str(), r.year)).collect::<Vec<_>>(), [("Weezer", 2027)]);
+    }
+
+    #[test]
+    fn the_song_of_a_single_is_cleaned() {
+        let _one = file(&Follows { artists: vec![followed(1, &page(true, &[("A", 2026)]))], by_itself: true });
+        let odd = Track { title: format!("B\u{202e}\n{}", "x".repeat(5000)).into(), artist: format!("N\u{1b}[2J{}", "y".repeat(5000)).into(), ..song("dQw4w9WgXcQ") };
+        let web = Web { page: &|_| Ok(page(true, &[("B", 2027), ("A", 2026)])), songs: &|_| Ok(vec![odd.clone()]), rest: Duration::ZERO };
+        assert_eq!(look(&id(1), false, NOW, &web, &|_| {}), Ok(Some(1)));
+        let t = now_in_it().artists[0].news[0].song.clone().unwrap();
+        for s in [&t.title, &t.artist] {
+            assert!(s.chars().count() <= 200 && !s.chars().any(|c| c.is_control() || c == '\u{202e}'), "{} signs", s.len());
+        }
+        let _ = std::fs::remove_file(store::data_dir().join(FILE));
+    }
+
+    #[test]
+    fn a_new_thing_below_known_ones_is_not_lost() {
+        let mut a = followed(1, &page(true, &[("C", 2026), ("B", 2026)]));
+        a.take(NOW, &page(true, &[("C", 2026), ("N", 2027)]));
+        assert!(a.news.is_empty(), "it can also be an old one that moved up");
+        a.take(NOW + DAY, &page(true, &[("N", 2027), ("C", 2026)]));
+        assert_eq!(news(&a), ["N"]);
+        // Nothing known is left, and it was there before: still nobody knows.
+        let mut a = followed(1, &page(true, &[("C", 2026), ("B", 2026)]));
+        a.take(NOW, &page(true, &[("C", 2026), ("N", 2027)]));
+        a.take(NOW + DAY, &page(true, &[("M", 2027), ("N", 2027)]));
+        assert_eq!(news(&a), ["M"]);
+    }
+
+    #[test]
+    fn a_day_is_twenty_hours_and_a_wrong_clock_loses_nothing() {
+        let p = page(true, &[("A", 2026)]);
+        let mut f = Follows { artists: vec![followed(1, &p)], by_itself: true };
+        f.artists[0].take(NOW - 60, &p);
+        assert!(f.next(NOW + 60, false).is_none(), "two minutes later, on another day of the world");
+        assert!(f.next(NOW - 60 + 20 * HOUR - 1, false).is_none() && f.next(NOW - 60 + 20 * HOUR, false).is_some());
+        // The clock was a year ahead during one look.
+        let a = &mut f.artists[0];
+        a.take(NOW + 400 * DAY, &page(true, &[("B", 2027), ("A", 2026)]));
+        assert!(f.next(NOW + DAY, false).is_some());
+        let a = &mut f.artists[0];
+        a.take(NOW + DAY, &page(true, &[("C", 2027), ("B", 2027), ("A", 2026)]));
+        assert_eq!(news(a), ["C", "B"]);
+        assert!(a.news.iter().all(|r| r.found <= NOW + DAY));
+    }
+
+    #[test]
+    fn a_failed_look_can_be_tried_again_by_hand() {
+        let mut f = Follows { artists: vec![followed(1, &page(true, &[("A", 2026)]))], by_itself: true };
+        f.make(&Change::Asked(id(1), NOW));
+        assert!(f.next(NOW + 60, false).is_none() && f.next(NOW + 60, true).is_some());
+        f.make(&Change::Looked(id(1), NOW + 60, page(true, &[("A", 2026)])));
+        assert!(f.next(NOW + 120, true).is_none());
+    }
+
+    #[test]
+    fn half_a_name_is_asked_about() {
+        let search = |n: &str| Ok(if n == "Florence" { vec![Choice { id: id(1), name: "Florence".into(), about: String::new() }] } else { vec![] });
+        let w = named("Florence and the Nobodies", &search).unwrap();
+        assert!(w.all.len() == 1 && !w.exact);
+    }
+
+    #[test]
+    fn a_very_long_page_is_remembered_whole() {
+        let names: Vec<String> = (0..120).map(|n| format!("S{n}")).collect();
+        let all: Vec<(&str, u16)> = names.iter().map(|n| (n.as_str(), 2027)).collect();
+        let mut a = followed(1, &page(false, &all));
+        a.take(NOW, &page(false, &all));
+        assert!(a.news.is_empty(), "{} are new", a.news.len());
+    }
+
     /// The file in the folder of the tests, which is nobody else's while this is held.
     fn file(f: &Follows) -> std::sync::MutexGuard<'static, ()> {
         let one = store::KEPT.lock().unwrap_or_else(|e| e.into_inner());
@@ -694,7 +840,7 @@ pub mod tests {
         let none = Web { page: &|_| Err("No connection.".into()), songs: &|_| unreachable!(), rest: Duration::ZERO };
         assert!(look(&id(1), false, NOW + DAY, &none, &tell).is_err());
         let g = now_in_it();
-        assert!(g.artists[0].news == f.artists[0].news && g.artists[0].looked == NOW && g.next(NOW + DAY + 60, true).is_none());
+        assert!(g.artists[0].news == f.artists[0].news && g.artists[0].looked == NOW && g.next(NOW + DAY + 60, false).is_none());
         // Somebody stops following while the page is on its way.
         let gone = Web { page: &|_| { keep(vec![Change::Unfollow(id(1))]); Ok(two.clone()) }, ..none };
         assert_eq!(look(&id(1), false, NOW + 2 * DAY, &gone, &tell), Ok(Some(0)));
