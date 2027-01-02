@@ -65,7 +65,7 @@ fn recorded_answers() {
     let (_, s) = with("HUAWEI FreeBuds 5i", &five_i());
     assert_eq!((s.left, s.right, s.case), (charge(30, false), charge(75, false), charge(40, false)));
     assert_eq!((now(&s, What::Noise), now(&s, What::Tone), now(&s, What::InEar)), (Some("Transparency"), Some("Default"), Some("On")));
-    assert_eq!((now(&s, What::LowDelay), now(&s, What::TwoDevices)), (Some("Off"), Some("On")));
+    assert_eq!((now(&s, What::LowDelay), now(&s, What::TwoDevices)), (Some("Off"), None), "two devices: the order can throw the other one out");
     assert_eq!(s.model.as_deref(), Some("HUAWEI FreeBuds 5i"));
 }
 
@@ -92,7 +92,6 @@ fn switches_as_documented() {
     let (mut t, s) = with("HUAWEI FreeBuds 5i", &five_i());
     assert_eq!(t.set(What::LowDelay, 1, &s), [hex("5A0006002B6C010101A411")]);
     assert_eq!(t.set(What::InEar, 1, &s), [hex("5A0006002B10010101A956")]);
-    assert_eq!(t.set(What::TwoDevices, 1, &s), [hex("5A0006002B2E01010127E5")]);
     assert_eq!(t.set(What::Tone, 3, &s), [message(0x2b49, &[(1, &[9])])]);
     let sent = |mode, level| [message(0x2b04, &[(1, &[mode, level])])];
     assert_eq!(t.set(What::Noise, 0, &s), sent(0, 0));
@@ -128,9 +127,9 @@ fn each_switch_is_read_back_once_and_nothing_else() {
     }
     t.set(What::Noise, 1, &s);
     t.set(What::InEar, 0, &s);
-    t.set(What::TwoDevices, 0, &s);
-    let both = [echo(0x2b04), echo(0x2b2e)].concat();
-    assert_eq!(t.read(&both, &mut s), [hex("5A0007002B2A010002001D33"), ask(0x2b2f, &[1])]);
+    t.set(What::Tone, 0, &s);
+    let both = [echo(0x2b04), echo(0x2b49)].concat();
+    assert_eq!(t.read(&both, &mut s), [hex("5A0007002B2A010002001D33"), ask(0x2b4a, &[2])]);
     assert_eq!(t.read(&echo(0x2b10), &mut s), [hex("5A0005002B110100772A")]);
     assert!(t.read(&both, &mut s).is_empty());
 }
@@ -138,10 +137,10 @@ fn each_switch_is_read_back_once_and_nothing_else() {
 #[test]
 fn nothing_old_stays_when_they_say_something_unknown() {
     let (mut t, mut s) = with("HUAWEI FreeBuds 5i", &five_i());
-    for m in [message(0x2b2a, &[(1, &[0, 5])]), message(0x2b11, &[(1, &[7])]), message(0x2b6c, &[(2, &[9])]), message(0x2b2f, &[(1, &[])]), message(0x2b4a, &[(2, &[77])])] {
+    for m in [message(0x2b2a, &[(1, &[0, 5])]), message(0x2b11, &[(1, &[7])]), message(0x2b6c, &[(2, &[9])]), message(0x2b11, &[(1, &[])]), message(0x2b4a, &[(2, &[77])])] {
         t.read(&m, &mut s);
     }
-    assert_eq!(s.controls.len(), 5);
+    assert_eq!(s.controls.len(), 4);
     assert!(s.controls.iter().all(|c| c.now.is_none()), "{:?}", s.controls);
     t.read(&message(0x2b2a, &[(1, &[0, 0])]), &mut s);
     t.read(&message(0x2b2a, &[(1, &[0])]), &mut s);
@@ -159,13 +158,19 @@ fn nothing_old_stays_when_they_say_something_unknown() {
 }
 
 #[test]
-fn honor_has_its_own_numbers() {
-    let (mut t, mut s) = with("HONOR Earbuds 3 Pro", &[message(0x2b2a, &[(1, &[0, 1])]), message(0x2b2e, &[(1, &[0])])]);
-    assert_eq!((now(&s, What::Strength), now(&s, What::TwoDevices)), (Some("Cozy"), Some("Off")));
-    assert_eq!(t.set(What::TwoDevices, 1, &s), [message(0x2b2f, &[(1, &[1])])]);
-    t.read(&message(0x2b2a, &[(1, &[2, 1])]), &mut s);
-    t.read(&message(0x2b2a, &[(1, &[0, 0])]), &mut s);
-    // The level goes with every mode, and 0 while it is off is not one.
+fn honor_keeps_the_owners_strength() {
+    let noise = |level, mode| message(0x2b2a, &[(1, &[level, mode])]);
+    let (mut t, mut s) = with("HONOR Earbuds 3 Pro", &[noise(0, 0), noise(0, 2), noise(9, 1)]);
+    // The level has to go with every mode, and they haven't said it yet: 0 while it is off is not one.
+    assert!(s.controls.is_empty());
+    for choice in 0..3 {
+        let other = with("HUAWEI FreeBuds 5i", &five_i()).1;
+        assert!(t.set(What::Noise, choice, &other).is_empty());
+    }
+    t.read(&noise(2, 1), &mut s);
+    assert_eq!((now(&s, What::Noise), now(&s, What::Strength)), (Some("Noise cancelling"), Some("Ultra")));
+    t.read(&noise(0, 0), &mut s);
+    assert_eq!(now(&s, What::Noise), Some("Off"));
     for mode in 0..3 {
         assert_eq!(t.set(What::Noise, mode, &s), [message(0x2b04, &[(1, &[mode as u8, 2])])]);
     }
@@ -242,13 +247,10 @@ fn only_known_commands_are_ever_sent() {
         }
         for m in &all {
             let what = u16::from_be_bytes([m[4], m[5]]);
-            // For Honor this switches, for Huawei it asks, and the other way round.
-            assert!(what != 0x2b2e || t.honor() == (m[7] == 0));
-            assert!(what != 0x2b2f || t.honor() == (m[7] == 1));
             sent.insert(what);
         }
     }
-    assert_eq!(sent.into_iter().collect::<Vec<_>>(), [0x0108, 0x2b04, 0x2b10, 0x2b11, 0x2b2a, 0x2b2e, 0x2b2f, 0x2b49, 0x2b4a, 0x2b6c]);
+    assert_eq!(sent.into_iter().collect::<Vec<_>>(), [0x0108, 0x2b04, 0x2b10, 0x2b11, 0x2b2a, 0x2b49, 0x2b4a, 0x2b6c]);
 }
 
 #[test]

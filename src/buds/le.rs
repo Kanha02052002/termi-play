@@ -87,13 +87,14 @@ fn wait<T: RuntimeType + Send + 'static>(op: windows::core::Result<IAsyncOperati
 }
 
 /// The paired devices that `filter` finds: what Windows calls them, and their container.
-fn paired(filter: windows::core::Result<HSTRING>, end: Instant) -> Vec<(HSTRING, Option<GUID>)> {
+/// Asked again for each, so that it doesn't hang on the filter alone.
+fn paired(filter: windows::core::Result<HSTRING>, end: Instant) -> Vec<(HSTRING, Option<u128>)> {
     let key = HSTRING::from("System.Devices.Aep.ContainerId");
     let Ok(filter) = filter else { return Vec::new() };
     let more: IIterable<HSTRING> = vec![key.clone()].into();
     let Some(found) = wait(DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(&filter, &more, DeviceInformationKind::AssociationEndpoint), end) else { return Vec::new() };
-    let container = |d: &DeviceInformation| d.Properties().ok()?.Lookup(&key).ok()?.cast::<IPropertyValue>().ok()?.GetGuid().ok();
-    found.into_iter().take(256).filter_map(|d| Some((d.Id().ok()?, container(&d)))).collect()
+    let container = |d: &DeviceInformation| d.Properties().ok()?.Lookup(&key).ok()?.cast::<IPropertyValue>().ok()?.GetGuid().ok().map(|g| g.to_u128());
+    found.into_iter().take(256).filter(|d| d.Pairing().and_then(|p| p.IsPaired()) == Ok(true)).filter_map(|d| Some((d.Id().ok()?, container(&d)))).collect()
 }
 
 /// Windows' name for a device ends with its address, such as "-aa:bb:cc:dd:ee:ff".
@@ -103,16 +104,19 @@ fn ends_with(id: &str, address: u64) -> bool {
     id.to_ascii_lowercase().ends_with(&end)
 }
 
+/// Windows' words for "no container known" and "part of this computer": many devices that have nothing to do with each other are in these.
+const NOBODY: [u128; 2] = [0, 0x00000000_0000_0000_ffff_ffffffffffff];
+
 /// Which of the LE devices is the one with this classic address. More than one in the same container: none is sure.
-fn same<I: Clone, C: PartialEq>(address: u64, classic: &[(I, Option<C>)], le: &[(I, Option<C>)]) -> Option<I>
+fn same<I: Clone>(address: u64, classic: &[(I, Option<u128>)], le: &[(I, Option<u128>)]) -> Option<I>
 where
     I: ToString,
 {
     if let Some(d) = le.iter().find(|d| ends_with(&d.0.to_string(), address)) {
         return Some(d.0.clone());
     }
-    let container = classic.iter().find(|d| ends_with(&d.0.to_string(), address))?.1.as_ref()?;
-    let mut all = le.iter().filter(|d| d.1.as_ref() == Some(container));
+    let container = classic.iter().find(|d| ends_with(&d.0.to_string(), address))?.1.filter(|c| !NOBODY.contains(c))?;
+    let mut all = le.iter().filter(|d| d.1 == Some(container));
     let one = all.next()?;
     all.next().is_none().then(|| one.0.clone())
 }
@@ -298,6 +302,9 @@ mod tests {
         assert_eq!(same(A + 9, &classic, &le), None);
         let twice = [le[0], ("BluetoothLE#aa-c0:00:00:00:00:05", Some(1))];
         assert_eq!(same(A, &classic, &twice), None);
+        for nobody in NOBODY {
+            assert_eq!(same(A, &[(classic[0].0, Some(nobody))], &[(le[0].0, Some(nobody))]), None);
+        }
     }
 
     #[test]

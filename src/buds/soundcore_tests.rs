@@ -224,7 +224,7 @@ fn rubbish(n: usize) -> Vec<u8> {
 }
 
 fn engine(m: Model) -> Soundcore {
-    Soundcore { model: m, services: Vec::new(), buf: Vec::new(), block: Vec::new(), orders: Vec::new() }
+    Soundcore { model: m, services: Vec::new(), buf: Vec::new(), block: Vec::new(), orders: Vec::new(), wish: None }
 }
 
 #[test]
@@ -237,7 +237,8 @@ fn rubbish_never_hurts_and_little_is_kept() {
             assert!(t.buf.len() <= LONGEST);
         }
         t.read(&[9, 0xff].repeat(50_000), &mut s);
-        assert!(t.buf.len() <= LONGEST && s == State::default());
+        t.read(&rubbish(100_000), &mut s);
+        assert!(t.buf.len() <= LONGEST && t.buf.capacity() <= 8192 && s == State::default());
         // Rubbish in a good envelope.
         for n in 0..260 {
             for what in [STATE, [1, 3], [1, 4], [6, 1]] {
@@ -335,4 +336,49 @@ fn each_switch_is_read_back_once_and_nothing_else() {
     t.set(What::Noise, 1, &s);
     t.set(What::Noise, 0, &s);
     assert_eq!((t.read(&noise, &mut s).len(), t.read(&noise, &mut s).len(), t.read(&noise, &mut s).len()), (1, 1, 0));
+}
+
+#[test]
+fn a_refused_order_is_not_sent_again_with_the_next_one() {
+    let p30i = || {
+        let mut t = engine(model("soundcore P30i", &[]).unwrap().0);
+        let mut s = State::default();
+        t.read(&from(STATE, &hex(P30I)), &mut s);
+        t.set(What::Noise, 1, &s);
+        (t, s)
+    };
+    let off = [message(SET_NOISE, &hex("02310000000000"))];
+    let cancelling = [message(SET_NOISE, &hex("00310000000000"))];
+    // Right after the other one both are wanted.
+    let (mut t, s) = p30i();
+    assert_eq!(t.set(What::Strength, 3, &s), cancelling);
+    // They say how it is: still off.
+    for status in [from(STATE, &hex(P30I)), from([6, 1], &hex("025100010000 00"))] {
+        let (mut t, mut s) = p30i();
+        t.read(&status, &mut s);
+        assert_eq!(t.set(What::Strength, 3, &s), off);
+    }
+    // They say nothing.
+    let (mut t, s) = p30i();
+    t.wish.as_mut().expect("wish").1 -= std::time::Duration::from_secs(3);
+    assert_eq!(t.set(What::Strength, 3, &s), off);
+}
+
+#[test]
+fn environment_detection_stays_as_it_is() {
+    let (mut t, mut s) = with("soundcore P30i", P30I);
+    for (said, sent) in [("00", "00"), ("01", "01"), ("ff", "00")] {
+        t.read(&from([6, 1], &hex(&format!("0255000100{said}00"))), &mut s);
+        assert_eq!(t.set(What::Noise, 1, &s), [message(SET_NOISE, &hex(&format!("0055000100{sent}00")))]);
+    }
+}
+
+#[test]
+fn a_model_without_a_switch_never_gets_its_order() {
+    let choices = vec!["Off", "On"];
+    let s = State { controls: [What::LowDelay, What::TwoDevices].map(|what| Control { what, choices: choices.clone(), now: None }).into(), ..Default::default() };
+    for m in MODELS {
+        let mut t = engine(m);
+        assert_eq!((t.set(What::LowDelay, 1, &s).len(), t.set(What::TwoDevices, 1, &s).len()), ((m.game > 0) as usize, (m.two > 0) as usize), "{}", m.names[0]);
+    }
 }

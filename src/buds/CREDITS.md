@@ -62,16 +62,29 @@ after them. Facts from PairFree (GPL-3.0): numbers of the settings, Google's pre
 
 ## Huawei and Honor
 
+Tried by the projects' authors or by owners: FreeBuds 4i, 5i, 6i, SE 4 ANC, SE 5 MAX and Pro 5, and Honor's Earbuds 3 Pro. The other models come from tables. OpenFreebuds marks as not tested: the low delay of the Pro 3 (it uses the same for the Pro 4); of the FreeClip 2 it calls only the battery and the pause confirmed.
+
 - [freebuds-client](https://github.com/hrbtnog/freebuds-client), MIT, Copyright (c) 2026 FreeBuds Client contributors: layouts, measured on FreeBuds Pro 5, and recorded messages used in the tests. It names OpenFreebuds, LibreBuds, mmk.pw and Gadgetbridge as its own sources.
 - [FreeBuddy_Next](https://github.com/Razziell/FreeBuddy_Next), Apache-2.0 (its licence file names no holder): what FreeBuds 4i, 5i, 6i and SE 4 ANC can do, tried on them, and requests used in the tests. It checks its models against OpenFreebuds.
 - Facts only: [OpenFreebuds](https://github.com/melianmiko/OpenFreebuds), GPL-3.0: what each model can do; [PairFree](https://github.com/Omega-Destroyer/PairFree), GPL-3.0: models, requests, and what owners of a FreeBuds 5i and of Honor's Earbuds 3 Pro reported.
 
 ## JBL
 
+Tried by the projects' authors or by owners: Live 770NC, Wave Buds 2, Tune Flex 2 and Tune 720BT. The other models come from tables.
+
 - [jbl-control](https://github.com/AhmadRun/jbl-control), MIT, Copyright (c) 2026 Ahmad Elyan: messages recorded from Wave Buds 2, used in the tests. It has those from ncr/omarchy-headphones (MIT), and other knowledge from Asklios/jbl-vibe-buds-2-gnome (BSD-3-Clause), emperorbug46/JblTray (MIT) and FajkPes/JBL-Headphones-App (no licence file).
 - [jblcli](https://github.com/Limplom/jblcli), Unlicense: the table of the equalizer's curves is taken over from it; messages recorded from a Live 770NC, used in the tests. It read JBL's own program, and took names out of it.
 - [jbl-ctl](https://github.com/mauricioprado00/jbl-ctl), MIT, Copyright (c) 2026 Mauricio Prado: layouts.
 - Facts only: [PairFree](https://github.com/Omega-Destroyer/PairFree), GPL-3.0: models, what each can do, and messages that JblTray recorded.
+
+## Nothing and CMF
+
+- kde-headphones, MIT, Copyright (c) 2026 Rodion Adamenok: recorded messages and requests used in the tests, models.
+- RePods (efficient-owl/repods), MIT, Copyright (c) 2026 RePods contributors: messages recorded from the maker's own app.
+- omarchy-nothing-ear (r-witz), MIT, Copyright (c) 2026 Raphaël Witz.
+- cmf-buds-pro-2 (iwtga), CC0: measured on CMF Buds Pro 2.
+- Amplura-Windows (Saurabh1616), MIT, Copyright (c) 2026 amarsakore.
+- Facts only: Gadgetbridge (AGPL-3.0, with recorded messages), ear-web (radiance-project, AGPL-3.0), nikiomori/nothing-x-macos (GPL-3.0), swift-nothing-ear (GPL-3.0), MR-1124/Nothing-Ear-PC (AGPL-3.0), romangobb/nothing-buds-windows (no licence file).
 
 ## Nothing and CMF (`nothing.rs`)
 
@@ -83,6 +96,15 @@ Only facts and recorded messages were taken; the code was written for TermiPlay.
 - cmf-buds-pro-2 (iwtga), CC0: measured on CMF Buds Pro 2.
 - Amplura-Windows (Saurabh1616), MIT, Copyright (c) 2026 amarsakore.
 - Facts only: Gadgetbridge (AGPL-3.0, with recorded messages), ear-web (radiance-project, AGPL-3.0), nikiomori/nothing-x-macos (GPL-3.0), swift-nothing-ear (GPL-3.0), MR-1124/Nothing-Ear-PC (AGPL-3.0), romangobb/nothing-buds-windows (no licence file).
+
+## OnePlus, OPPO and realme
+
+- MacMelody (Omraj09), MIT, Copyright (c) 2026 Omraj Sawant: measured on OnePlus Buds 3 and Nord Buds 4 Pro.
+- oneplus-buds-omarchy (GazzasaurusRex), MIT, Copyright (c) 2026 Gaz: measured on OnePlus Buds Pro, Buds Pro 2, Buds 4 and Nord Buds 3 Pro.
+- OPPO-Earbuds-Mac-Controller (Zeno-cc), MIT, Copyright (c) 2026 Aniket Budhwani: measured on OPPO Enco Air5 Pro, Enco Free4 and realme Buds T500 Pro.
+- Amplura-Windows (Saurabh1616), MIT, Copyright (c) 2026 amarsakore: the second list of models.
+- BudsPop (reedtang666), MIT, Copyright (c) 2026 BudsPop Contributors; realme-buds-t200 (cobaltcub), realme-buds-control (madesh-ops), realme-buds-mac (kalki-kgp) and NordBudsWidget (akashlr92), all MIT.
+- Facts only: QuickBuds (spizganed, GPL-3.0): the first list of models, what owners of each model tried, and recorded messages; Gadgetbridge (AGPL-3.0): recorded messages.
 
 ## OnePlus, OPPO and realme (`oppo.rs`)
 
@@ -138,7 +160,9 @@ Left out because they disagree or only one knows it: noise cancelling of the WF-
 
 ## Soundcore
 
-- [soundcorebridge](https://github.com/mervin008/soundcorebridge), MIT, Copyright (c) 2026 Mervin: the table of the equalizer's curves is taken over from it; recorded messages used in the tests. It names OpenSCQ30 (GPL-3.0-or-later), SoundcoreManager and SonyBridge as its own sources.
+Confirmed by an owner: the switches of the Space A40. About 20 more models have recorded answers, among them P30i, Q20i, Life Note 3i, P40i, AeroClip, Space 2 and Space One Pro. The rest comes from tables.
+
+- [soundcorebridge](https://github.com/mervin008/soundcorebridge), MIT, Copyright (c) 2026 Mervin: the table of the equalizer's curves is taken over from it, under the MIT License, whose text stands in the section on Apple AirPods and holds here with this copyright line; recorded messages used in the tests. It names OpenSCQ30 (GPL-3.0-or-later), SoundcoreManager and SonyBridge as its own sources.
 - [mabel](https://github.com/luisfacarmo/mabel), MIT, Copyright (c) 2026 luisfacarmo: a recorded message used in the tests. What it knows comes from OpenSCQ30.
 - Facts only: [PairFree](https://github.com/Omega-Destroyer/PairFree), GPL-3.0: models, where each value sits, and answers of real earphones used in the tests; much of it from OpenSCQ30.
 
@@ -151,12 +175,6 @@ Facts from PairFree (GPL-3.0), which has recordings that agree.
 
 technics-az100-windows-app (MIT, Copyright (c) 2026 technics-az100 contributors; github.com/benk7557/technics-az100-windows-app): numbers and
 recorded messages of an AZ100. Facts from PairFree (GPL-3.0) and TechnicsPods (no licence): the other models.
-
-## Xiaomi and Redmi
-
-- [Komimi](https://github.com/muirbil/Komimi), MIT, Copyright (c) 2026 equi: layouts, measured on Redmi Buds 6 Lite, and recorded messages used in the tests. It names ElectronicCats/jieli-ble-badge-research for the background.
-- [redmi-buds-linux](https://github.com/creeperkafasi/redmi-buds-linux), MIT, Copyright (c) 2026 Deniz Tunç: a recorded message used in the tests. Its login, which it worked out from Xiaomi's program, is left out.
-- Facts only: [PairFree](https://github.com/Omega-Destroyer/PairFree), GPL-3.0, and [MiBudsClient](https://github.com/CesurPolat/MiBudsClient), GPL-3.0.
 
 ## The MIT licence
 
@@ -179,3 +197,9 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Xiaomi and Redmi
+
+- [Komimi](https://github.com/muirbil/Komimi), MIT, Copyright (c) 2026 equi: layouts, measured on Redmi Buds 6 Lite, and recorded messages used in the tests. It names ElectronicCats/jieli-ble-badge-research for the background.
+- [redmi-buds-linux](https://github.com/creeperkafasi/redmi-buds-linux), MIT, Copyright (c) 2026 Deniz Tunç: a recorded message used in the tests. Its login, which it worked out from Xiaomi's program, is left out.
+- Facts only: [PairFree](https://github.com/Omega-Destroyer/PairFree), GPL-3.0, and [MiBudsClient](https://github.com/CesurPolat/MiBudsClient), GPL-3.0.
