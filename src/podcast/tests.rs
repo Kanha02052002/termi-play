@@ -260,6 +260,13 @@ fn feeds_that_nobody_needs_are_deleted() {
 
 // ---- found in review ----
 
+/// As if the test's server had encryption.
+fn lasting(s: &Server, path: &str) -> Result<Cast, String> {
+    let mut c = s.client(30 << 20, Some(PATIENCE));
+    c.safe = "http://";
+    fetch(&c, &format!("http://{}{path}", name()), None)
+}
+
 #[test]
 fn a_podcast_that_moved_for_good_is_asked_for_at_its_new_place() {
     let _turn = turn();
@@ -279,7 +286,7 @@ fn a_podcast_that_moved_for_good_is_asked_for_at_its_new_place() {
     for (path, first, then) in [("/old", vec!["/old", "/new"], vec!["/new"]), ("/away", vec!["/away", "/new"], vec!["/away", "/new"]), ("/mixed", vec!["/mixed", "/away", "/new"], vec!["/away", "/new"])] {
         for want in [first, then] {
             s.asked.lock().unwrap().clear();
-            keys.push(get(&s, path).unwrap().key);
+            keys.push(lasting(&s, path).unwrap().key);
             assert_eq!(s.paths(), want);
         }
     }
@@ -288,11 +295,41 @@ fn a_podcast_that_moved_for_good_is_asked_for_at_its_new_place() {
     gone.store(true, Relaxed);
     for want in [vec!["/new", "/old"], vec!["/old"]] {
         s.asked.lock().unwrap().clear();
-        assert_eq!(get(&s, "/old").unwrap().feed.episodes[0].title, "Episode 2");
+        assert_eq!(lasting(&s, "/old").unwrap().feed.episodes[0].title, "Episode 2");
         assert_eq!(s.paths(), want);
     }
     assert!(get(&s, "/home").is_err());
     keys.iter().for_each(|k| drop(std::fs::remove_file(file(k).unwrap())));
+}
+
+#[test]
+fn a_new_place_is_only_remembered_when_it_is_safe_and_a_podcast() {
+    let _turn = turn();
+    let sold = Arc::new(AtomicBool::new(false));
+    let g = sold.clone();
+    let s = server(move |a| match a.path.as_str() {
+        "/old" if g.load(Relaxed) => answer("200 OK", "", feed_of(&item(2, "https://a.test/2.mp3")).as_bytes()),
+        "/old" => answer("301 Moved", "Location: /new\r\n", b""),
+        "/new" if g.load(Relaxed) => answer("200 OK", "", b"<html><body>This name is for sale</body></html>"),
+        _ => answer("200 OK", "", feed_of(&item(1, "https://a.test/1.mp3")).as_bytes()),
+    });
+    // Without encryption anybody in between can say that it moved.
+    for _ in 0..2 {
+        s.asked.lock().unwrap().clear();
+        get(&s, "/old").unwrap();
+        assert_eq!(s.paths(), ["/old", "/new"]);
+    }
+    lasting(&s, "/old").unwrap();
+    sold.store(true, Relaxed);
+    for want in [vec!["/new", "/old"], vec!["/old"]] {
+        s.asked.lock().unwrap().clear();
+        let c = lasting(&s, "/old").unwrap();
+        assert_eq!(c.feed.episodes[0].title, "Episode 2");
+        assert_eq!(s.paths(), want);
+        if want.len() == 1 {
+            let _ = std::fs::remove_file(file(&c.key).unwrap());
+        }
+    }
 }
 
 #[test]

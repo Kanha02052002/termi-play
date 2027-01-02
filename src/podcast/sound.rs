@@ -15,7 +15,7 @@ use symphonia::core::formats::{FormatInfo, FormatOptions, FormatReader, MediaInf
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions, ReadBytes};
 use symphonia::core::meta::{ChapterGroup, Metadata};
 use symphonia::core::packet::Packet;
-use symphonia::default::formats::{AdtsReader, IsoMp4Reader, OggReader};
+use symphonia::default::formats::{AdtsReader, IsoMp4Reader};
 
 /// About 16 seconds of sound.
 const PIECE: u64 = 256 * 1024;
@@ -335,7 +335,6 @@ impl MediaSource for Sound {
 fn kind(b: &[u8]) -> Option<&'static str> {
     match b {
         [_, _, _, _, b'f', b't', b'y', b'p', ..] => Some("podcast-m4a"),
-        [b'O', b'g', b'g', b'S', ..] => Some("podcast-ogg"),
         [0xff, b, ..] if b & 0xf6 == 0xf0 => Some("podcast-aac"),
         [0xff, b, ..] if b & 0xe0 == 0xe0 => Some("podcast-mp3"),
         _ => None,
@@ -424,7 +423,6 @@ pub fn reader(s: Box<dyn MediaSource>, kind: &str) -> Option<Box<dyn FormatReade
     let inner: Box<dyn FormatReader> = match kind {
         // It expects to be called after the first size.
         "podcast-m4a" => Box::new(mss.read_be_u32().map_err(Fault::from).and_then(|_| IsoMp4Reader::try_new(mss, o)).ok()?),
-        "podcast-ogg" => Box::new(OggReader::try_new(mss, o).ok()?),
         "podcast-aac" => Box::new(AdtsReader::try_new(mss, o).ok()?),
         _ => return None,
     };
@@ -472,6 +470,10 @@ fn open_with(client: Client, url: &str, stop: &Arc<AtomicBool>, said: u32, step:
         if w.len.is_some_and(|l| w.skip >= l) {
             return Err((KIND.into(), true));
         }
+    }
+    // A damaged one ends the whole program: its reader divides by what the file says.
+    if first.starts_with(b"OggS") {
+        return Err(("This kind of sound (Ogg) isn't supported for podcasts yet.".into(), true));
     }
     let k = kind(&first).or_else(|| loose(&first, url)).ok_or((KIND.to_string(), true))?;
     let w = Arc::new(w);
@@ -532,7 +534,6 @@ pub mod tests {
 
     pub const MP3: &[u8] = include_bytes!("../samples/jump.mp3");
     const M4A: &[u8] = include_bytes!("../samples/jump.m4a");
-    const OGG: &[u8] = include_bytes!("../samples/jump.ogg");
 
     /// As most servers answer.
     pub fn give(a: &Asked, b: &[u8]) -> Vec<u8> {
@@ -586,10 +587,9 @@ pub mod tests {
                 give(a, &b)
             }
             p if p.ends_with("m4a") => give(a, M4A),
-            p if p.ends_with("ogg") => give(a, OGG),
             _ => give(a, MP3),
         });
-        for (path, kind, b) in [("/a.mp3", "mp3", MP3), ("/moved.mp3", "mp3", MP3), ("/whole.mp3", "mp3", MP3), ("/whole.m4a", "m4a", M4A), ("/tag.mp3", "mp3", MP3), ("/a.m4a", "m4a", M4A), ("/a.ogg", "ogg", OGG)] {
+        for (path, kind, b) in [("/a.mp3", "mp3", MP3), ("/moved.mp3", "mp3", MP3), ("/whole.mp3", "mp3", MP3), ("/whole.m4a", "m4a", M4A), ("/tag.mp3", "mp3", MP3), ("/a.m4a", "m4a", M4A)] {
             let want = file(b, kind);
             // The filling after the last sound stays in an mp3: in a joined file nobody knows where that is.
             let same = |o: &[f32]| if kind == "mp3" { o.starts_with(&want[..want.len() - 200]) && o.len() < want.len() + 4000 } else { o == want };

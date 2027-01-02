@@ -136,6 +136,8 @@ pub struct Client {
     pub came: Arc<AtomicU64>,
     /// Time for everything together, redirects as well.
     total: Option<Duration>,
+    /// How an address begins that may be remembered as the lasting one. Tests have no encryption.
+    pub safe: &'static str,
 }
 
 pub struct Reply {
@@ -186,7 +188,7 @@ impl Client {
             .max_idle_connections(3)
             .build();
         let came = Arc::<AtomicU64>::default();
-        Client { agent: Agent::with_parts(config, DefaultConnector::new().chain(Meter(came.clone(), most)), Look { names, fine }), came, total }
+        Client { agent: Agent::with_parts(config, DefaultConnector::new().chain(Meter(came.clone(), most)), Look { names, fine }), came, total, safe: "https://" }
     }
 
     /// Ask for this address and follow where it leads.
@@ -197,7 +199,7 @@ impl Client {
     /// The same until then, and not once it is stopped. `whole`: what comes belongs to that time too.
     pub fn get_by(&self, url: &str, more: &[(&str, &str)], end: Option<Instant>, stop: Option<&AtomicBool>, whole: bool) -> Result<Reply, String> {
         let mut at = fine(url)?;
-        let (mut moved, mut lasting) = (None, true);
+        let (mut moved, mut lasting) = (None, at.starts_with(self.safe));
         for _ in 0..HOPS {
             if stop.is_some_and(|s| s.load(Relaxed)) {
                 return Err("stopped".into());
@@ -212,7 +214,8 @@ impl Client {
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 let to = r.headers().get("location").and_then(|l| l.to_str().ok()).ok_or("The server leads on to nowhere.")?;
                 at = fine(&join(&at, to))?;
-                lasting &= matches!(status, 301 | 308);
+                // Anybody in between can change what isn't encrypted, and would have the podcast for good.
+                lasting &= matches!(status, 301 | 308) && at.starts_with(self.safe);
                 if lasting {
                     moved = Some(at.clone());
                 }

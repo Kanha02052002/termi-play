@@ -158,6 +158,33 @@ impl<R: Read> Read for &mut Packed<R> {
     }
 }
 
+/// The podcast at this address, and where it is for good if the server says so.
+fn look(client: &Client, url: &str, head: &[(&str, &str)], old: Option<&Cast>) -> Result<(Cast, Option<String>), String> {
+    let r = client.get(url, head)?;
+    let moved = r.moved.clone();
+    let c = match (r.status, old) {
+        (304, Some(o)) => o.clone(),
+        (200, old) => {
+            let line = |n: &str| r.head(n).filter(|v| v.len() < 300).unwrap_or_default().to_string();
+            let (etag, changed) = (line("etag"), line("last-modified"));
+            let mut p = Packed { r: r.body, open: 0, came: client.came.clone(), over: false };
+            let today = now() as i64;
+            let mut feed = feed::read(&mut p, feed::OPEN, today)?;
+            feed.cut |= p.over;
+            // A day that is still to come counts as today, but only the first time.
+            let was: HashMap<&str, i64> = old.iter().flat_map(|o| &o.feed.episodes).map(|e| (e.id.as_str(), e.date)).collect();
+            feed.episodes.iter_mut().filter(|e| e.date == today).for_each(|e| e.date = was.get(e.id.as_str()).map_or(today, |d| *d));
+            feed.episodes.sort_by_key(|e| std::cmp::Reverse(e.date));
+            let cover = old.and_then(|o| o.cover.clone()).or_else(|| feed.cover.clone());
+            Cast { cover, etag, changed, feed, ..Default::default() }
+        }
+        (401 | 403, _) => return Err("This podcast's server asks for a login. Use the podcast's private address instead.".into()),
+        (404 | 410, _) => return Err("This podcast is no longer at its address.".into()),
+        (s, _) => return Err(format!("The podcast's server answered {s}.")),
+    };
+    Ok((c, moved))
+}
+
 /// Read this feed, or take the one from before when nothing has changed in it.
 fn fetch(client: &Client, url: &str, cover: Option<String>) -> Result<Cast, String> {
     let url = guard::fine(url)?;
@@ -172,37 +199,20 @@ fn fetch(client: &Client, url: &str, cover: Option<String>) -> Result<Cast, Stri
             head.push(("if-modified-since", &o.changed));
         }
     }
-    // Should it no longer be at its new place, the first one still counts.
-    let new = old.as_ref().map(|o| o.moved.clone()).filter(|m| !m.is_empty());
-    let there = new.as_ref().and_then(|m| client.get(m, &head).ok()).filter(|r| matches!(r.status, 200 | 304));
-    let (r, new) = match there {
-        Some(r) => (r, new),
-        None => (client.get(&url, &head)?, None),
-    };
-    // Whoever can change what comes without encryption could otherwise take a podcast over for good.
-    let moved = r.moved.clone().filter(|m| m.starts_with("https:") || url.starts_with("http:")).or(new).unwrap_or_default();
-    let mut c = match (r.status, old) {
-        (304, Some(o)) => o,
-        (200, old) => {
-            let line = |n: &str| r.head(n).filter(|v| v.len() < 300).unwrap_or_default().to_string();
-            let (etag, changed) = (line("etag"), line("last-modified"));
-            let mut p = Packed { r: r.body, open: 0, came: client.came.clone(), over: false };
-            let today = now() as i64;
-            let mut feed = feed::read(&mut p, feed::OPEN, today)?;
-            feed.cut |= p.over;
-            // A day that is still to come counts as today, but only the first time.
-            let was: HashMap<&str, i64> = old.iter().flat_map(|o| &o.feed.episodes).map(|e| (e.id.as_str(), e.date)).collect();
-            feed.episodes.iter_mut().filter(|e| e.date == today).for_each(|e| e.date = was.get(e.id.as_str()).map_or(today, |d| *d));
-            feed.episodes.sort_by_key(|e| std::cmp::Reverse(e.date));
-            let cover = cover.clone().or_else(|| old.and_then(|o| o.cover)).or_else(|| feed.cover.clone());
-            Cast { secret: hide(&url), key, url, cover, etag, changed, moved: String::new(), at: 0, feed }
+    // Should its new place no longer have a podcast, the first one counts again.
+    let new = old.as_ref().map(|o| o.moved.clone()).filter(|m| m.starts_with(client.safe));
+    let there = new.and_then(|m| look(client, &m, &head, old.as_ref()).ok().map(|(c, moved)| (c, moved.or(Some(m)))));
+    let (mut c, moved) = match there {
+        Some(t) => t,
+        None => {
+            // What came from there doesn't count.
+            client.came.store(0, Relaxed);
+            look(client, &url, &head, old.as_ref())?
         }
-        (401 | 403, _) => return Err("This podcast's server asks for a login. Use the podcast's private address instead.".into()),
-        (404 | 410, _) => return Err("This podcast is no longer at its address.".into()),
-        (s, _) => return Err(format!("The podcast's server answered {s}.")),
     };
+    (c.key, c.secret, c.url) = (key, hide(&url), url);
     c.cover = cover.or(c.cover);
-    (c.at, c.moved) = (now(), moved);
+    (c.at, c.moved) = (now(), moved.unwrap_or_default());
     put(&c);
     Ok(c)
 }
