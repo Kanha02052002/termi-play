@@ -1081,7 +1081,11 @@ mod tests {
             a.play_shelf(n);
             assert!(a.start_all.is_some());
             if delete { a.smart_job(SmartJob::Delete) } else { a.open_list(0) }
-            arrive(&mut a);
+            // No smart playlist is open any more, so only what was asked before still comes.
+            while a.smart_busy() {
+                pass(&mut a, 20.0);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             pass(&mut a, 1500.0);
             assert!(a.start_all.is_none() && a.loading.is_none() && a.now() == now.as_ref(), "{delete}");
         }
