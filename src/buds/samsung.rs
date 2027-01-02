@@ -164,12 +164,21 @@ pub fn find(name: &str, services: &[u128]) -> Option<Box<dyn Talk>> {
     if tail.is_empty() && !services.is_empty() && !services.contains(&FIRST) {
         model = None;
     }
-    Some(Box::new(Samsung { model, doubt: false, buf: Vec::new(), waited: false }))
+    // A renamed one may be of any generation that has these messages, so what Windows names decides, or both are tried.
+    let services = match model {
+        Some(m) => vec![m.service],
+        None if [MODERN, STANDARD].iter().any(|s| services.contains(s)) => [MODERN, STANDARD].into_iter().filter(|s| services.contains(s)).collect(),
+        None => vec![MODERN, STANDARD],
+    };
+    Some(Box::new(Samsung { model, services, seen: Vec::new(), doubt: false, buf: Vec::new(), waited: false }))
 }
 
 struct Samsung {
     /// None: only the battery.
     model: Option<&'static Model>,
+    services: Vec<u128>,
+    /// What these earphones reported on this connection. Only that can be switched.
+    seen: Vec<What>,
     /// Name and colour number contradict each other.
     doubt: bool,
     /// An unfinished message, never longer than one can be.
@@ -180,14 +189,14 @@ struct Samsung {
 
 impl Talk for Samsung {
     fn services(&self) -> Vec<u128> {
-        vec![self.model.map_or(MODERN, |m| m.service)]
+        self.services.clone()
     }
 
     fn hello(&mut self) -> Vec<Vec<u8>> {
-        (self.buf, self.waited) = (Vec::new(), false);
+        (self.buf, self.waited, self.seen) = (Vec::new(), false, Vec::new());
         let mut out = self.ask();
         if self.model.is_some() {
-            // Who is calling: the same words every program of the sources says.
+            // Who is calling, in the words of GalaxyBudsClient. Budsy says it in others, and Pinna not at all.
             out.insert(0, self.message(HELLO, &[1, 1, 34]));
         }
         out
@@ -216,9 +225,10 @@ impl Talk for Samsung {
         Vec::new() // The sources disagree whether an answer is wanted, and the one tried the most gives none.
     }
 
-    fn set(&mut self, what: What, choice: usize, state: &State) -> Vec<Vec<u8>> {
+    fn set(&mut self, what: What, choice: usize, _: &State) -> Vec<Vec<u8>> {
         let Some(model) = self.model else { return Vec::new() };
-        if !state.controls.iter().any(|c| c.what == what && choice < c.choices.len()) || choice >= model.choices(what).len() {
+        // The state may be of an earlier connection: what counts is what was heard on this one.
+        if !self.seen.contains(&what) || choice >= model.choices(what).len() {
             return Vec::new();
         }
         let number = match what {
@@ -303,7 +313,9 @@ impl Samsung {
         state.left = charge(left, bits & 0x10 != 0);
         state.right = charge(right, bits & 0x04 != 0);
         // The case can only be heard with an earphone inside, so what it said last stays.
-        state.case = charge(case, bits & 0x01 != 0).or(state.case);
+        if case != 0 && case != 101 {
+            state.case = charge(case, bits & 0x01 != 0);
+        }
         // 1 in the ear, 2 outside, 3 in the case, 4 in the closed case; 0 not known.
         let places = [place >> 4, place & 15];
         state.worn = places.iter().all(|p| (1..=4).contains(p)).then(|| places.map(|p| p == 1));
@@ -340,9 +352,10 @@ impl Samsung {
             // The first two generations have their colour elsewhere, so there it proves nothing.
             let Some(says) = MODELS.iter().find(|m| (m.colors[0]..=m.colors[1]).contains(&color)) else { continue };
             match self.model {
-                None if says.service == MODERN && !self.doubt => self.model = Some(says),
+                None if says.service != FIRST && says.tail != "+" && !self.doubt => self.model = Some(says),
                 Some(m) if !std::ptr::eq(m, says) => {
                     (self.model, self.doubt) = (None, true);
+                    self.seen.clear();
                     (state.model, state.controls) = (None, Vec::new());
                     return;
                 }
@@ -352,7 +365,7 @@ impl Samsung {
     }
 
     /// The earphones took over a switch, or somebody switched at the earphone itself.
-    fn confirmed(&self, number: u8, value: &[u8], state: &mut State) {
+    fn confirmed(&mut self, number: u8, value: &[u8], state: &mut State) {
         let what = match number {
             NOISE | AMBIENT_ON => What::Noise,
             STRENGTH => What::Strength,
@@ -366,17 +379,20 @@ impl Samsung {
         if what == What::Noise && simple != (number == AMBIENT_ON) {
             return;
         }
-        if state.controls.iter().any(|c| c.what == what) {
+        if self.seen.contains(&what) {
             self.show(what, value.first(), state);
         }
     }
 
-    fn show(&self, what: What, value: Option<&u8>, state: &mut State) {
+    fn show(&mut self, what: What, value: Option<&u8>, state: &mut State) {
         let choices = self.model.map_or(&[][..], |m| m.choices(what));
         let Some(value) = value.filter(|_| !choices.is_empty()) else { return };
         let now = Some(*value as usize).filter(|v| *v < choices.len());
+        if !self.seen.contains(&what) {
+            self.seen.push(what);
+        }
         match state.controls.binary_search_by_key(&what, |c| c.what) {
-            Ok(i) => state.controls[i].now = now,
+            Ok(i) => state.controls[i] = Control { what, choices: choices.to_vec(), now },
             Err(i) => state.controls.insert(i, Control { what, choices: choices.to_vec(), now }),
         }
     }

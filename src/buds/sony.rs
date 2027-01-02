@@ -48,11 +48,13 @@ static MODELS: [Model; 14] = [
     Model { name: "WH-XB900N", noise: [true, false], tone: [false, false] },
     Model { name: "WH-1000XM5", noise: [false, true], tone: [false, true] },
     Model { name: "WF-1000XM5", noise: [false, true], tone: [false, true] },
-    Model { name: "WF-1000XM4", noise: [false, true], tone: [false, true] },
+    // Its noise cancelling has another layout, which only Gadgetbridge read.
+    Model { name: "WF-1000XM4", noise: [false, false], tone: [false, true] },
     Model { name: "WF-C700N", noise: [false, true], tone: [false, true] },
     Model { name: "WH-CH720N", noise: [false, true], tone: [false, true] },
     Model { name: "WH-ULT900N", noise: [false, true], tone: [false, true] },
     Model { name: "ULT WEAR", noise: [false, true], tone: [false, true] },
+    // Nobody tried this one: a source expects it to answer like the others.
     Model { name: "WH-XB910N", noise: [false, true], tone: [false, true] },
     Model { name: "WH-CH520", noise: [false, false], tone: [false, true] },
     Model { name: "LinkBuds S", noise: [false, true], tone: [false, true] },
@@ -103,6 +105,8 @@ pub fn find(name: &str, services: &[u128]) -> Option<Box<dyn Talk>> {
         number: 0,
         repeats: 0,
         pair_kind: None,
+        case_kind: None,
+        seen: Vec::new(),
         noise: Noise::default(),
     }))
 }
@@ -142,6 +146,10 @@ struct Sony {
     repeats: u8,
     /// Which of the two questions for both earphones was answered.
     pair_kind: Option<u8>,
+    /// And which for the case.
+    case_kind: Option<u8>,
+    /// What these headphones reported on this connection, in a known layout. Only that can be switched.
+    seen: Vec<What>,
     noise: Noise,
 }
 
@@ -154,6 +162,8 @@ impl Talk for Sony {
         (self.version, self.out, self.number, self.repeats, self.inside) = (None, None, 0, 0, false);
         self.buf.clear();
         self.queue.clear();
+        self.seen.clear();
+        (self.pair_kind, self.case_kind, self.noise) = (None, None, Noise::default());
         self.ask()
     }
 
@@ -180,9 +190,17 @@ impl Talk for Sony {
         answers
     }
 
-    fn set(&mut self, what: What, choice: usize, state: &State) -> Vec<Vec<u8>> {
-        let (Some(version), Some(control)) = (self.version, state.controls.iter().find(|c| c.what == what)) else { return Vec::new() };
-        if choice >= control.choices.len() {
+    fn set(&mut self, what: What, choice: usize, _: &State) -> Vec<Vec<u8>> {
+        // The state may be of an earlier connection: what counts is what was heard on this one.
+        let Some(version) = self.version.filter(|_| self.seen.contains(&what)) else { return Vec::new() };
+        let (noise, tone) = self.knows();
+        let choices = match what {
+            What::Noise if noise => MODES.len(),
+            What::Ambient if noise => LEVELS.len(),
+            What::Tone if tone => tones(version).len(),
+            _ => 0,
+        };
+        if choice >= choices {
             return Vec::new();
         }
         let n = self.noise;
@@ -192,8 +210,10 @@ impl Talk for Sony {
                     What::Noise => (choice, n.level),
                     _ => (2, choice as u8 + 1),
                 };
-                // Turned on for the first time, and no level was ever said: the middle.
-                let level = if mode == 2 && level == 0 { 10 } else { level.min(20) };
+                // No level was ever said, and the sources disagree about a first one: it has to be chosen as one.
+                if mode == 2 && level == 0 {
+                    return Vec::new();
+                }
                 match version {
                     Version::First => match mode {
                         0 => (vec![0x68, 2, 0, 2, 0, 1, 0, level], [0x66, 2]),
@@ -206,7 +226,7 @@ impl Talk for Sony {
                     }
                 }
             }
-            What::Tone if choice < TONES.len() => {
+            What::Tone => {
                 let sub = (version == Version::First) as u8;
                 (vec![0x58, sub, TONES[choice].0, 0], [0x56, sub])
             }
@@ -248,15 +268,17 @@ impl Sony {
         match self.version {
             None => questions.push([0, 0]),
             Some(Version::First) => {
-                questions.push([0x10, 0]);
+                if self.pair { questions.extend([[0x10, 1], [0x10, 2]]) } else { questions.push([0x10, 0]) }
                 questions.extend(noise.then_some([0x66, 2]));
                 questions.extend(tone.then_some([0x56, 1]));
             }
             Some(Version::Second) => {
-                match self.pair_kind {
-                    _ if !self.pair => questions.push([0x22, 0]),
-                    Some(kind) => questions.extend([[0x22, kind], [0x22, 10]]),
-                    None => questions.extend([[0x22, 9], [0x22, 1], [0x22, 10]]),
+                if self.pair {
+                    // There are two questions for each. Once one is answered, the other isn't asked any more.
+                    questions.extend([9, 1].into_iter().filter(|k| self.pair_kind.is_none_or(|known| known == *k)).map(|k| [0x22, k]));
+                    questions.extend([10, 2].into_iter().filter(|k| self.case_kind.is_none_or(|known| known == *k)).map(|k| [0x22, k]));
+                } else {
+                    questions.push([0x22, 0]);
                 }
                 questions.extend(noise.then_some([0x66, 0x17]));
                 questions.extend(tone.then_some([0x56, 0]));
@@ -322,23 +344,28 @@ impl Sony {
         };
         let (noise, tone) = self.knows();
         match (version, p) {
-            (Version::First, [0x11 | 0x13, 0, level, charging, ..]) => state.whole = charge(*level, *charging),
+            (Version::First, [0x11 | 0x13, 0, level, charging, ..]) if !self.pair => state.whole = charge(*level, *charging),
             (Version::Second, [0x23 | 0x25, 0, level, charging, ..]) if !self.pair => state.whole = charge(*level, *charging),
-            (Version::Second, [0x23 | 0x25, kind @ (1 | 9), left, left_charging, right, right_charging, ..]) if self.pair => {
+            (Version::First, [0x11 | 0x13, kind @ 1, left, left_charging, right, right_charging, ..])
+            | (Version::Second, [0x23 | 0x25, kind @ (1 | 9), left, left_charging, right, right_charging, ..])
+                if self.pair =>
+            {
                 self.pair_kind = Some(*kind);
                 // 0 is an earphone that says nothing, not an empty one.
                 state.left = charge(*left, *left_charging).filter(|c| c.percent > 0);
                 state.right = charge(*right, *right_charging).filter(|c| c.percent > 0);
             }
             // The case can only be heard with an earphone inside, so what it said last stays.
-            (Version::Second, [0x23 | 0x25, 10, level, charging, ..]) if self.pair => {
-                state.case = charge(*level, *charging).filter(|c| c.percent > 0).or(state.case);
+            (Version::First, [0x11 | 0x13, kind @ 2, level, charging, ..]) | (Version::Second, [0x23 | 0x25, kind @ (2 | 10), level, charging, ..]) if self.pair => {
+                self.case_kind = Some(*kind);
+                if *level > 0 {
+                    state.case = charge(*level, *charging);
+                }
             }
-            (Version::First, [0x67 | 0x69, 2, on @ (0 | 1 | 0x10 | 0x11), 2, kind @ 0..=2, 1, voice @ (0 | 1), level @ 0..=20]) if noise => {
+            (Version::First, [0x67 | 0x69, 2, on @ (0 | 1 | 0x10 | 0x11), 2, kind @ 0..=2, 1, voice @ (0 | 1), level @ 0..=20]) if noise && !(*on > 0 && *kind == 0 && *level == 0) => {
                 let now = match (on, kind) {
                     (0, _) => Some(0),
                     (_, 2) => Some(1),
-                    (_, 0) if *level == 0 => return,
                     (_, 0) => Some(2),
                     _ => None, // Against wind; only one source switches to it.
                 };
@@ -348,31 +375,51 @@ impl Sony {
                 }
                 self.show_noise(now, state);
             }
-            (Version::Second, [0x67 | 0x69, 0x17, 1, on @ (0 | 1), ambient @ (0 | 1), voice @ (0 | 1), level @ 0..=20, ..]) if noise => {
-                self.noise = Noise { ambient: *ambient, voice: *voice, level: *level };
+            (Version::Second, [0x67 | 0x69, 0x17, 1, on @ (0 | 1), ambient @ (0 | 1), voice @ (0 | 1), level @ 0..=20]) if noise => {
+                self.noise = Noise { ambient: *ambient, voice: *voice, level: if *level > 0 { *level } else { self.noise.level } };
                 self.show_noise(Some(if *on == 0 { 0 } else { 1 + *ambient as usize }), state);
+            }
+            // The same message with an unknown value or another length. All zeros is how the WH-1000XM6 says "ask me differently".
+            (Version::First, [0x67 | 0x69, 2, ..]) | (Version::Second, [0x67 | 0x69, 0x17, 1, ..]) => {
+                forget(state, What::Noise);
+                forget(state, What::Ambient);
             }
             // Six bands: headphones with ten have other presets.
             (_, [0x57 | 0x59, sub, preset, 6, _, _, _, _, _, _]) if tone && *sub == (version == Version::First) as u8 => {
-                let choices = if version == Version::First { &TONES[..9] } else { &TONES[..] };
+                let choices = tones(version);
                 let now = choices.iter().position(|(number, _)| number == preset);
-                show(state, What::Tone, choices.iter().map(|(_, name)| *name).collect(), now);
+                self.show(state, What::Tone, choices.iter().map(|(_, name)| *name).collect(), now);
             }
+            (_, [0x57 | 0x59, sub, ..]) if *sub == (version == Version::First) as u8 => forget(state, What::Tone),
             _ => {}
         }
     }
 
-    fn show_noise(&self, now: Option<usize>, state: &mut State) {
-        show(state, What::Noise, MODES.to_vec(), now);
-        show(state, What::Ambient, LEVELS.to_vec(), (self.noise.level as usize).checked_sub(1));
+    fn show_noise(&mut self, now: Option<usize>, state: &mut State) {
+        self.show(state, What::Noise, MODES.to_vec(), now);
+        let level = (self.noise.level as usize).checked_sub(1);
+        self.show(state, What::Ambient, LEVELS.to_vec(), level);
+    }
+
+    fn show(&mut self, state: &mut State, what: What, choices: Vec<&'static str>, now: Option<usize>) {
+        if !self.seen.contains(&what) {
+            self.seen.push(what);
+        }
+        match state.controls.binary_search_by_key(&what, |c| c.what) {
+            Ok(i) => state.controls[i] = Control { what, choices, now },
+            Err(i) => state.controls.insert(i, Control { what, choices, now }),
+        }
     }
 }
 
-fn show(state: &mut State, what: What, choices: Vec<&'static str>, now: Option<usize>) {
-    match state.controls.binary_search_by_key(&what, |c| c.what) {
-        Ok(i) => state.controls[i].now = now,
-        Err(i) => state.controls.insert(i, Control { what, choices, now }),
+fn forget(state: &mut State, what: What) {
+    if let Some(c) = state.controls.iter_mut().find(|c| c.what == what) {
+        c.now = None;
     }
+}
+
+fn tones(version: Version) -> &'static [(u8, &'static str)] {
+    if version == Version::First { &TONES[..9] } else { &TONES }
 }
 
 fn charge(percent: u8, charging: u8) -> Option<Charge> {
@@ -387,12 +434,14 @@ fn is_order(content: &[u8]) -> bool {
 fn allowed(version: Option<Version>, content: &[u8]) -> bool {
     match version {
         None => content == [0, 0],
-        Some(Version::First) => matches!(content, [0x10, 0] | [0x66, 2] | [0x56, 1] | [0x68, 2, 0 | 0x11, 2, 0 | 2, 1, 0 | 1, 0..=20] | [0x58, 1, 0 | 0x10..=0x17, 0]),
+        Some(Version::First) => matches!(content, [0x10, 0..=2] | [0x66, 2] | [0x56, 1] | [0x68, 2, 0 | 0x11, 2, 0 | 2, 1, 0 | 1, 0..=20] | [0x58, 1, 0 | 0x10..=0x17, 0]),
         Some(Version::Second) => {
-            matches!(content, [0x22, 0 | 1 | 9 | 10] | [0x66, 0x17] | [0x56, 0] | [0x68, 0x17, 1, 0 | 1, 0 | 1, 0 | 1, 1..=20] | [0x58, 0, 0 | 0x10..=0x17 | 0xa0, 0])
+            matches!(content, [0x22, 0 | 1 | 2 | 9 | 10] | [0x66, 0x17] | [0x56, 0] | [0x68, 0x17, 1, 0 | 1, 0 | 1, 0 | 1, 1..=20] | [0x58, 0, 0 | 0x10..=0x17 | 0xa0, 0])
         }
     }
 }
+
+// These two are adapted from sony-control (MIT, see CREDITS.md).
 
 /// Kind, number, length in 4 bytes, content and the sum of all that; start, end and the escape sign are masked inside.
 fn pack(kind: u8, number: u8, content: &[u8]) -> Vec<u8> {
