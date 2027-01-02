@@ -266,7 +266,8 @@ impl Draw<'_> {
                 let t = format!(" {} ", if wide(name, short, k) == short.len() + 2 { short } else { name });
                 let on = q == open;
                 let pen = if !on { th.pen(Dim).on(bg) } else if a.focus != 1 { th.pen(H2).on(bg).bold() } else if th.quiet { th.pen(Accent).on(bg).bold() } else { th.chip(H2) };
-                let n = self.s.text(at, y, (x + w).saturating_sub(at), &t, pen);
+                let room = (x + w).saturating_sub(at);
+                let n = self.s.text(at, y, room, if t.len() > room { t.trim_end() } else { &t }, pen);
                 if let (true, Some(s), true) = (k > 0, q.service(), self.s.pics) {
                     self.s.pic(at + 1, y, 2, 1, Pic::Logo(s), pen);
                 }

@@ -1184,7 +1184,7 @@ mod tests {
         a.clock = 20_000 * DAY + 66_840;
         a.play_all(Arc::new(List { from: String::new(), name: String::new(), tracks: vec![song(1)] }));
         pass(&mut a, 1.0);
-        pass(&mut a, 120_000.0);
+        (0..30).for_each(|_| pass(&mut a, 4000.0));
         let day = a.history.plays()[&crate::mood::key(&song(1))].1;
         let mut b = App::new(Settings::default(), Library::default(), 7);
         b.clock = a.clock;
