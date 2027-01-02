@@ -749,8 +749,9 @@ fn reader() -> crate::energy::Energy {
     crate::energy::Energy::default()
 }
 
+// Files are read with the lowest priority, so on a busy PC it can take minutes.
 fn wait(f: impl Fn() -> bool) -> bool {
-    (0..1500).any(|_| { std::thread::sleep(Duration::from_millis(20)); f() })
+    (0..9000).any(|_| { std::thread::sleep(Duration::from_millis(20)); f() })
 }
 
 #[test]

@@ -413,7 +413,7 @@ fn a_file_that_is_read_ahead_tells_the_song_that_plays() {
     let e = Energy::default();
     e.level(&k.o.even());
     e.read(&t, p.clone(), None, k.o.even().want(&t, 0));
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + Duration::from_secs(180);
     while k.o.even().want(&t, 0).is_some() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
     }
