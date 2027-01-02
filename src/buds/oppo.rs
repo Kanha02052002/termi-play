@@ -4,9 +4,10 @@
 //! all little-endian. An answer has the command of its question with the highest bit set, and begins with 0 when all is well.
 //! There is no checksum. Only the commands in this file are ever sent: others find, restart, pair or update the earphones.
 use super::{Charge, Control, State, Talk, What};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const MAIN: u128 = 0x0000079a_d102_11e1_9b23_00025b00a5a5;
+/// Nothing, CMF and others use this one too, so it doesn't tell whose earphones these are.
 const OLDER: u128 = 0x00001107_d102_11e1_9b23_00025b00a5a5;
 /// The plain serial port: only some of realme talk there. On OnePlus it is the chip maker's own tool.
 const SERIAL: u128 = 0x00001101_0000_1000_8000_00805f9b34fb;
@@ -14,25 +15,31 @@ const SERIAL: u128 = 0x00001101_0000_1000_8000_00805f9b34fb;
 const START: u8 = 0xAA;
 const LONGEST: usize = 1024;
 const MOST_ANSWERS: usize = 8;
+/// Orders waiting for their confirmation.
+const MOST_ORDERS: usize = 16;
 
-const ABILITIES: u16 = 0x0100;
-const PRODUCT: u16 = 0x0103;
-const BATTERY: u16 = 0x0106;
-const WORN: u16 = 0x0109;
-const NOISE: u16 = 0x010C;
-const SWITCHES: u16 = 0x010D;
-const TONE: u16 = 0x010F;
-const OFFERED: u16 = 0x0200;
-const TELL_ONE: u16 = 0x0201;
-const PUSHED: u16 = 0x0204;
-const TELL: u16 = 0x0205;
-const SET_SWITCH: u16 = 0x0403;
-const SET_NOISE: u16 = 0x0404;
-const SET_TONE: u16 = 0x0406;
-const TIME: u16 = 0x0500;
-const PUSHED_SWITCHES: u16 = 0x0503;
-const PUSHED_TONE: u16 = 0x0504;
+/// The highest bit makes an answer of a question.
 const ANSWER: u16 = 0x8000;
+// What the earphones have and how it is set.
+const ASK_MODEL: u16 = 0x0103;
+const ASK_CHARGE: u16 = 0x0106;
+const ASK_NOISE: u16 = 0x010C;
+const ASK_TONE: u16 = 0x010F;
+const ASK_SWITCH: u16 = 0x010D;
+const ASK_EARS: u16 = 0x0109;
+const ASK_COMMANDS: u16 = 0x0100;
+// Their news: what there is, asking for it, and how it comes.
+const ASK_NEWS: u16 = 0x0200;
+const WANT_SOME: u16 = 0x0205;
+const WANT_ONE: u16 = 0x0201;
+const NEWS: u16 = 0x0204;
+const NEWS_OF_SWITCH: u16 = 0x0503;
+const NEWS_OF_TONE: u16 = 0x0504;
+// Orders, and the one thing they ask of us.
+const ORDER_NOISE: u16 = 0x0404;
+const ORDER_TONE: u16 = 0x0406;
+const ORDER_SWITCH: u16 = 0x0403;
+const WHAT_TIME: u16 = 0x0500;
 
 const IN_EAR: u8 = 0x04;
 const LOW_DELAY: u8 = 0x06;
@@ -94,7 +101,9 @@ const OF_REALME: Model = Model { serial: true, ..PLAIN };
 const ALL: &[u8] = &[IN_EAR, LOW_DELAY, TWO_DEVICES];
 
 /// What two lists of models agree on and somebody has tried on real ones (not on Buds Pro 2R, which the lists give the same
-/// numbers as Buds Pro 2). The rest is left out, even where the earphones would answer.
+/// numbers as Buds Pro 2). The rest is left out, even where the earphones would answer. The two lists (QuickBuds, Amplura) aren't
+/// independent: both go back to the data of the maker's app HeyMelody, and the second also took from the first. Where they agree
+/// it may be one source; the trials on real earphones are the second.
 const MODELS: &[Model] = &[
     Model { name: "OnePlus Buds 3", ids: &[0x063C14], noise: Some(NEW), tone: BALANCED, switches: ALL, sensor: true, ..PLAIN },
     Model { name: "OnePlus Buds 4", ids: &[0x065414], noise: Some(NEW_ADAPTIVE), tone: BALANCED_TURNED, switches: ALL, sensor: true, ..PLAIN },
@@ -168,8 +177,18 @@ struct Oppo {
     /// They said "auto" by themselves. Asked again, some name the strength that auto has picked.
     auto: bool,
     ears: [Option<bool>; 2],
-    /// The switch sent last; the confirmation doesn't say which one it was.
-    switched: u8,
+    /// Orders that aren't confirmed yet, the oldest first.
+    orders: Vec<Order>,
+    told_time: Option<Instant>,
+}
+
+struct Order {
+    command: u16,
+    number: u8,
+    /// Which switch; the confirmation doesn't say it.
+    switch: u8,
+    /// Once it is done, "auto" is over.
+    ends_auto: bool,
 }
 
 /// Models are written with and without a space ("Air 5", "Air5"), and without "OPPO".
@@ -183,9 +202,9 @@ pub fn find(name: &str, services: &[u128]) -> Option<Box<dyn Talk>> {
     let model = MODELS.iter().find(|m| plain(m.name) == short);
     if model.is_none() {
         let name = name.to_lowercase();
-        let brand = ["oneplus", "oppo", "realme", "enco"].iter().any(|word| name.contains(word));
-        let worn = ["buds", "enco", "bullets"].iter().any(|word| name.contains(word));
-        if !(brand && worn && (services.contains(&MAIN) || services.contains(&OLDER))) {
+        // Letters only, so that "Buds9" is "buds", but "Encore" isn't "enco".
+        let has = |known: &[&str]| name.split(|c: char| !c.is_alphabetic()).any(|word| known.contains(&word));
+        if !(has(&["oneplus", "oppo", "realme", "enco"]) && has(&["buds", "enco", "bullets", "bulletswireless"]) && services.contains(&MAIN)) {
             return None;
         }
     }
@@ -196,7 +215,7 @@ pub fn find(name: &str, services: &[u128]) -> Option<Box<dyn Talk>> {
     }
     let sure = model.is_some_and(|m| m.silent);
     Some(Box::new(Oppo {
-        model, sure, services: ours, next: 1, kept: Vec::new(), one_by_one: false, told_what: false, strength: None, auto: false, ears: [None; 2], switched: 0,
+        model, sure, services: ours, next: 1, kept: Vec::new(), one_by_one: false, told_what: false, strength: None, auto: false, ears: [None; 2], orders: Vec::new(), told_time: None,
     }))
 }
 
@@ -208,10 +227,10 @@ fn frame(command: u16, number: u8, contents: &[u8]) -> Vec<u8> {
     message
 }
 
-/// The answer to their question for the time. Some close the connection without it.
+/// What they get when they want to know the time; left without it, some hang up.
 fn time(number: u8, seconds: u32) -> Vec<u8> {
     let s = seconds.to_le_bytes();
-    frame(TIME | ANSWER, number, &[0, s[0], s[1], s[2], s[3]])
+    frame(WHAT_TIME | ANSWER, number, &[0, s[0], s[1], s[2], s[3]])
 }
 
 /// What the earphones said about `what`. `now` is None when it is a setting TermiPlay has no name for.
@@ -235,6 +254,7 @@ fn switch(id: u8) -> Option<What> {
 }
 
 /// A whole message from the earphones. `behind` also has what follows the contents: some say a length that is too short.
+/// Buds Pro and others say one that is too long in their news; then `said` is what is there.
 struct Heard {
     command: u16,
     number: u8,
@@ -282,10 +302,12 @@ impl Oppo {
             let contents = fields[5] as usize | (fields[6] as usize) << 8;
             // 4 and 8 come with what they say by themselves. 1 to 3 is a message in slices, which none of these is.
             let known = matches!(fields[0], 0 | 4 | 8) && fields[1] == 0 && matches!(fields[3], 0x81 | 0x82 | 0x84 | 0x02 | 0x05);
-            if !known || contents + 7 > length {
+            let news = u16::from_le_bytes([fields[2], fields[3]]) == NEWS;
+            if !known || contents + 7 > length && !news {
                 at += 1;
                 continue;
             }
+            let contents = contents.min(length - 7);
             let Some(behind) = rest.get(head + 7..head + length) else { break None };
             let heard = Heard { command: u16::from_le_bytes([fields[2], fields[3]]), number: fields[4], said: behind[..contents].to_vec(), behind: behind.to_vec() };
             at += head + length;
@@ -299,11 +321,11 @@ impl Oppo {
     fn questions(&mut self) -> Vec<Vec<u8>> {
         let Some(model) = self.sure() else { return Vec::new() };
         let mut questions: Vec<(u16, Vec<u8>)> = Vec::new();
-        questions.extend(model.noise.as_ref().map(|_| (NOISE, vec![1, 1])));
-        questions.extend(Some((TONE, vec![])).filter(|_| !model.tone.is_empty()));
-        // One at a time: a long list makes some close the connection.
-        questions.extend(model.switches.iter().map(|id| (SWITCHES, vec![1, *id])));
-        questions.extend(Some((WORN, vec![])).filter(|_| model.sensor));
+        questions.extend(model.noise.as_ref().map(|_| (ASK_NOISE, vec![1, 1])));
+        questions.extend(Some((ASK_TONE, vec![])).filter(|_| !model.tone.is_empty()));
+        // Each switch in a question of its own: asked for many together, some hang up.
+        questions.extend(model.switches.iter().map(|id| (ASK_SWITCH, vec![1, *id])));
+        questions.extend(Some((ASK_EARS, vec![])).filter(|_| model.sensor));
         questions.into_iter().map(|(command, contents)| self.send(command, &contents)).collect()
     }
 
@@ -320,22 +342,26 @@ impl Oppo {
         if std::mem::replace(&mut self.sure, true) {
             return Vec::new();
         }
-        let mut next = vec![self.send(OFFERED, &[])];
+        let mut next = vec![self.send(ASK_NEWS, &[])];
         next.extend(self.questions());
         next
     }
 
-    /// `pairs`: how many, and then part and value of each.
-    fn battery(&self, pairs: &[u8], state: &mut State) {
+    /// `pairs`: how many, and then part and value of each. `whole`: an answer, which names all that is there; news may name one part.
+    fn battery(&self, pairs: &[u8], whole: bool, state: &mut State) {
         let Some(parts) = all(pairs) else { return };
+        if whole {
+            (state.left, state.right, state.whole) = (None, None, None);
+        }
         for (part, value) in parts {
             let charge = Some(Charge { percent: value & 0x7F, charging: value & 0x80 != 0 }).filter(|c| (1..=100).contains(&c.percent));
             match part {
                 1 if self.model.is_some_and(|m| m.single) => state.whole = charge,
                 1 => state.left = charge,
                 2 => state.right = charge,
-                // The closed case says nothing, or 0: what it said last stays.
-                _ => state.case = charge.or(state.case),
+                // The closed case is left out, or 0: what it said last stays.
+                _ if value & 0x7F == 0 => {}
+                _ => state.case = charge,
             }
         }
     }
@@ -355,14 +381,13 @@ impl Oppo {
 
     fn noise(&mut self, noise: &Noise, mask: &[u8], by_itself: bool, state: &mut State) {
         let mask = mask.iter().take(4).rev().fold(0u32, |all, byte| all << 8 | *byte as u32);
-        if mask.count_ones() != 1 {
-            return;
-        }
-        let bit = mask.trailing_zeros() as u8;
-        let of = |list: Choices| list.iter().find(|c| c.1 == bit).map(|c| c.0);
+        // None or several at once: no mode known here, and the old one isn't true any more either.
+        let bit = Some(mask.trailing_zeros() as u8).filter(|_| mask.count_ones() == 1);
+        let of = |list: Choices| list.iter().find(|c| Some(c.1) == bit).map(|c| c.0);
         let strength = of(noise.strengths);
         let mode = strength.map(|_| CANCELLING).or(of(noise.modes)).or(of(noise.told));
-        if by_itself {
+        // An answer may name the strength that auto has picked, which doesn't end it; another mode does.
+        if by_itself || mode != Some(CANCELLING) {
             self.auto = strength == Some(AUTO);
         }
         if mode == Some(CANCELLING) {
@@ -386,16 +411,19 @@ impl Oppo {
     fn heard(&mut self, heard: Heard, state: &mut State) -> Vec<Vec<u8>> {
         let (command, said) = (heard.command, &heard.said[..]);
         match (command, said) {
-            (c, [0, pairs @ ..]) if c == BATTERY | ANSWER => self.battery(pairs, state),
-            (PUSHED, [1, pairs @ ..]) => self.battery(pairs, state),
-            (c, _) if c == PRODUCT | ANSWER => return self.product(said, state),
-            // Before it is sure which model it is: the time doesn't depend on it.
-            (TIME, _) if self.model.is_some() => {
-                let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
-                return vec![time(heard.number, seconds)];
+            (c, [0, pairs @ ..]) if c == ASK_CHARGE | ANSWER => self.battery(pairs, true, state),
+            (NEWS, [1, pairs @ ..]) => self.battery(pairs, false, state),
+            (c, _) if c == ASK_MODEL | ANSWER => return self.product(said, state),
+            // The time is the same for every model, so this one needn't be sure. Once a second is enough for any of them.
+            (WHAT_TIME, _) if self.model.is_some() => {
+                if self.told_time.is_some_and(|last| last.elapsed() < Duration::from_secs(1)) {
+                    return Vec::new();
+                }
+                self.told_time = Some(Instant::now());
+                return vec![time(heard.number, UNIX_EPOCH.elapsed().unwrap_or_default().as_secs() as u32)];
             }
             // The list is longer than some say it is.
-            (c, [0, ..]) if c == ABILITIES | ANSWER => self.one_by_one = heard.behind.get(1 + 22 / 8).is_none_or(|b| b & 1 << (22 % 8) == 0),
+            (c, [0, ..]) if c == ASK_COMMANDS | ANSWER => self.one_by_one = heard.behind.get(1 + 22 / 8).is_none_or(|b| b & 1 << (22 % 8) == 0),
             _ => {}
         }
         let Some(model) = self.sure() else { return Vec::new() };
@@ -407,30 +435,45 @@ impl Oppo {
             }
         };
         match (command & !ANSWER, command & ANSWER != 0, said) {
-            (NOISE, true, [0, 1, 1, mask @ ..]) => noise.into_iter().for_each(|n| self.noise(n, mask, false, state)),
-            (PUSHED, false, [3, 1, 1, mask @ ..]) => noise.into_iter().for_each(|n| self.noise(n, mask, true, state)),
-            (TONE, true, [0, id, ..]) | (PUSHED_TONE, false, [id, ..]) => tone(*id, state),
-            (SWITCHES, true, [0, ..]) => self.switches(model, &heard.behind[1..], state),
-            (PUSHED_SWITCHES, false, _) => self.switches(model, said, state),
-            (PUSHED, false, [5, on]) => self.switches(model, &[1, LOW_DELAY, *on], state),
-            (WORN, true, [0, pairs @ ..]) | (PUSHED, false, [2, pairs @ ..]) if model.sensor => self.worn(pairs, state),
-            (OFFERED, true, [0, _, offered @ ..]) if !self.told_what => {
+            (ASK_NOISE, true, [0, 1, 1, mask @ ..]) if !mask.is_empty() => noise.into_iter().for_each(|n| self.noise(n, mask, false, state)),
+            (NEWS, false, [3, 1, 1, mask @ ..]) if !mask.is_empty() => noise.into_iter().for_each(|n| self.noise(n, mask, true, state)),
+            // realme also leaves out the kind.
+            (NEWS, false, [3, 1, mask]) if model.serial => noise.into_iter().for_each(|n| self.noise(n, &[*mask], true, state)),
+            (ASK_TONE, true, [0, id, ..]) | (NEWS_OF_TONE, false, [id, ..]) => tone(*id, state),
+            (ASK_SWITCH, true, [0, ..]) => self.switches(model, &heard.behind[1..], state),
+            (NEWS_OF_SWITCH, false, _) => self.switches(model, said, state),
+            (NEWS, false, [5, on]) => self.switches(model, &[1, LOW_DELAY, *on], state),
+            (ASK_EARS, true, [0, pairs @ ..]) | (NEWS, false, [2, pairs @ ..]) if model.sensor => self.worn(pairs, state),
+            (ASK_NEWS, true, [0, _, offered @ ..]) if !self.told_what => {
                 self.told_what = true;
                 let wanted: Vec<u8> = [1, 2, 3].into_iter().filter(|kind| offered.contains(kind)).collect();
                 if self.one_by_one {
-                    return wanted.into_iter().map(|kind| self.send(TELL_ONE, &[kind])).collect();
+                    return wanted.into_iter().map(|kind| self.send(WANT_ONE, &[kind])).collect();
                 }
                 if !wanted.is_empty() {
-                    return vec![self.send(TELL, &[&[wanted.len() as u8], &wanted[..]].concat())];
+                    return vec![self.send(WANT_SOME, &[&[wanted.len() as u8], &wanted[..]].concat())];
                 }
             }
-            // "Accepted" doesn't mean done, and a refusal has to be seen too: ask how it is now.
-            (SET_NOISE, true, _) if noise.is_some() => return vec![self.send(NOISE, &[1, 1])],
-            (SET_TONE, true, _) if !model.tone.is_empty() => return vec![self.send(TONE, &[])],
-            (SET_SWITCH, true, _) if self.switched != 0 => return vec![self.send(SWITCHES, &[1, self.switched])],
+            (ORDER_NOISE | ORDER_TONE | ORDER_SWITCH, true, _) => return self.confirmed(command & !ANSWER, heard.number, said).into_iter().collect(),
             _ => {}
         }
         Vec::new()
+    }
+
+    /// "Accepted" doesn't mean done, and a refusal has to be seen too: asks how it is now, once for each order.
+    fn confirmed(&mut self, command: u16, number: u8, said: &[u8]) -> Option<Vec<u8>> {
+        let same = |o: &Order| o.command == command;
+        // Some realme confirm with a number of their own.
+        let at = self.orders.iter().position(|o| same(o) && o.number == number).or_else(|| self.orders.iter().position(same))?;
+        let order = self.orders.remove(at);
+        if order.ends_auto && said.first() == Some(&0) {
+            self.auto = false;
+        }
+        Some(match command {
+            ORDER_NOISE => self.send(ASK_NOISE, &[1, 1]),
+            ORDER_TONE => self.send(ASK_TONE, &[]),
+            _ => self.send(ASK_SWITCH, &[1, order.switch]),
+        })
     }
 
     /// The command and contents that switch `what` to the choice with this name.
@@ -446,17 +489,17 @@ impl Oppo {
                 // The newer ones have a number for "as strong as last time"; for the others TermiPlay remembers it.
                 let back = self.strength.filter(|_| choice == CANCELLING && noise.told.iter().all(|t| t.0 != OFF));
                 let again = back.and_then(|back| noise.strengths.iter().find(|s| s.0 == back)).map(|s| s.1);
-                return Some((SET_NOISE, bit(again.or(of(noise.modes))?)));
+                return Some((ORDER_NOISE, bit(again.or(of(noise.modes))?)));
             }
-            What::Strength => return Some((SET_NOISE, bit(of(model.noise.as_ref()?.strengths)?))),
-            What::Tone => return Some((SET_TONE, vec![of(model.tone)?])),
+            What::Strength => return Some((ORDER_NOISE, bit(of(model.noise.as_ref()?.strengths)?))),
+            What::Tone => return Some((ORDER_TONE, vec![of(model.tone)?])),
             What::InEar => IN_EAR,
             What::LowDelay => LOW_DELAY,
             What::TwoDevices => TWO_DEVICES,
             _ => return None,
         };
         let on = SWITCH.iter().position(|c| *c == choice)? as u8;
-        model.switches.contains(&id).then(|| (SET_SWITCH, vec![id, on]))
+        model.switches.contains(&id).then(|| (ORDER_SWITCH, vec![id, on]))
     }
 }
 
@@ -477,9 +520,9 @@ impl Talk for Oppo {
         if self.model.is_none() {
             return self.ask();
         }
-        let mut first: Vec<Vec<u8>> = [ABILITIES, PRODUCT, BATTERY].into_iter().map(|q| self.send(q, &[])).collect();
+        let mut first: Vec<Vec<u8>> = [ASK_COMMANDS, ASK_MODEL, ASK_CHARGE].into_iter().map(|q| self.send(q, &[])).collect();
         if self.sure {
-            first.push(self.send(OFFERED, &[]));
+            first.push(self.send(ASK_NEWS, &[]));
         }
         first.extend(self.questions());
         first
@@ -503,18 +546,19 @@ impl Talk for Oppo {
     fn set(&mut self, what: What, choice: usize, state: &State) -> Vec<Vec<u8>> {
         let chosen = state.controls.iter().find(|c| c.what == what).and_then(|c| c.choices.get(choice));
         let Some((command, contents)) = self.sure().zip(chosen).and_then(|(model, chosen)| self.order(model, what, chosen)) else { return Vec::new() };
-        match command {
-            SET_NOISE => self.auto = false,
-            SET_SWITCH => self.switched = contents[0],
-            _ => {}
+        if self.orders.len() >= MOST_ORDERS {
+            self.orders.remove(0);
         }
+        // "On" of the newer ones goes back to what it was, which may be auto.
+        let ends_auto = command == ORDER_NOISE && chosen.is_some_and(|chosen| ![AUTO, CANCELLING].contains(chosen));
+        self.orders.push(Order { command, number: self.next, switch: contents[0], ends_auto });
         vec![self.send(command, &contents)]
     }
 
     fn ask(&mut self) -> Vec<Vec<u8>> {
-        let mut questions = vec![self.send(BATTERY, &[])];
+        let mut questions = vec![self.send(ASK_CHARGE, &[])];
         if self.model.is_some() && !self.sure {
-            questions.push(self.send(PRODUCT, &[]));
+            questions.push(self.send(ASK_MODEL, &[]));
         }
         questions.extend(self.questions());
         questions

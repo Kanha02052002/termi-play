@@ -1,6 +1,6 @@
 # Where the earphones' languages come from
 
-None of these makers publishes its language. What TermiPlay knows was found out by the people named here. The code was written for TermiPlay; facts (numbers, layouts, recorded messages) were taken from projects of every licence, program text from none.
+None of these makers publishes its language. What TermiPlay knows was found out by the people named here. Facts (numbers, layouts, recorded messages) come from projects of every licence; each section says what was taken from where.
 
 ## Bose (`bose.rs`)
 
@@ -18,7 +18,9 @@ Left out: the earbuds of 2024 (another language, one source), the strength insid
 
 A single battery value is taken as the battery of headphones without a case; the specification only describes three values.
 
-## Nothing and CMF
+## Nothing and CMF (`nothing.rs`)
+
+Only facts and recorded messages were taken; the code was written for TermiPlay.
 
 - kde-headphones, MIT, Copyright (c) 2026 Rodion Adamenok: recorded messages and requests used in the tests, models.
 - RePods (efficient-owl/repods), MIT, Copyright (c) 2026 RePods contributors: messages recorded from the maker's own app.
@@ -27,14 +29,22 @@ A single battery value is taken as the battery of headphones without a case; the
 - Amplura-Windows (Saurabh1616), MIT, Copyright (c) 2026 amarsakore.
 - Facts only: Gadgetbridge (AGPL-3.0, with recorded messages), ear-web (radiance-project, AGPL-3.0), nikiomori/nothing-x-macos (GPL-3.0), swift-nothing-ear (GPL-3.0), MR-1124/Nothing-Ear-PC (AGPL-3.0), romangobb/nothing-buds-windows (no licence file).
 
-## OnePlus, OPPO and realme
+## OnePlus, OPPO and realme (`oppo.rs`)
+
+Only facts and recorded messages were taken; the code was written for TermiPlay.
 
 - MacMelody (Omraj09), MIT, Copyright (c) 2026 Omraj Sawant: measured on OnePlus Buds 3 and Nord Buds 4 Pro.
-- oneplus-buds-omarchy (GazzasaurusRex), MIT, Copyright (c) 2026 Gaz: measured on OnePlus Buds Pro, Buds Pro 2, Buds 4 and Nord Buds 3 Pro.
+- oneplus-buds-omarchy (GazzasaurusRex), MIT, Copyright (c) 2026 Gaz and contributors: measured on OnePlus Buds Pro, Buds Pro 2, Buds 4 and Nord Buds 3 Pro.
 - OPPO-Earbuds-Mac-Controller (Zeno-cc), MIT, Copyright (c) 2026 Aniket Budhwani: measured on OPPO Enco Air5 Pro, Enco Free4 and realme Buds T500 Pro.
-- Amplura-Windows (Saurabh1616), MIT, Copyright (c) 2026 amarsakore: the second list of models.
-- BudsPop (reedtang666), MIT, Copyright (c) 2026 BudsPop Contributors; realme-buds-t200 (cobaltcub), realme-buds-control (madesh-ops), realme-buds-mac (kalki-kgp) and NordBudsWidget (akashlr92), all MIT.
+- Amplura-Windows (Saurabh1616), MIT, Copyright (c) 2026 amarsakore: the second list of models. By its own account it is made from [RawS-Music](https://github.com/QFDY-GZC/RawS-Music) (Apache-2.0: device profiles and equalizer names of HeyMelody), oppo-pods (Noctalia community plugin, MIT, Copyright (c) 2026 osp54: noise layouts, realme product numbers) and QuickBuds (model names).
+- BudsPop (reedtang666), MIT, Copyright (c) 2026 BudsPop Contributors.
+- realme-buds-t200 (cobaltcub), MIT, Copyright (c) 2026 realme Buds T200 reverse-engineering contributors: recorded messages.
+- realme-buds-control (madesh-ops), MIT, Copyright (c) 2026 madesh-ops.
+- realme-buds-mac (kalki-kgp), MIT, Copyright (c) 2026 Krishna Paikine.
+- NordBudsWidget (akashlr92), MIT, Copyright (c) 2026 Akash L R.
 - Facts only: QuickBuds (spizganed, GPL-3.0): the first list of models, what owners of each model tried, and recorded messages; Gadgetbridge (AGPL-3.0): recorded messages.
+
+The two lists of models are not independent: both go back to the maker's app HeyMelody, and the second also took from the first.
 
 ## Samsung (`samsung.rs`)
 
