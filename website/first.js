@@ -42,18 +42,17 @@ $('.other').hidden = !system || /win/i.test(system) || matchMedia('(pointer: coa
 
 const touch = matchMedia('(pointer: coarse)').matches;
 all('.copy').forEach(b => b.onclick = async () => {
-  const row = b.closest('.line'), command = $('code', row), next = $('.steps p', row.parentElement.matches('li') ? row : row.parentElement);
-  // What to do next takes the place of the small line below. It is there before it is filled, so that it is read out.
-  const then = t => { next?.closest('.next')?.classList.add('done'); setTimeout(() => { (next || $('.said')).textContent = t; }, 50); };
-  try { await navigator.clipboard.writeText(command.textContent); b.textContent = 'Copied'; then(next ? 'Copied. Now do this:' : 'Copied'); row.classList.add('hit'); document.dispatchEvent(new Event('copied')); }
-  catch { getSelection().selectAllChildren(command); b.textContent = touch ? 'Hold to copy' : 'Press Ctrl+C'; then(touch ? 'Hold the line, copy, then:' : 'Press Ctrl+C, then:'); }
-  setTimeout(() => { b.textContent = 'Copy'; row.classList.remove('hit'); }, 2500);
+  const row = b.closest('.line'), command = $('code', row), said = $('.said');
+  try { await navigator.clipboard.writeText(command.textContent); b.textContent = 'Copied'; said.textContent = 'Copied'; row.classList.add('hit'); document.dispatchEvent(new Event('copied')); }
+  catch { getSelection().selectAllChildren(command); b.textContent = touch ? 'Hold to copy' : 'Press Ctrl+C'; said.textContent = b.textContent; }
+  setTimeout(() => { b.textContent = 'Copy'; said.textContent = ''; row.classList.remove('hit'); }, 2500);
 });
 if (matchMedia('(pointer: coarse) and (max-width: 860px)').matches) {
   const address = location.href.split('#')[0];
   $('.acts .send').hidden = $('.touch').hidden = false;
   $('.acts a.main').hidden = true;
   root.classList.add('phone');
+  $('.get').textContent = 'Get it';
   $('.pc').open = false;
   // As with Copy, the button itself says what happened.
   const tell = (b, t) => { b.style.minWidth = `${b.offsetWidth}px`; b.textContent = $('.said').textContent = t; setTimeout(() => { b.textContent = 'Send myself the link'; b.style.minWidth = ''; $('.said').textContent = ''; }, 2500); };
@@ -70,3 +69,17 @@ function arrived() { const goal = document.getElementById(location.hash.slice(1)
 addEventListener('hashchange', arrived);
 arrived();
 root.classList.add('ready');
+
+// ---- the drawing ----
+
+// A file that doesn't come is asked for once more. Without it, what only works with the drawing is left out.
+function get(src, then, lost, tries = 0) {
+  const e = document.createElement('script');
+  e.src = tries ? `${src}?again` : src;
+  e.onload = then;
+  e.onerror = () => tries ? lost() : setTimeout(get, 600, src, then, lost, 1);
+  document.head.append(e);
+}
+const plain = () => root.classList.add('plain');
+addEventListener('error', e => { if (/site\.js|screens\.js/.test(e.filename) && !root.classList.contains('js')) plain(); });
+get('screens.js', () => get('site.js', null, plain), plain);

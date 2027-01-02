@@ -63,30 +63,26 @@ details p { max-width: 62ch; }
 .hero h1 { font-size: clamp(2.2rem, 4.1vw, 4.6rem); max-width: 24ch; }
 /* Above the bars, which would otherwise cross the line to copy. */
 .words { position: relative; z-index: 3; }
-.words > p { max-width: 62ch; margin-top: 1.1rem; font-size: clamp(1.1rem, 1.4vw, 1.3rem); }
-.words .quick { max-width: 57rem; margin: 1rem 0 .4rem; }
+.words > p { max-width: 64rem; margin-top: 1.1rem; font-size: clamp(1.1rem, 1.4vw, 1.3rem); }
+.words .quick { max-width: 57rem; margin: .4rem 0 .5rem; }
 .words .acts { margin-top: .5rem; }
 .quick code { font-size: .8em; }
-.words .premium { max-width: 57rem; margin-top: .7rem; font-size: 1.05rem; font-weight: 600; }
-.steps { display: flex; flex-wrap: wrap; gap: .3rem 1.4rem; margin: .8rem 0; }
-/* As wide as its longest words, so nothing moves when it changes. */
-.steps p { min-width: 12.5rem; margin: 0; font-weight: 700; }
-.steps ol { display: flex; flex-wrap: wrap; gap: .3rem 1.4rem; margin: 0; padding: 0; list-style-position: inside; }
+.words .premium { max-width: 64rem; margin-top: .7rem; font-size: 1.05rem; font-weight: 600; }
+.steps p { margin: 0; font-weight: 700; }
+.steps ol { margin: 0; }
 .steps li::marker { color: var(--key); font-weight: 700; }
-/* After Copy, the steps take the place of the small line, so nothing moves. Without scripts both are there. */
-.ready .next { display: grid; align-items: start; }
-.ready .next > * { grid-area: 1 / 1; }
-.ready .next:not(.done) .steps, .next.done .cost { visibility: hidden; }
-.words .steps { margin: .5rem 0 0; font-size: 1rem; }
-.install .steps, .install .steps ol { display: grid; margin-top: 0; }
-.install .steps { gap: .5rem; }
-.install .steps p { font-size: 1.3rem; line-height: 1.3; }
-.install .steps ol { gap: 0; padding-left: 1.3em; list-style-position: outside; }
+.install .steps p { margin-bottom: .5rem; font-size: 1.3rem; line-height: 1.3; }
 .acts a.main { display: none; }
-.words .cost { margin: .5rem 0 0; font-size: 1rem; color: var(--dim); }
+.words .how { margin: .8rem 0 0; font-size: 1.05rem; }
+.words .doing { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 2.5rem; max-width: 72rem; font-size: 1rem; line-height: 1.75; }
+.words .doing ol { display: grid; grid-template-columns: auto auto; gap: 0 2rem; margin: 0; padding-left: 1.3em; }
+.doing li::marker { color: var(--key); font-weight: 700; }
+.words .doing p { max-width: 34ch; margin: 0; }
+.words .cost { margin: 0; font-size: 1rem; color: var(--dim); }
 .words .cost b { color: var(--fg); }
 .words .other { margin: .4rem 0 0; font-size: 1rem; color: var(--key); }
 .figures small { display: block; color: var(--dim); font-size: 1rem; }
+.us small { margin-top: .2rem; }
 .us span { display: inline-block; white-space: nowrap; margin-left: 1rem; font-size: clamp(1.05rem, 1.7vw, 1.6rem); line-height: 1.3; font-weight: 700; }
 /* The same two blocks as below them. */
 .us i { display: inline-block; width: .6em; height: .84em; margin-right: .4em; vertical-align: -.08em; background: var(--mine); }
@@ -138,7 +134,7 @@ html[data-theme=light]:not(.js, [data-own]) .full .screen { background-image: ur
 
 /* ---- the blocks become the player ---- */
 .proof { padding-block: 0; }
-.js:not(.still) .proof { height: 175vh; }
+.js:not(.still) .proof { height: 155vh; }
 .js:not(.still) .hold { position: sticky; top: 68px; height: calc(100vh - 68px); }
 html:not(.js) .melt, html:not(.js) .key { display: none; }
 .hold { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 1rem; padding: 1.6rem 0 1.2rem; }
@@ -159,6 +155,7 @@ html:not(.js) .melt, html:not(.js) .key { display: none; }
 /* ---- the walk ---- */
 .tour { background: var(--pane); }
 .walk { margin-top: 2.5rem; display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr); gap: clamp(2rem, 5vw, 5rem); }
+@media (min-width: 1600px) and (min-width: 90em) { .walk { grid-template-columns: minmax(0, 2.3fr) minmax(0, 1fr); } }
 /* As tall as what is in it: it stays below the top line until the last text has been read. */
 .stage { position: sticky; top: 5.5rem; align-self: start; }
 .lens { position: relative; overflow: hidden; height: 30rem; background: var(--screen); border: 1px solid var(--rule); border-radius: 10px; }
@@ -196,7 +193,6 @@ html:not(.js) .melt, html:not(.js) .key { display: none; }
 }
 
 /* ---- themes ---- */
-.themes .pan { max-width: 62rem; }
 .themes .head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 1rem 4rem; margin-bottom: 2.5rem; }
 .themes .head p { max-width: 42ch; margin: 0; }
 .picks { display: flex; flex-wrap: wrap; gap: .5rem; }
@@ -225,7 +221,16 @@ html:not(.js) .melt, html:not(.js) .key { display: none; }
 .credits dt { font: 700 1.15rem/1.3 Anybody, sans-serif; font-stretch: 110%; }
 .credits dt a { display: inline-flex; align-items: center; min-width: 44px; min-height: 44px; }
 .credits dd { margin: 0; font-size: 1rem; line-height: 1.45; color: var(--dim); }
-.inspired { padding-bottom: 3rem; }
+footer { background: var(--bg); }
+.inspired { padding-block: 2.5rem; }
+.inspired h2 { font-size: clamp(1.5rem, 2.6vw, 2.2rem); }
+.credits { margin-top: 1rem; }
+
+/* ---- without the drawing: as without scripts, but the buttons stay. The still picture of the window is a background. ---- */
+.plain canvas:not(.full .screen), .plain :is(.stage, .tries, .themes, .pause), .plain nav a[href="#themes"], .plain:not(.ready) :is(.copy, .round), .few :is(.stage, .own, .tries, .part) { display: none !important; }
+:is(.plain, .few) .walk { grid-template-columns: minmax(0, 1fr); }
+:is(.plain, .few) .walk li { min-height: 0; padding: 1rem 0; color: var(--fg); }
+:is(.plain, .few) .walk ol { padding: 0; }
 
 /* ---- limits: a hard cut, and nothing performs ---- */
 .limits { background: var(--key); color: var(--on-key); }
@@ -248,7 +253,7 @@ html:not(.js) .melt, html:not(.js) .key { display: none; }
 .line { position: relative; display: flex; gap: .8rem; align-items: center; margin: 1.5rem 0; padding: .8rem .8rem .8rem 1.3rem; background: var(--pane); border: 1px solid var(--rule); border-radius: 10px; }
 .line code { flex: 1; min-width: 0; overflow-wrap: anywhere; background: linear-gradient(var(--key) 0 0) 0 0 / 0 100% no-repeat; }
 .line code::after { content: ""; display: inline-block; width: .6em; height: 1.15em; margin-left: .2em; vertical-align: -.2em; background: var(--key); }
-.copy { min-width: 7.5rem; min-height: 44px; padding: 0 1rem; border: 0; border-radius: 8px; background: var(--key); color: var(--on-key); font-weight: 700; }
+.copy { min-width: 9rem; min-height: 44px; padding: 0 1rem; border: 0; border-radius: 8px; background: var(--key); color: var(--on-key); font-weight: 700; }
 .after { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem 3rem; margin: 2rem 0; }
 .after section { padding: 0; }
 .after :is(ol, ul) { margin: 0; padding-left: 1.3em; }
@@ -281,10 +286,10 @@ html:not(.js) .melt, html:not(.js) .key { display: none; }
 .folds dt { font-weight: 700; }
 .folds dd { margin: 0; }
 .install .bars { width: 100%; bottom: 0; height: 22rem; z-index: 0; opacity: .55; }
-footer { position: relative; z-index: 1; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .5rem 2rem; padding: 1.6rem var(--wide); border-top: 1px solid var(--rule); background: var(--bg); color: var(--dim); font-size: 1rem; }
-footer p { flex: 1 1 30rem; margin: 0; }
-footer .main { padding: 0 1.3rem; color: var(--on-key); }
-footer a { display: inline-flex; align-items: center; min-height: 44px; }
+.end { position: relative; z-index: 1; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .5rem 2rem; padding: 1.6rem var(--wide); border-top: 1px solid var(--rule); background: var(--bg); color: var(--dim); font-size: 1rem; }
+.end p { flex: 1 1 30rem; margin: 0; }
+.end .main { padding: 0 1.3rem; color: var(--on-key); }
+.end a { display: inline-flex; align-items: center; min-height: 44px; }
 
 /* ---- how things arrive: in cells, rows and levels ---- */
 .js h2 { clip-path: inset(-12% -4% -25% -1%); transition: clip-path .75s steps(18); }
@@ -323,8 +328,8 @@ footer a { display: inline-flex; align-items: center; min-height: 44px; }
   .top { gap: .4rem; }
   .rest, .two, .split, .after { grid-template-columns: minmax(0, 1fr); }
   .lists { columns: 1; }
-  .hero .bars { width: 100%; opacity: .6; height: 9rem; bottom: 100%; }
-  .full { margin-top: 5rem; }
+  .hero .bars { width: 100%; opacity: .6; height: 5.5rem; bottom: 100%; }
+  .full { margin-top: 3.2rem; }
   .pan { --x: 0; --y: 2; --w: 37; --h: 14; padding: 0; max-width: 34rem; aspect-ratio: calc(var(--w) * 10) / calc(var(--h) * 20); }
   .part { --x: 114; --w: 46; --h: 19; }
   .pan :is(canvas, img) { width: calc(160 / var(--w) * 100%); max-width: none; margin: calc(-2 * var(--y) / var(--w) * 100%) 0 0 calc(-1 * var(--x) / var(--w) * 100%); }
@@ -334,7 +339,9 @@ footer a { display: inline-flex; align-items: center; min-height: 44px; }
   .js:not(.still) .proof { height: 190vh; }
   .walk { grid-template-columns: minmax(0, 1fr); gap: 0; margin-top: 1.5rem; }
   .rest { margin-top: 1.5rem; }
-  .quick, .what, .words .steps { display: none; }
+  .quick, .what, .how, .words .doing { display: none; }
+  .hero h1 { font-size: clamp(1.6rem, 7.4vw, 2.6rem); }
+  .acts .cost { flex-basis: 100%; }
   .acts a.main { display: inline-flex; }
   .walk li, .walk li:first-child { min-height: 0; padding-bottom: 2.8rem; }
   .js .walk li { color: var(--fg); }
@@ -352,11 +359,11 @@ footer a { display: inline-flex; align-items: center; min-height: 44px; }
 /* Very large text on a phone. */
 @media (max-width: 18em) {
   code { white-space: normal; overflow-wrap: anywhere; }
+  .copy { min-width: 0; }
   .folds ol { padding: 0; list-style-position: inside; }
   .folds .line { padding: .4rem; }
   .folds .line code { font-size: 5vw; }
   .us span { margin: 0; }
-  .steps p { min-width: 0; }
   h1, h2, .hero h1 { font-size: 10vw; }
   .top { position: static; flex-wrap: wrap; }
   .figures { flex-wrap: wrap; gap: 1rem; }
@@ -370,6 +377,7 @@ footer a { display: inline-flex; align-items: center; min-height: 44px; }
   .skip { right: 1rem; }
 }
 @media (max-width: 360px) {
+  .us span { margin: 0; font-size: .95rem; }
   .top { padding-inline: .6rem; }
   .menu { padding: 0 .4rem; }
   .get { padding: 0 .6rem; }
