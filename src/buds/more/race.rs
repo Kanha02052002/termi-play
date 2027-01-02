@@ -79,12 +79,15 @@ struct Boat {
     percents: [Option<u8>; 2],
     /// For the other earphone, as soon as its number is known. It changes, so it is asked each time.
     waiting: Option<Vec<u8>>,
+    /// It was asked for that number. What they say without that is not answered.
+    asked: bool,
 }
 
 impl Boat {
     fn noise(&mut self, value: &[u8]) -> Vec<Vec<u8>> {
         let message = frame(NOISE, value);
         self.waiting = Some(message.clone());
+        self.asked = true;
         vec![message, frame(OTHERS, &[]), frame(MODULE, &[5, 0])]
     }
 
@@ -145,22 +148,23 @@ impl Talk for Boat {
                 Some((_, OTHERS, [0, rest @ ..])) => {
                     // Pairs of kind and number, from the first byte on; 5 is the other earphone.
                     let other = rest.get(1..).and_then(|r| r.chunks_exact(2).find(|p| p[0] == 5)).map(|p| p[1]);
-                    let waiting = self.waiting.take();
                     if let Some(other) = other {
-                        for message in waiting.into_iter().chain([frame(BATTERY, &[0])]) {
+                        let battery = std::mem::take(&mut self.asked).then(|| frame(BATTERY, &[0]));
+                        for message in self.waiting.take().into_iter().chain(battery) {
                             once(&mut out, frame(PASS_ON, &[&[5, other], &message[..]].concat()));
                         }
                     } else {
+                        self.waiting = None;
                         self.percents[1] = None;
                         self.told(state);
                     }
                 }
                 Some((ANSWER, MODULE, &[5, 0, 0, filter, ..])) if self.has != Has::Nothing => self.filter(filter, state),
                 Some((ANSWER, MODULE, &[6, 0, 0, on, ..])) if self.has != Has::Nothing => said(state, What::LowDelay, ON_OFF, 2, on),
-                // Changed with a finger.
-                Some((_, MODULE | NOISE, _)) if f[1] != ANSWER && self.has != Has::Nothing => once(&mut out, frame(MODULE, &[5, 0])),
-                Some((ANSWER, SWITCHED, &[which @ (0 | 1), on @ (0 | 1)])) if matches!(self.has, Has::Tried | Has::Switches) => {
-                    said(state, if which == 0 { What::InEar } else { What::TwoDevices }, ON_OFF, 2, on);
+                Some((ANSWER, SWITCHED, &[which @ (0 | 1), on])) if matches!(self.has, Has::Tried | Has::Switches) => {
+                    let what = if which == 0 { What::InEar } else { What::TwoDevices };
+                    // 2 means that they don't have it.
+                    if on == 2 { hide(state, what) } else { said(state, what, ON_OFF, 2, on) }
                 }
                 _ => {}
             }
@@ -192,6 +196,7 @@ impl Talk for Boat {
     }
 
     fn ask(&mut self) -> Vec<Vec<u8>> {
+        self.asked = true;
         let mut out = vec![frame(BATTERY, &[0]), frame(OTHERS, &[])];
         if self.has != Has::Nothing {
             out.extend([frame(MODULE, &[5, 0]), frame(MODULE, &[6, 0])]);
@@ -262,8 +267,8 @@ impl Technics {
                 }
                 self.right = right;
             }
-            (TELLS, BATTERY, &[0, role @ (0 | 1), left]) => {
-                let left = percent(left, false);
+            (TELLS, BATTERY, &[well, role @ (0 | 1), left]) => {
+                let left = if well == 0 { percent(left, false) } else { None };
                 match self.right {
                     _ if self.headphones() => {
                         if role == 0 {
@@ -275,13 +280,17 @@ impl Technics {
                     None => {}
                 }
             }
-            (ANSWER, CASE, &[0, left, ..]) if !self.headphones() => state.case = percent(left, false),
+            (ANSWER, CASE, &[well, ref left @ ..]) if !self.headphones() => state.case = if well == 0 { left.first().and_then(|p| percent(*p, false)) } else { None },
             (ANSWER, DELAY, &[0, mode]) => said(state, What::LowDelay, DELAYS, 3, mode),
-            (ANSWER, SOUNDS, &[0, mode @ 0..=2, strength @ 0..=100, ambient @ 0..=100, ..]) if self.model != "EAH-AZ40" => {
+            (ANSWER, SOUNDS, &[0, mode, strength, ambient, ..]) if self.model != "EAH-AZ40" => {
                 // Their own app never writes 0, but 1.
-                self.sounds = Some([mode, strength.max(1), ambient.max(1)]);
+                self.sounds = (strength <= 100 && ambient <= 100).then_some([mode, strength.max(1), ambient.max(1)]);
                 said(state, What::Noise, MODES, 3, mode);
-                if self.model != "EAH-AZ40M2" {
+                // The levels are written together with the mode, so they can't be changed while that is unknown.
+                if mode > 2 || self.sounds.is_none() {
+                    hide(state, What::Strength);
+                    hide(state, What::Ambient);
+                } else if self.model != "EAH-AZ40M2" {
                     said(state, What::Strength, LEVELS, 4, strength);
                     said(state, What::Ambient, LEVELS, 4, ambient);
                 }
@@ -343,7 +352,7 @@ impl Talk for Technics {
 pub fn find(name: &str, _services: &[u128]) -> Option<Box<dyn Talk>> {
     if let Some(model) = known(name, "boAt", &BOAT.iter().map(|m| m.0).collect::<Vec<_>>()) {
         let has = BOAT.iter().find(|m| m.0 == model)?.1;
-        return Some(Box::new(Boat { model, has, pieces: Pieces::default(), percents: [None; 2], waiting: None }));
+        return Some(Box::new(Boat { model, has, pieces: Pieces::default(), percents: [None; 2], waiting: None, asked: false }));
     }
     let model = TECHNICS.iter().find(|m| known(name, "Technics", TECHNICS) == Some(**m))?;
     Some(Box::new(Technics { model, ..Default::default() }))

@@ -92,7 +92,7 @@ fn lucid_noise_goes_to_both_ears() {
     assert_eq!(sent, [hex("05 5A 04 00 06 0E 00 0B"), hex("05 5A 02 00 00 0D"), hex("05 5A 04 00 01 09 05 00")]);
     let relayed = t.read(&hex(LUCID[2]), &mut s);
     assert_eq!(relayed[0], hex("05 5A 0C 00 01 0D 05 0C 05 5A 04 00 06 0E 00 0B"));
-    assert_eq!(t.read(&hex(LUCID[2]), &mut s).len(), 1, "only once");
+    assert!(t.read(&hex(LUCID[2]), &mut s).is_empty(), "only once");
     assert_eq!(choose(&mut *t, &s, What::Noise, "Transparency")[0], hex("05 5A 06 00 06 0E 00 0A 0A 04"));
     assert_eq!(choose(&mut *t, &s, What::Noise, "Noise cancelling")[0], hex("05 5A 06 00 06 0E 00 0A 03 01"));
     assert_eq!(choose(&mut *t, &s, What::Strength, "Light")[0], hex("05 5A 06 00 06 0E 00 0A 01 01"));
@@ -194,4 +194,34 @@ fn stands_everything() {
         let messages: Vec<Vec<u8>> = messages.iter().map(|m| hex(m)).collect();
         trial(&|| talk(name), &messages, &want, allowed);
     }
+}
+
+#[test]
+fn lucid_unknown_answers_and_no_endless_questions() {
+    let mut t = talk("Nirvana Lucid");
+    t.hello();
+    let (mut s, _) = play(&mut *t, &LUCID);
+    // Nobody asked for these.
+    for m in [LUCID[2], "05 5D 08 00 01 09 05 00 00 03 00 00", "05 5D 04 00 06 0E 00 0B"] {
+        assert!(t.read(&hex(&m.repeat(50)), &mut s).is_empty(), "{m}");
+    }
+    t.read(&hex("05 5B 08 00 01 09 05 00 00 77 00 00 05 5B 06 00 01 09 06 00 00 09 05 5B 04 00 21 03 01 07"), &mut s);
+    assert_eq!((now(&s, What::Noise), now(&s, What::LowDelay), now(&s, What::TwoDevices)), (None, None, None));
+    // Each of two quick orders is read back.
+    for word in ["Off", "Noise cancelling"] {
+        assert!(choose(&mut *t, &s, What::Noise, word).contains(&hex("05 5A 04 00 01 09 05 00")));
+    }
+}
+
+#[test]
+fn technics_unknown_answers_clear_the_old_ones() {
+    let mut t = talk("EAH-AZ100");
+    let (mut s, _) = play(&mut *t, &AZ100);
+    for m in ["05 5B 06 00 0A 00 00 07 35 4C", "05 5B 03 00 40 00 01", "05 5D 05 00 D6 0C 01 01 46"] {
+        t.read(&hex(m), &mut s);
+    }
+    assert_eq!((now(&s, What::Noise), s.left, s.right, s.case), (None, full(80), None, None));
+    assert!(s.controls.iter().all(|c| !matches!(c.what, What::Strength | What::Ambient)));
+    // The unknown mode is not sent back, but one that is known can be chosen.
+    assert_eq!(choose(&mut *t, &s, What::Noise, "Off")[0], hex("055a05000b0000354c"));
 }

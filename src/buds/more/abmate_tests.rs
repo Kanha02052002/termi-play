@@ -128,3 +128,16 @@ fn stands_everything() {
     assert_eq!(want.left, full(90));
     trial(&|| talk("GOBOULT Buds"), &messages, &want, &allowed);
 }
+
+#[test]
+fn what_is_left_out_or_unknown_is_cleared() {
+    let mut t = talk("boAt Nirvana Crown");
+    let mut s = State::default();
+    t.read(&told(2, ALL), &mut s);
+    t.read(&told(3, "01 02 5A C8 0C 01 44 08 01 07"), &mut s);
+    assert_eq!((s.left, s.right.map(|c| c.percent), s.case), (full(90), Some(72), None));
+    assert_eq!((now(&s, What::Noise), now(&s, What::LowDelay)), (None, None));
+    t.read(&told(3, "01 00"), &mut s);
+    assert_eq!((s.left, s.right, s.case), (None, None, None));
+    assert!(find("GOBOULT Z400", &[]).is_none() && find("boAtAirdopes 441", &[]).is_none());
+}

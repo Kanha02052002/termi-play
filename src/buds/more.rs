@@ -122,6 +122,6 @@ pub fn wanted(state: &State, what: What, choice: usize, table: &[(&'static str, 
 /// Which of these models the name is, with or without the brand in front.
 pub fn known<'a>(name: &str, brand: &str, models: &[&'a str]) -> Option<&'a str> {
     let name = name.trim().to_lowercase();
-    let name = name.strip_prefix(&brand.to_lowercase()).unwrap_or(&name).trim_start();
+    let name = name.strip_prefix(&format!("{} ", brand.to_lowercase())).unwrap_or(&name).trim_start();
     models.iter().copied().find(|m| m.to_lowercase() == name)
 }

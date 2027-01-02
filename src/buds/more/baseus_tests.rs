@@ -139,3 +139,17 @@ fn stands_everything() {
         trial(&|| talk(name), &messages, &want, allowed);
     }
 }
+
+#[test]
+fn what_is_unknown_is_cleared() {
+    let mut t = talk("Baseus Bass BP1 Pro");
+    let mut s = play(&mut *t, &PRO);
+    t.read(&hex("AA 33 07 65 AA 23 09 AA 25 09 AA 27 C8 00"), &mut s);
+    assert_eq!((now(&s, What::Noise), now(&s, What::LowDelay), now(&s, What::InEar), s.case), (None, None, None, None));
+    let mut t = talk("Baseus Bass BP1 Ultra");
+    for m in ["33 01 66 01 05", "53 01 02", "33 09 66 01 05", "53 01 07"] {
+        t.read(&ultra(m), &mut s);
+    }
+    assert_eq!((now(&s, What::Noise), now(&s, What::Bass)), (None, None));
+    assert!(find("BaseusBass BP1 Pro", &[]).is_none());
+}

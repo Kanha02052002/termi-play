@@ -18,7 +18,9 @@ pub fn find(name: &str, _services: &[u128]) -> Option<Box<dyn Talk>> {
     let name = name.trim();
     let low = name.to_lowercase();
     // The Capsule3 Pro are made by QCY and speak its language.
-    if !["soundpeats", "truefree"].iter().any(|b| low.starts_with(b)) || low.replace(' ', "").ends_with("capsule3pro") {
+    // "TrueFree2" and "TRUEFREE+" are names too.
+    let brand = low.split_whitespace().next().unwrap_or_default().trim_end_matches(|c: char| c == '+' || c.is_ascii_digit());
+    if !["soundpeats", "truefree"].contains(&brand) || low.replace(' ', "").ends_with("capsule3pro") {
         return None;
     }
     Some(Box::new(Gaia::new(name.to_string(), [0x0306, 0x0307, 0x0323], false, ROWS.to_vec())))

@@ -130,3 +130,32 @@ fn stands_everything() {
     talk().read(&recorded().concat(), &mut want);
     trial(&talk, &recorded(), &want, &allowed);
 }
+
+#[test]
+fn unknown_is_cleared_and_modes_are_right() {
+    let (mut t, mut s) = (talk(), State::default());
+    t.read(&recorded().concat(), &mut s);
+    for (value, word) in [(1u8, "Off"), (2, "Noise cancelling"), (3, "Transparency")] {
+        t.read(&answer(7, 21, CHANGES, &format!("22 02 68 {value:02x}")), &mut s);
+        assert_eq!(now(&s, What::Noise), Some(word));
+        let sent = unwrap(&choose(&mut *t, &s, What::Noise, word)[0]).expect("whole");
+        assert!(sent.ends_with(&[0x22, 2, 0x68, value]));
+    }
+    for m in ["22 02 68 09", "22 02 10 07", "22 03 58 81 02"] {
+        t.read(&answer(7, 21, CHANGES, m), &mut s);
+    }
+    assert_eq!((now(&s, What::Noise), now(&s, What::InEar), now(&s, What::TwoDevices)), (None, None, None));
+    t.read(&answer(7, 21, LIVE, "32 06 12 04 08 5f 10 01"), &mut s);
+    assert_eq!((s.left, s.right, s.case), (full(95), None, None));
+    assert!(find("Pixel Buds Project", &[]).is_none() && find("Pixel Buds 2ab", &[]).is_none());
+}
+
+#[test]
+fn a_wrong_checksum_is_nothing() {
+    let mut bytes = recorded()[0].clone();
+    for bit in 0..bytes.len() * 8 {
+        bytes[bit / 8] ^= 1 << (bit % 8);
+        assert!(talk().read(&bytes, &mut State::default()).is_empty(), "bit {bit}");
+        bytes[bit / 8] ^= 1 << (bit % 8);
+    }
+}

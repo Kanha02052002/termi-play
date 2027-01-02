@@ -18,7 +18,6 @@ const BATTERY: u8 = 0x2f;
 // JieLi's own commands, and the three things asked with the second one.
 const SET: u8 = 0xc0;
 const GET: u8 = 0xc1;
-const CHANGED: u8 = 0xc4;
 const ITEMS: u8 = 0xff;
 const WANTED: [u8; 4] = [0, 0, 1, 0x21];
 
@@ -54,6 +53,11 @@ struct Qcy {
     wear: Option<Vec<u8>>,
     /// Game mode came in JieLi's own way, so it is set that way too.
     work: bool,
+}
+
+/// Some models say 0 when it is off.
+fn off(value: u8) -> u8 {
+    if value == 0 { 2 } else { value }
 }
 
 fn cut_own(b: &[u8]) -> Cut {
@@ -93,12 +97,12 @@ impl Qcy {
     }
 
     fn battery(&self, value: &[u8], state: &mut State) {
-        let &[left, right, case] = value else { return };
+        let part = |n: usize| value.get(n).and_then(|b| charge(*b));
         state.model = Some(format!("QCY {}", self.model));
         if self.one {
-            state.whole = charge(left);
+            state.whole = part(0);
         } else {
-            (state.left, state.right, state.case) = (charge(left), charge(right), charge(case));
+            (state.left, state.right, state.case) = (part(0), part(1), part(2));
         }
     }
 
@@ -108,11 +112,11 @@ impl Qcy {
             items = next;
             match (*number, value) {
                 (BATTERY, _) => self.battery(value, state),
-                (GAME, [on]) if !self.work => said(state, What::LowDelay, ON, 2, if *on == 1 { 1 } else { 2 }),
-                (IN_EAR, [on]) if self.wear.is_none() => said(state, What::InEar, ON, 2, if *on == 1 { 1 } else { 2 }),
+                (GAME, [on]) if !self.work => said(state, What::LowDelay, ON, 2, off(*on)),
+                (IN_EAR, [on]) if self.wear.is_none() => said(state, What::InEar, ON, 2, off(*on)),
                 (WEAR, [on, _, _] | [on, _, _, _]) => {
                     self.wear = Some(value.to_vec());
-                    said(state, What::InEar, ON, 2, if *on == 1 { 1 } else { 2 });
+                    said(state, What::InEar, ON, 2, off(*on));
                 }
                 (NOISE, [mode, scene, _]) if self.modes > 0 => {
                     said(state, What::Noise, &MODES[..self.modes], self.modes, *mode);
@@ -133,11 +137,11 @@ impl Qcy {
             rest = next;
             match (*number, value) {
                 (0, _) => self.battery(value, state),
-                (5, [mode @ (1 | 2)]) => {
+                (5, [mode]) => {
                     self.work = true;
                     said(state, What::LowDelay, WORK, 2, *mode);
                 }
-                (8, [on @ (1 | 2)]) => said(state, What::InEar, ON, 2, *on),
+                (8, [on]) => said(state, What::InEar, ON, 2, *on),
                 _ => {}
             }
         }
@@ -178,9 +182,6 @@ impl Talk for Qcy {
                     }
                     if flags & 0x40 != 0 && out.len() < 16 {
                         out.push(vec![0xfe, 0xdc, 0xba, 0, command, 0, 2, 0, *count, 0xef]);
-                    }
-                    if command == CHANGED && out.len() < 16 {
-                        out.extend(self.ask());
                     }
                 }
                 [0, _, value @ ..] if flags & 0x80 == 0 => match command {

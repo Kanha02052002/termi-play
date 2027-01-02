@@ -189,11 +189,13 @@ impl Pixel {
     }
 
     fn setting(&self, value: &[u8], state: &mut State) {
+        // What is no number of ours becomes one that no table has.
+        let small = |v: u32| u8::try_from(v).unwrap_or(u8::MAX);
         for (number, value) in Fields(value) {
             match (number, value) {
-                (NOISE, Value::Number(mode @ 1..=4)) => said(state, What::Noise, MODES, if self.model.ends_with("Pro 2") { 4 } else { 3 }, mode as u8),
-                (IN_EAR, Value::Number(on @ (0 | 1))) => said(state, What::InEar, ON_OFF, 2, on as u8),
-                (TWO, Value::Number(on @ (0 | 1))) => said(state, What::TwoDevices, ON_OFF, 2, on as u8),
+                (NOISE, Value::Number(mode)) => said(state, What::Noise, MODES, if self.model.ends_with("Pro 2") { 4 } else { 3 }, small(mode)),
+                (IN_EAR, Value::Number(on)) => said(state, What::InEar, ON_OFF, 2, small(on)),
+                (TWO, Value::Number(on)) => said(state, What::TwoDevices, ON_OFF, 2, small(on)),
                 (TONE, Value::Bytes(curve)) => {
                     let heard: [f32; 5] = std::array::from_fn(|n| plain(curve, n as u32 + 1).map_or(0.0, f32::from_bits));
                     let now = TONES.iter().position(|(_, t)| t.iter().zip(heard).all(|(a, b)| (a - b).abs() < 0.05));
@@ -294,10 +296,11 @@ impl Talk for Pixel {
 
 pub fn find(name: &str, services: &[u128]) -> Option<Box<dyn Talk>> {
     // People put their own name in front of it.
-    let low = name.to_lowercase();
-    let model = ["Pixel Buds Pro 2", "Pixel Buds Pro", "Pixel Buds 2a"].into_iter().find(|m| low.contains(&m.to_lowercase()));
+    let low = format!(" {} ", name.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" "));
+    let has = |words: &str| low.contains(&format!(" {} ", words.to_lowercase()));
+    let model = ["Pixel Buds Pro 2", "Pixel Buds Pro", "Pixel Buds 2a"].into_iter().find(|m| has(m));
     // The older ones speak another language, and have the same name. These here are known by their service.
-    let model = model.or_else(|| (low.contains("pixel buds") && services.iter().any(|s| matches!(*s, MAESTRO | MAESTRO_TURNED))).then_some("Pixel Buds"))?;
+    let model = model.or_else(|| (has("Pixel Buds") && services.iter().any(|s| matches!(*s, MAESTRO | MAESTRO_TURNED))).then_some("Pixel Buds"))?;
     Some(Box::new(Pixel { model, pieces: Pieces::default(), way: None, second: None }))
 }
 

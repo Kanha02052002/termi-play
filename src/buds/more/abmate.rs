@@ -65,10 +65,10 @@ impl Abmate {
             let Some((value, next)) = rest.split_at_checked(*length as usize) else { return };
             tags = next;
             match *value {
-                [left, right, ..] if *tag == BATTERY => {
-                    state.left = charge(left);
-                    state.right = charge(right);
-                    state.case = value.get(2).and_then(|c| charge(*c));
+                _ if *tag == BATTERY => {
+                    // One alone doesn't say which it is.
+                    let part = |n: usize| if value.len() < 2 { None } else { value.get(n).and_then(|c| charge(*c)) };
+                    (state.left, state.right, state.case) = (part(0), part(1), part(2));
                     state.model = Some(self.model.clone());
                 }
                 [one] => {
@@ -152,7 +152,7 @@ pub fn find(name: &str, _services: &[u128]) -> Option<Box<dyn Talk>> {
     let low = name.trim().to_lowercase();
     let mut words = low.split_whitespace();
     let brand = matches!(words.next(), Some("goboult" | "boult"));
-    let earphones = words.any(|w| matches!(w, "buds" | "audio" | "anc") || w.starts_with("z40") || w.starts_with("z60") || w.starts_with("z20"));
+    let earphones = words.any(|w| matches!(w, "buds" | "audio" | "anc" | "z20" | "z40" | "z60"));
     if brand && earphones { new(name.trim().to_string(), GOBOULT_ROWS, false) } else { None }
 }
 

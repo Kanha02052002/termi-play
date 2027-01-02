@@ -2,7 +2,7 @@
 //! A question `03 xx` is answered by `83 xx`, 00 and the value; other earphones than these may mean something else by a number,
 //! so each brand has its own table. What a model doesn't have, it doesn't answer, and then it isn't shown.
 use super::super::{State, Talk, What};
-use super::{Cut, ON_OFF, Pieces, SERIAL, charge, known, percent, said, show, wanted};
+use super::{Cut, ON_OFF, Pieces, SERIAL, charge, hide, known, percent, said, show, wanted};
 
 #[derive(Clone, Copy)]
 pub struct Row {
@@ -56,16 +56,23 @@ impl Gaia {
     }
 
     fn hear(&self, command: u16, value: &[u8], state: &mut State) {
+        let battery = self.batteries.iter().position(|b| *b == command);
         // The first byte is 00 when it went well.
-        let [0, value @ ..] = value else { return };
-        if let Some(part) = self.batteries.iter().position(|b| *b == command) {
+        let value = match value {
+            [0, value @ ..] => value,
+            [_, ..] if battery.is_some() => &[0],
+            _ => return,
+        };
+        if let Some(part) = battery {
             let [b] = *value else { return };
             let now = if self.charging { charge(b) } else { percent(b, false) };
             *[&mut state.left, &mut state.right, &mut state.case][part] = now;
         } else if let Some(row) = self.rows.iter().find(|r| r.get == command) {
             if row.list {
                 let named: Vec<(&'static str, u8)> = value.chunks_exact(2).filter_map(|p| Some((row.table.iter().find(|(_, code)| *code == p[0])?.0, p[1]))).collect();
-                if !named.is_empty() {
+                if named.is_empty() {
+                    hide(state, row.what);
+                } else {
                     show(state, row.what, named.iter().map(|n| n.0).collect(), named.iter().position(|n| n.1 == 1));
                 }
             } else if let [b] = *value {

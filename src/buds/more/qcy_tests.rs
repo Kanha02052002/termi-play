@@ -122,3 +122,29 @@ fn stands_everything() {
         trial(&|| talk(name), &messages, &want, &allowed);
     }
 }
+
+#[test]
+fn what_is_left_out_or_unknown_is_cleared() {
+    let mut t = talk("QCY MeloBuds N70");
+    let (mut s, _) = play(&mut *t, &N70);
+    t.read(&hex("ff051703030104"), &mut s);
+    assert_eq!(now(&s, What::Noise), Some("Transparency"));
+    t.read(&hex("ff051703090302"), &mut s);
+    assert_eq!(now(&s, What::Noise), None);
+    t.read(&hex("ff03090107ff052c03070101ff042f025f5f"), &mut s);
+    assert_eq!((now(&s, What::LowDelay), now(&s, What::InEar)), (None, None));
+    assert_eq!((s.left, s.right, s.case), (full(95), full(95), None));
+}
+
+#[test]
+fn nobody_makes_them_ask_endlessly() {
+    let mut t = talk("QCY MeloBuds N65");
+    let sent = t.read(&hex(&"FE DC BA 80 C4 00 02 33 01 EF".repeat(50)), &mut State::default());
+    assert!(sent.is_empty());
+    let sent = t.read(&hex("FE DC BA C0 C4 00 02 33 01 EF"), &mut State::default());
+    assert_eq!(sent, [hex("FE DC BA 00 C4 00 02 00 33 EF")]);
+    let (mut t, mut s) = (talk("QCY T13 ANC2"), State::default());
+    t.read(&hex(T13), &mut s);
+    t.read(&hex("FE DC BA 00 C1 00 08 00 01 02 05 09 02 08 09 EF"), &mut s);
+    assert_eq!((now(&s, What::LowDelay), now(&s, What::InEar)), (None, None));
+}

@@ -78,3 +78,21 @@ fn stands_everything() {
     talk().read(&recorded().concat(), &mut want);
     trial(&talk, &recorded(), &want, &allowed);
 }
+
+#[test]
+fn an_unknown_answer_clears_the_old_one() {
+    let (mut t, mut s) = (talk(), State::default());
+    t.read(&recorded().concat(), &mut s);
+    // Levels without a name, and a battery that the earphones refuse to tell.
+    for m in ["FF 03 00 03 00 0A 83 24 00 77 01", "FF 03 00 02 00 0A 83 0E 00 09", "FF 03 00 01 00 0A 83 23 01"] {
+        t.read(&hex(m), &mut s);
+    }
+    assert_eq!((now(&s, What::Strength), now(&s, What::LowDelay), s.case), (None, None, None));
+    assert_eq!(s.left, full(100));
+}
+
+#[test]
+fn only_whole_words() {
+    assert!(find("TrueFree2", &[]).is_some() && find("TRUEFREE+", &[]).is_some());
+    assert!(find("Truefreedom", &[]).is_none() && find("Soundpeatsy Air", &[]).is_none());
+}

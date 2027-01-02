@@ -108,16 +108,23 @@ impl Baseus {
                 state.model = Some(format!("Baseus {}", self.model));
                 (state.left, state.right) = (percent(left, false), percent(right, false));
             }
-            (CASE, &[left, charging @ (0 | 1)]) => state.case = percent(left, charging == 1),
-            (GAME, &[on @ (0 | 1)]) => said(state, What::LowDelay, ON_OFF, 2, on),
-            (IN_EAR, &[on @ (0 | 1)]) if self.kind == Kind::Pro => said(state, What::InEar, ON_OFF, 2, on),
-            (BASS, &[on @ (0 | 1)]) if self.kind == Kind::Open => said(state, What::Bass, ON_OFF, 2, on),
-            (BASS, &[on @ (0 | 1), level @ 1..=3]) if ultra => {
-                self.bass = level;
-                said(state, What::Bass, ULTRA_BASS, 4, on * level);
+            (CASE, &[left, charging]) => state.case = percent(left, charging == 1),
+            (GAME, &[on]) => said(state, What::LowDelay, ON_OFF, 2, on),
+            (IN_EAR, &[on]) if self.kind == Kind::Pro => said(state, What::InEar, ON_OFF, 2, on),
+            (BASS, &[on]) if self.kind == Kind::Open => said(state, What::Bass, ON_OFF, 2, on),
+            (BASS, &[on, level]) if ultra => {
+                if matches!(level, 1..=3) {
+                    self.bass = level;
+                }
+                let now = match (on, level) {
+                    (0, _) => 0,
+                    (1, 1..=3) => level,
+                    _ => 0xff,
+                };
+                said(state, What::Bass, ULTRA_BASS, 4, now);
             }
             (TONE, &[tone, ..]) if ultra => said(state, What::Tone, TONES, 4, tone),
-            (NOISE, &[mode @ 0..=2, strength, ref rest @ ..]) if self.kind != Kind::Open => {
+            (NOISE, &[mode, strength, ref rest @ ..]) if self.kind != Kind::Open => {
                 said(state, What::Noise, MODES, 3, mode);
                 let table = if ultra { ULTRA_STRENGTH } else { PRO_STRENGTH };
                 if mode == 1 {
@@ -128,11 +135,13 @@ impl Baseus {
                 if ultra && table.iter().any(|t| t.1 == strength) {
                     self.strength = strength;
                 }
-                match rest.first() {
-                    Some(ambient @ (1 | 2)) if ultra => {
-                        self.ambient = *ambient;
+                match *rest {
+                    [ambient, ..] if ultra => {
+                        if matches!(ambient, 1 | 2) {
+                            self.ambient = ambient;
+                        }
                         if mode == 2 {
-                            said(state, What::Ambient, AMBIENT, 2, *ambient);
+                            said(state, What::Ambient, AMBIENT, 2, ambient);
                         } else {
                             hide(state, What::Ambient);
                         }
