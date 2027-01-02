@@ -59,6 +59,20 @@ fn unknown_and_impossible_batteries_are_absent() {
 }
 
 #[test]
+fn a_battery_goes_when_it_is_no_longer_told() {
+    for (m, whole) in [("03 03 00 02 10 11", None), ("03 03 00 00", None), ("03 03 01 00", None), ("03 03 00 01 32", charge(50, false))] {
+        let (mut t, mut s) = (talk(), State::default());
+        t.read(&hex("03 03 00 03 57 41 64"), &mut s);
+        t.read(&hex(m), &mut s);
+        assert_eq!((s.left, s.right, s.case, s.whole), (None, None, None, whole), "{m}");
+        if m != "03 03 01 00" {
+            t.read(&hex("03 06 00 01 03"), &mut s);
+            assert_eq!((s.left, s.right, s.case, s.whole), (None, None, None, whole), "{m}");
+        }
+    }
+}
+
+#[test]
 fn what_is_recorded_at_the_start_of_a_connection() {
     // Model, battery (all unknown) and address of Bose headphones: nothing to show, nothing to answer.
     assert_eq!(heard("03 01 00 03 0f bf e4 03 03 00 03 ff ff ff 03 02 00 06 67 cc e3 d4 05 95"), State::default());

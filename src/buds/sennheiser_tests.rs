@@ -24,13 +24,13 @@ struct Pair {
     talk: Box<dyn Talk>,
     state: State,
     id: &'static str,
-    answers: Vec<(&'static str, &'static str)>,
+    answers: Vec<(String, String)>,
     sent: Vec<Vec<u8>>,
 }
 
 impl Pair {
     fn new(id: &'static str, answers: &[(&'static str, &'static str)]) -> Pair {
-        let mut p = Pair { talk: find("MOMENTUM 4", &[GAIA]).unwrap(), state: State::default(), id, answers: answers.to_vec(), sent: Vec::new() };
+        let mut p = Pair { talk: find("MOMENTUM 4", &[GAIA]).unwrap(), state: State::default(), id, answers: answers.iter().map(|(q, a)| (q.to_string(), a.to_string())).collect(), sent: Vec::new() };
         let first = p.talk.hello();
         p.run(first);
         p
@@ -54,15 +54,28 @@ impl Pair {
     fn control(&self, what: What) -> Option<(Vec<&'static str>, Option<usize>)> {
         self.state.controls.iter().find(|c| c.what == what).map(|c| (c.choices.clone(), c.now))
     }
+    /// News, which they also answer with from now on.
     fn hear(&mut self, s: &str) {
         assert!(self.talk.read(&full(s), &mut self.state).is_empty());
+        let b = hex(s);
+        let id = u16::from_be_bytes([b[0], b[1]]) & !0x180;
+        let [x, y] = (id + 0x100).to_be_bytes();
+        let answer = format!("{x:02x} {y:02x}{}", b[2..].iter().map(|b| format!(" {b:02x}")).collect::<String>());
+        let key = if id == 0x1002 { "10 03 00".to_string() } else { format!("{:02x} {:02x}", id >> 8, id & 255) };
+        let answer = if id == 0x1002 { answer.replacen("11 02", "11 03", 1) } else { answer };
+        self.answers.retain(|(k, _)| *k != key);
+        self.answers.push((key, answer));
     }
-    /// Everything that is sent for this switch, each step after the last was confirmed.
+    /// The steps of this switch, each after the last was confirmed. Then the values are asked again.
     fn set(&mut self, what: What, n: usize) -> Vec<Vec<u8>> {
         self.sent.clear();
         let first = self.talk.set(what, n, &self.state);
         self.run(first);
-        std::mem::take(&mut self.sent)
+        let all = std::mem::take(&mut self.sent);
+        let steps = all.iter().take_while(|m| SETS.contains(&u16::from_be_bytes([m[6], m[7]]))).count();
+        assert!(all.is_empty() || steps < all.len(), "nothing was read back");
+        self.sent = all[steps..].to_vec();
+        all[..steps].to_vec()
     }
 }
 
@@ -111,7 +124,25 @@ fn batteries() {
     p.hear("06 83 50 00 ff");
     assert_eq!((p.state.left, p.state.right, p.state.case), (charge(80, false), None, None));
     p.hear("06 83 50 41");
-    assert_eq!(p.state.right, None);
+    assert_eq!((p.state.left, p.state.right, p.state.case), (charge(80, false), charge(65, false), None));
+    // One state for each earphone. Nothing is told of the case.
+    p.hear("06 82 00 01");
+    p.hear("06 83 50 41 28");
+    assert_eq!((p.state.left, p.state.right, p.state.case), (charge(80, false), charge(65, true), charge(40, false)));
+    p.hear("06 82 01 02");
+    assert_eq!((p.state.left, p.state.right), (charge(80, true), charge(65, false)));
+    // Of headphones the second state means nothing.
+    let mut p = Pair::new("M5AEBT", M5);
+    p.hear("06 82 00 01");
+    assert_eq!(p.state.whole, charge(100, false));
+    // What is no longer told goes.
+    for (m, whole) in [("07 83 01", None), ("07 03", None), ("07 03 01 02 03 04", None), ("07 03 32", charge(50, false))] {
+        let mut p = Pair::new("MTW4", TW4);
+        p.talk.read(&full(m), &mut p.state);
+        assert_eq!((p.state.left, p.state.right, p.state.case, p.state.whole), (None, None, None, whole), "{m}");
+        p.talk.read(&full("06 82 01 01"), &mut p.state);
+        assert_eq!(p.state.left, None, "{m}");
+    }
 }
 
 /// Put together from the layout: none of the recordings has a checksum or a long length.
@@ -225,13 +256,17 @@ fn momentum_5_as_its_app_does_it() {
 fn accentum_and_earphones() {
     let mut p = Pair::new("ACAEBT Black", &[("06 03", "07 03 2a"), ("1a 05", "1b 05 01"), ("18 05", "19 05 00")]);
     assert_eq!((p.state.whole, p.state.model.as_deref()), (charge(42, false), Some("Sennheiser ACCENTUM")));
-    assert_eq!(p.control(What::Noise), Some((vec!["Noise cancelling", "Transparency", "Off"], Some(0))));
+    assert_eq!(p.control(What::Noise), Some((vec!["Noise cancelling", "Transparency"], Some(0))));
     assert_eq!(p.set(What::Noise, 1), [full("18 04 01")]);
     p.hear("18 85 01");
     assert_eq!(p.control(What::Noise).unwrap().1, Some(1));
+    assert_eq!(p.set(What::Noise, 0), [full("18 04 00")]);
+    assert!(p.set(What::Noise, 2).is_empty());
+    let mut p = Pair::new("MTW4 Black", TW4);
+    assert_eq!(p.control(What::Noise), Some((vec!["Noise cancelling", "Transparency", "Off"], Some(0))));
+    assert_eq!(p.set(What::Noise, 1), [full("18 04 01")]);
     assert_eq!(p.set(What::Noise, 0), [full("18 04 00"), full("1a 04 01")]);
     assert_eq!(p.set(What::Noise, 2), [full("18 04 00"), full("1a 04 00")]);
-    assert_eq!(Pair::new("MTW4 Black", TW4).control(What::Noise).unwrap().0.len(), 3);
     // ACCENTUM Plus can't be without noise control.
     let p = Pair::new("ACPAEBT", M4);
     assert_eq!(p.control(What::Noise).unwrap().0, ["Adaptive", "By hand"]);
@@ -250,8 +285,64 @@ fn a_refused_step_ends_the_switch() {
     let mut p = Pair::new("M5AEBT", M5);
     let before = p.state.clone();
     assert_eq!(p.talk.set(What::Noise, 0, &p.state), [full("1a 04 01")]);
-    assert!(p.talk.read(&full("1b 84 05"), &mut p.state).is_empty());
+    assert_eq!(p.talk.read(&full("1b 84 05"), &mut p.state), [full("1a 05")]);
     assert_eq!(p.state, before);
+}
+
+#[test]
+fn all_noise_values_are_read_again_after_a_switch() {
+    let noise = ["1a 05", "1a 01", "1a 03", "18 05"].map(full);
+    let mut p = Pair::new("M4AEBT", M4);
+    p.set(What::Noise, 0);
+    assert_eq!(p.sent, noise);
+    // The second step is refused: the first one counts all the same.
+    let mut p = Pair::new("MTW4", TW4);
+    p.hear("18 85 01");
+    p.sent.clear();
+    assert_eq!(p.talk.set(What::Noise, 2, &p.state), [full("18 04 00")]);
+    assert_eq!(p.talk.read(&full("19 04"), &mut p.state), [full("1a 04 00")]);
+    let next = p.talk.read(&full("1b 84 05"), &mut p.state);
+    p.answers.retain(|a| a.0 != "18 05");
+    p.answers.push(("18 05".into(), "19 05 00".into()));
+    p.run(next);
+    assert_eq!(p.sent, [full("1a 05"), full("18 05")]);
+    assert_eq!(p.control(What::Noise).unwrap().1, Some(0));
+}
+
+#[test]
+fn what_is_refused_or_not_understood_is_not_known_any_more() {
+    for (what, m) in [
+        (What::Noise, "1b 85 01"), (What::Noise, "1b 05 09"), (What::Noise, "1b 81 01"), (What::Noise, "1b 01 01 01 03"), (What::Ambient, "1b 83 01"), (What::Ambient, "1b 03 14 01"),
+        (What::Ambient, "1b 03 65"), (What::Bass, "11 89 01"), (What::Bass, "11 80 01"), (What::InEar, "09 8d 01"), (What::InEar, "05 81 01"), (What::Tone, "11 83 01"), (What::Tone, "11 03 00"), (What::Tone, "09 84 01"),
+    ] {
+        let mut p = Pair::new("M4AEBT", M4);
+        p.hear("18 85 00");
+        assert!(p.control(what).is_some());
+        p.talk.read(&full(m), &mut p.state);
+        assert_eq!(p.control(what), None, "{m}");
+    }
+    let mut p = Pair::new("M4AEBT", M4);
+    p.talk.read(&full("05 82 01"), &mut p.state);
+    assert_eq!(p.state.worn, None);
+}
+
+#[test]
+fn bass_and_curve_are_asked_once_in_a_round() {
+    let mut p = Pair::new("M4AEBT", M4);
+    for _ in 0..2 {
+        let mut out = p.talk.ask();
+        let mut sent = Vec::new();
+        for _ in 0..500 {
+            let Some(q) = out.pop() else { break };
+            out = p.talk.read(&full("11 00 05 c4 3c 00 00"), &mut p.state);
+            out.extend(p.talk.read(&full(&format!("{:02x} {:02x} 00", q[6] + 1, q[7])), &mut p.state));
+            sent.push(q);
+        }
+        assert!(sent.len() < 20, "{}", sent.len());
+        for q in ["10 09", "10 03 00"] {
+            assert_eq!(sent.iter().filter(|m| **m == full(q)).count(), 1);
+        }
+    }
 }
 
 #[test]

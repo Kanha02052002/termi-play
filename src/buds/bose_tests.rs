@@ -11,12 +11,17 @@ fn hex(s: &str) -> Vec<u8> {
 fn charge(percent: u8) -> Option<Charge> {
     Some(Charge { percent, charging: false })
 }
-/// A mode as it comes: number, its word, and the rest as recorded from QuietComfort Headphones ("Music", 47 bytes).
-fn mode(n: u8, word: u8) -> Vec<u8> {
-    let mut m = vec![31, 6, 3, 47, n, 0, word, 1, 1, 0];
+/// A mode as it comes: number, its word, whether the user made it, whether there is one, and the rest as recorded from
+/// QuietComfort Headphones ("Music", 47 bytes).
+fn mode_of(n: u8, word: u8, user: u8, there: u8) -> Vec<u8> {
+    let mut m = vec![31, 6, 3, 47, n, 0, word, user, there, 0];
     m.resize(4 + 41, 0);
     m.extend([9, 5, 0, 0, 0, 0]);
     m
+}
+
+fn mode(n: u8, word: u8) -> Vec<u8> {
+    mode_of(n, word, (n > 3) as u8, (word > 0) as u8)
 }
 
 /// Headphones that answer the given questions, and refuse the others with "not there".
@@ -49,6 +54,9 @@ impl Pair {
     }
     fn set(&mut self, what: What, n: usize) -> Vec<Vec<u8>> {
         self.talk.set(what, n, &self.state)
+    }
+    fn read(&mut self, s: &str) -> Vec<Vec<u8>> {
+        self.talk.read(&hex(s), &mut self.state)
     }
 }
 
@@ -151,12 +159,88 @@ fn modes_and_switches_of_a_new_model() {
 }
 
 #[test]
-fn a_refusal_changes_nothing() {
+fn a_refused_switch_changes_nothing_and_is_read_back() {
+    for (what, n, refusal, question) in [
+        (What::Strength, 8, "1f 0a 04 01 05", "1f 0a 01 00"),
+        (What::Bass, 0, "01 07 04 01 06", "01 07 01 00"),
+        (What::InEar, 0, "01 18 04 01 06", "01 18 01 00"),
+        (What::TwoDevices, 0, "01 0a 04 01 06", "01 0a 01 00"),
+        (What::Noise, 1, "1f 03 04 01 08", "1f 03 01 00"),
+    ] {
+        let mut p = ultra2();
+        let before = p.state.clone();
+        assert_eq!(p.set(what, n).len(), 1);
+        assert_eq!(p.read(refusal), [hex(question)]);
+        assert_eq!(p.state, before);
+        assert!(!p.set(What::Strength, 8).is_empty(), "still the same mode");
+    }
+}
+
+#[test]
+fn a_switch_is_read_back() {
     let mut p = ultra2();
-    let before = p.state.clone();
-    p.set(What::Strength, 8);
-    p.talk.read(&hex("1f 0a 04 01 05 01 07 04 01 06 1f 03 04 01 08"), &mut p.state);
-    assert_eq!(p.state, before);
+    p.set(What::Bass, 0);
+    assert_eq!(p.read("01 07 03 0c f6 0a f6 00 f6 0a fe 01 f6 0a fa 02"), [hex("01 07 01 00")]);
+    // QuietComfort Headphones only say that they are at it.
+    let mut p = ultra2();
+    assert_eq!(p.set(What::Noise, 1), [hex("1f 03 05 02 01 00")]);
+    assert!(p.set(What::Strength, 3).is_empty(), "that would write the sound of the mode before");
+    assert_eq!(p.read("1f 03 07 00"), [hex("1f 03 01 00")]);
+    assert_eq!(p.read("1f 03 03 01 01"), [hex("1f 0a 01 00")]);
+    assert_eq!(p.control(What::Noise).unwrap().1, Some(1));
+    p.read("1f 0a 03 05 0a 00 00 00 01");
+    assert_eq!(p.control(What::Strength).unwrap().1, Some(0));
+}
+
+#[test]
+fn what_is_refused_or_not_understood_is_not_known_any_more() {
+    for (what, m) in [
+        (What::Strength, "1f 0a 04 01 04"), (What::Strength, "1f 0a 03 02 03 00"), (What::Bass, "01 07 04 01 04"), (What::Bass, "01 07 03 03 f6 0a 00"),
+        (What::InEar, "01 18 04 01 04"), (What::InEar, "01 18 03 01 07"), (What::TwoDevices, "01 0a 04 01 04"), (What::TwoDevices, "01 0a 03 00"),
+    ] {
+        let mut p = ultra2();
+        assert!(p.control(what).is_some());
+        p.read(m);
+        assert_eq!(p.control(what), None, "{m}");
+    }
+    for m in ["1f 03 04 01 04", "1f 03 03 00"] {
+        let mut p = ultra2();
+        p.read(m);
+        assert_eq!((p.control(What::Noise).unwrap().1, p.control(What::Strength)), (None, None));
+    }
+    for m in ["01 05 04 01 04", "01 05 03 03 0b 28 01"] {
+        let mut p = Pair::new(NC700);
+        p.read(m);
+        assert_eq!((p.control(What::Noise), p.control(What::Strength)), (None, None));
+    }
+    let mut p = Pair::new(QC35);
+    p.read("01 06 04 01 04");
+    assert_eq!(p.control(What::Noise), None);
+}
+
+#[test]
+fn a_battery_goes_when_it_is_no_longer_told() {
+    let three = "02 02 03 0c 3d ff ff 01 3b ff ff 02 64 ff ff 03";
+    for (m, want) in [("02 02 03 04 3c ff ff 01", (None, charge(60), None, None)), ("02 02 03 01 32", (None, None, None, charge(50))), ("02 02 04 01 04", (None, None, None, None)), ("02 02 03 03 32 32 32", (None, None, None, None))] {
+        let (mut t, mut s) = (find("Bose QC Earbuds", &[]).unwrap(), State::default());
+        t.read(&hex(three), &mut s);
+        t.read(&hex(m), &mut s);
+        assert_eq!((s.left, s.right, s.case, s.whole), want, "{m}");
+    }
+}
+
+#[test]
+fn modes_the_user_made() {
+    let mut p = Pair::new(ULTRA2);
+    let all = [mode_of(0, 1, 0, 0), mode_of(4, 10, 1, 1), mode_of(5, 10, 1, 1), mode_of(6, 0, 1, 1), mode_of(7, 0, 1, 0), mode_of(8, 0, 1, 1)].concat();
+    p.talk.read(&all, &mut p.state);
+    assert_eq!(p.control(What::Noise).unwrap().0, ["Quiet", "Home", "Home 2", "Own mode", "Own mode 2"]);
+    assert_eq!(p.set(What::Noise, 2), [hex("1f 03 05 02 05 00")]);
+    // Nobody has looked what happens to a stored mode when its strength is changed.
+    p.read("1f 03 06 01 05");
+    p.read("1f 0a 03 05 05 00 02 00 01");
+    assert_eq!(p.control(What::Strength), None);
+    assert!(p.set(What::Strength, 3).is_empty());
 }
 
 #[test]
@@ -177,13 +261,23 @@ fn noise_cancelling_headphones_700() {
     assert_eq!(p.control(What::Strength).unwrap().1, Some(10));
     assert_eq!(p.control(What::TwoDevices), None, "it can't be turned off there");
     assert!(p.set(What::TwoDevices, 0).is_empty());
-    assert_eq!(p.set(What::Strength, 7), [hex("01 05 02 02 03 01")]);
-    assert_eq!(p.set(What::Noise, 1), [hex("01 05 02 02 00 00")]);
+    // It doesn't answer a write, so it is asked at once.
+    assert_eq!(p.set(What::Strength, 7), [hex("01 05 02 02 03 01"), hex("01 05 01 00")]);
+    assert_eq!(p.set(What::Noise, 1), [hex("01 05 02 02 00 00"), hex("01 05 01 00")]);
+    assert_eq!(p.set(What::Bass, 0), [hex("01 07 02 02 f6 00"), hex("01 07 01 00")]);
     p.talk.read(&hex("01 05 03 03 0b 00 00"), &mut p.state);
     assert_eq!((p.control(What::Noise).unwrap().1, p.control(What::Strength)), (Some(1), None));
     assert!(p.set(What::Strength, 7).is_empty());
     p.talk.read(&hex("01 05 03 03 0b 04 00"), &mut p.state);
-    assert_eq!(p.set(What::Noise, 0), [hex("01 05 02 02 04 01")]);
+    // Recorded by bosectl: the first one turns it on with a stored strength, the second one brings back the user's.
+    assert_eq!(p.set(What::Noise, 0), [hex("01 05 02 02 04 01"), hex("01 05 02 02 04 01"), hex("01 05 01 00")]);
+    // Should it refuse, that is the write's, and the question still waits.
+    let before = p.state.clone();
+    assert!(p.read("01 05 04 01 06").is_empty());
+    assert_eq!(p.state, before);
+    p.read("01 05 03 03 0b 04 01");
+    assert_eq!(p.control(What::Strength).unwrap().1, Some(6));
+    assert_eq!(p.set(What::Noise, 0), [hex("01 05 02 02 04 01"), hex("01 05 01 00")], "it is on already");
     // It has no modes, and is never asked for them.
     assert!(p.sent.iter().all(|m| m[0] != 31));
 }

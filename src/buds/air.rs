@@ -1,9 +1,12 @@
 //! Listening by Bluetooth LE for the battery of AirPods and Beats, only while an `Ears` lives.
 //!
-//! Strangers' AirPods say the same things without a name or a lasting address, so only the wanted model counts, and only when it is
-//! near (-70 dBm), heard steadily for some seconds, and clearly (10 dB) nearer than every other one.
-//! Of several that are equally near only what all of them say alike is taken, and if they contradict each other nothing is.
-//! (What no rule can see: a stranger of the same model next to this PC while the own ones are silent.)
+//! Strangers' AirPods say the same things without a name or a lasting address. So one sender is chosen: of the wanted model, near
+//! (-70 dBm), heard steadily for some seconds, and clearly (10 dB) nearer than every other one; it is followed while it is heard,
+//! however near others come. When it went silent, only one that is alone and fits what was known takes its place.
+//!
+//! The limit that remains: AirPods change their address every few minutes, and then nobody can tell two alike pairs apart. A
+//! stranger's pair that is alone, near and fits is taken for the own one; so is the nearest pair at the very start, or after ten
+//! minutes of silence.
 use super::apple::Said;
 use super::{Charge, State};
 use std::time::{Duration, Instant};
@@ -15,8 +18,10 @@ const CLEARLY: i32 = 10 * 16;
 const RECENT: Duration = Duration::from_secs(30);
 const STEADY: Duration = Duration::from_secs(3);
 const TIMES: u32 = 3;
-/// A battery that jumped by more than one step could be another pair: then it has to be steady for this long.
-const JUMPED: Duration = Duration::from_secs(30);
+/// Whether they are worn starts and stops the music: told only of a sender followed for this long ...
+const FOLLOWED: Duration = Duration::from_secs(15);
+/// ... and heard this lately.
+const FRESH: Duration = Duration::from_secs(5);
 /// The last good state is given for this long.
 const KEEP: Duration = Duration::from_secs(600);
 
@@ -32,11 +37,20 @@ struct Seen {
     signal: i32,
 }
 
+/// What was clear last.
+#[derive(Clone, Copy)]
+struct Known {
+    said: Said,
+    at: Instant,
+    /// The sender that is followed, and since when. None when several near ones said the same.
+    who: Option<(u64, Instant)>,
+}
+
 /// Everybody around, in a fixed room.
 struct Crowd {
     product: Option<u16>,
     seen: [Option<Seen>; 16],
-    good: Option<(Said, Instant)>,
+    good: Option<Known>,
 }
 
 impl Crowd {
@@ -45,21 +59,23 @@ impl Crowd {
     }
 
     fn hear(&mut self, from: u64, dbm: i16, said: Said, now: Instant) {
-        // -127: Windows couldn't measure it, so nothing says how near it is.
-        if self.product.is_some_and(|p| p != said.product) || !(-126..=20).contains(&dbm) {
+        if self.product.is_some_and(|p| p != said.product) {
             return;
         }
-        let signal = i32::from(dbm) * 16;
+        // -127: Windows couldn't measure it. A new one then counts as there, but far away.
+        let measured = (-126..=20).contains(&dbm).then_some(i32::from(dbm) * 16);
         for s in &mut self.seen {
             *s = s.filter(|s| now.saturating_duration_since(s.last) <= RECENT);
         }
         if let Some(s) = self.seen.iter_mut().flatten().find(|s| s.from == from) {
-            *s = Seen { said, last: now, times: s.times.saturating_add(1), signal: s.signal + (signal - s.signal) / 4, ..*s };
+            *s = Seen { said, last: now, times: s.times.saturating_add(1), signal: s.signal + (measured.unwrap_or(s.signal) - s.signal) / 4, ..*s };
         } else {
-            let new = Seen { from, said, first: now, last: now, times: 1, signal };
-            // When it is full, the farthest one goes.
-            let Some(place) = self.seen.iter_mut().min_by_key(|s| s.map_or(i32::MIN, |s| s.signal)) else { return };
-            if place.is_none_or(|s| s.signal < signal) {
+            let new = Seen { from, said, first: now, last: now, times: 1, signal: measured.unwrap_or(-127 * 16) };
+            // When it is full, the farthest one goes, but never the one that is followed.
+            let followed = self.good.and_then(|g| g.who).map(|w| w.0);
+            let others = self.seen.iter_mut().filter(|s| s.is_none_or(|s| Some(s.from) != followed));
+            let Some(place) = others.min_by_key(|s| s.map_or(i32::MIN, |s| s.signal)) else { return };
+            if place.is_none_or(|s| s.signal < new.signal) {
                 *place = Some(new);
             }
         }
@@ -69,28 +85,43 @@ impl Crowd {
     }
 
     fn now(&self, now: Instant) -> Option<(State, Instant)> {
-        self.good.filter(|g| now.saturating_duration_since(g.1) < KEEP).map(|g| (g.0.state(), g.1))
+        let g = self.good.filter(|g| now.saturating_duration_since(g.at) < KEEP)?;
+        let sure = g.who.is_some_and(|(_, since)| now.saturating_duration_since(since) >= FOLLOWED) && now.saturating_duration_since(g.at) <= FRESH;
+        Some((Said { worn: g.said.worn.filter(|_| sure), ..g.said }.state(), g.at))
     }
 }
 
-/// Which of the senders are the AirPods in use, and what they say. None when that isn't clear.
-fn decide(seen: &[Option<Seen>], before: Option<(Said, Instant)>, now: Instant) -> Option<(Said, Instant)> {
+/// Which of the senders are the AirPods in use, and what they say. None when nothing new is clear.
+fn decide(seen: &[Option<Seen>], before: Option<Known>, now: Instant) -> Option<Known> {
     let recent = || seen.iter().flatten().filter(|s| now.saturating_duration_since(s.last) <= RECENT);
+    let before = before.filter(|b| now.saturating_duration_since(b.at) < KEEP);
+    let followed = before.and_then(|b| b.who);
+    if let Some(s) = followed.and_then(|w| recent().find(|s| s.from == w.0)) {
+        return tells(s.said).then_some(Known { said: s.said, at: s.last, who: followed });
+    }
     let best = recent().max_by_key(|s| s.signal)?;
-    let steady = |long| best.times >= TIMES && best.last.saturating_duration_since(best.first) >= long;
-    if best.signal < NEAR || !steady(STEADY) {
+    if best.signal < NEAR || best.times < TIMES || best.last.saturating_duration_since(best.first) < STEADY {
         return None;
     }
-    let mut said = best.said;
-    for s in recent().filter(|s| s.from != best.from && s.signal + CLEARLY > best.signal) {
-        alike(best.said, s.said)?;
-        said = alike(said, s.said)?;
+    let (mut said, mut alone) = (best.said, true);
+    for s in recent().filter(|s| s.from != best.from) {
+        // In place of a silent one only somebody who is alone: of two, the nearer one could be the stranger.
+        if followed.is_some() {
+            return None;
+        }
+        if s.signal + CLEARLY > best.signal {
+            alike(best.said, s.said)?;
+            said = alike(said, s.said)?;
+            alone = false;
+        }
     }
-    if said.left.or(said.right).or(said.whole).is_none() {
-        return None;
-    }
-    let other = before.is_some_and(|(b, at)| now.saturating_duration_since(at) < KEEP && jumped(b, said));
-    (!other || steady(JUMPED)).then_some((said, best.last))
+    let ok = tells(said) && before.is_none_or(|b| fits(b.said, said));
+    ok.then_some(Known { said, at: best.last, who: alone.then_some((best.from, now)) })
+}
+
+/// Whether it says the battery of an earphone.
+fn tells(s: Said) -> bool {
+    s.left.or(s.right).or(s.whole).is_some()
 }
 
 /// What both say. None when they contradict each other.
@@ -103,9 +134,11 @@ fn alike(a: Said, b: Said) -> Option<Said> {
     Some(Said { product: a.product, left: both(a.left, b.left)?, right: both(a.right, b.right)?, case: both(a.case, b.case)?, whole: both(a.whole, b.whole)?, worn: a.worn.filter(|_| a.worn == b.worn) })
 }
 
-fn jumped(a: Said, b: Said) -> bool {
-    let far = |a: Option<Charge>, b: Option<Charge>| a.zip(b).is_some_and(|(a, b)| a.percent.abs_diff(b.percent) > 10);
-    a.product != b.product || far(a.left, b.left) || far(a.right, b.right) || far(a.whole, b.whole)
+/// Whether the same pair could say this a little later. Without an earphone that both tell of, nothing shows that it is.
+fn fits(a: Said, b: Said) -> bool {
+    let all = || [a.left.zip(b.left), a.right.zip(b.right), a.whole.zip(b.whole)].into_iter().flatten();
+    let near = |(a, b): (Charge, Charge)| a.charging == b.charging && a.percent.abs_diff(b.percent) <= 10;
+    a.product == b.product && all().next().is_some() && all().chain(a.case.zip(b.case)).all(near)
 }
 
 // ---- Windows ----
@@ -148,6 +181,7 @@ pub fn listen(product: Option<u16>) -> Option<Ears> {
 
 impl Ears {
     /// The newest state that was clear, and when it was heard. None when there was none in the last 10 minutes.
+    /// `worn` is None while it isn't sure. Going from None to "not worn" doesn't mean that one was taken out just now.
     pub fn now(&self) -> Option<(State, Instant)> {
         self.again();
         lock(&self.crowd).now(Instant::now())
@@ -290,7 +324,7 @@ mod tests {
             r.hear(ms + 100, 2, -58, said(3, 7));
         }
         assert_eq!(r.shows(60_000), None);
-        // He goes away: clear again. He comes back: what was sure stays, with its time.
+        // He goes away: clear. He comes back: the one that is followed stays.
         for ms in (60_000..95_000).step_by(500) {
             r.hear(ms, 1, -55, said(8, 7));
         }
@@ -300,8 +334,8 @@ mod tests {
             r.hear(ms + 100, 1, -55, said(8, 7));
         }
         assert_eq!(r.shows(120_000), Some((8, 7)));
-        let sure = r.crowd.now(r.start + Duration::from_secs(120)).unwrap().1;
-        assert!(sure <= r.start + Duration::from_secs(95));
+        let heard = r.crowd.now(r.start + Duration::from_secs(120)).unwrap().1;
+        assert!(heard >= r.start + Duration::from_secs(119));
     }
 
     #[test]
@@ -352,15 +386,15 @@ mod tests {
             r.hear(ms, 9, -55, said(6, 5));
         }
         assert_eq!(r.shows(704_000), Some((6, 5)));
-        // Gone; someone else of the same model sits down here. Half a minute is asked of him, not three seconds.
-        for ms in (740_000..765_000).step_by(500) {
+        // Gone; someone else of the same model sits down here. Nothing of his is shown until the own one is forgotten.
+        for ms in (740_000..1_303_000).step_by(500) {
+            r.hear(ms, 5, -55, said(2, 2));
+            assert_eq!(r.shows(ms), Some((6, 5)), "{ms}");
+        }
+        for ms in (1_303_000..1_310_000).step_by(500) {
             r.hear(ms, 5, -55, said(2, 2));
         }
-        assert_eq!(r.shows(765_000), Some((6, 5)));
-        for ms in (765_000..771_000).step_by(500) {
-            r.hear(ms, 5, -55, said(2, 2));
-        }
-        assert_eq!(r.shows(771_000), Some((2, 2)));
+        assert_eq!(r.shows(1_310_000), Some((2, 2)));
     }
 
     #[test]
@@ -392,6 +426,114 @@ mod tests {
             }
             assert_eq!(r.shows(12_300), Some((9, 9)));
         }
+    }
+
+    fn wearing(worn: [bool; 2], said: Said) -> Said {
+        Said { worn: Some(worn), ..said }
+    }
+
+    impl Room {
+        fn worn(&self, ms: u64) -> Option<[bool; 2]> {
+            self.crowd.now(self.start + Duration::from_millis(ms)).and_then(|s| s.0.worn)
+        }
+        /// The own pair, 90 and 90, both worn, heard for a minute.
+        fn own() -> Room {
+            let mut r = Room::new();
+            for ms in (0..60_000).step_by(500) {
+                r.hear(ms, 1, -64, said(9, 9));
+            }
+            assert_eq!((r.shows(60_000), r.worn(60_000)), (Some((9, 9)), Some([true, true])));
+            r
+        }
+    }
+
+    #[test]
+    fn air_own_are_silent_and_a_like_pair_comes() {
+        let mut r = Room::own();
+        for ms in (60_000..86_000).step_by(500) {
+            r.hear(ms, 2, -45, wearing([false, false], said(10, 9)));
+            assert_eq!(r.shows(ms), Some((9, 9)), "{ms}");
+            assert_ne!(r.worn(ms), Some([false, false]), "{ms}");
+        }
+        // Silent for half a minute: now he could be ours under a new address. Whether he wears them comes later.
+        for ms in (86_000..100_000).step_by(500) {
+            r.hear(ms, 2, -45, wearing([false, false], said(10, 9)));
+            assert_ne!(r.worn(ms), Some([false, false]), "{ms}");
+        }
+        assert_eq!(r.shows(100_000), Some((10, 9)));
+        for ms in (100_000..130_000).step_by(500) {
+            r.hear(ms, 2, -45, wearing([false, false], said(10, 9)));
+        }
+        assert_eq!(r.worn(130_000), Some([false, false]));
+    }
+
+    #[test]
+    fn air_the_followed_one_stays_while_it_is_heard() {
+        for other in [said(10, 9), said(9, 9), said(2, 2)] {
+            let mut r = Room::own();
+            for ms in (60_000..300_000).step_by(500) {
+                r.hear(ms, 2, -45, wearing([false, false], other));
+                r.hear(ms + 100, 1, -64, said(9, 8));
+                assert_eq!((r.shows(ms + 200), r.worn(ms + 200)), (Some((9, 8)), Some([true, true])), "{ms}");
+            }
+            // Out of the ear: told at once.
+            r.hear(300_000, 1, -64, wearing([true, false], said(9, 8)));
+            assert_eq!(r.worn(300_000), Some([true, false]));
+        }
+        // Not even a full room pushes it out, and neither does a message Windows couldn't measure.
+        let mut r = Room::own();
+        for n in 0..100 {
+            r.hear(60_000 + n * 10, 100 + n, -40, said(2, 2));
+        }
+        r.hear(61_500, 1, -127, said(8, 8));
+        assert_eq!((r.shows(61_500), r.worn(61_500)), (Some((8, 8)), Some([true, true])));
+    }
+
+    #[test]
+    fn air_what_does_not_fit_does_not_take_over() {
+        let charging = Said { left: Some(Charge { percent: 90, charging: true }), ..said(9, 9) };
+        for other in [said(2, 2), said(9, 7), charging, said(15, 15)] {
+            let mut r = Room::own();
+            for ms in (60_000..600_000).step_by(1000) {
+                r.hear(ms, 2, -45, other);
+                assert_eq!(r.shows(ms), Some((9, 9)), "{ms}");
+            }
+        }
+        // Only the right one known, and then only the left one.
+        let mut r = Room::new();
+        for ms in (0..60_000).step_by(500) {
+            r.hear(ms, 1, -55, said(15, 9));
+        }
+        for ms in (60_000..600_000).step_by(1000) {
+            r.hear(ms, 2, -45, said(9, 15));
+            assert_eq!(r.shows(ms), Some((15, 9)), "{ms}");
+        }
+    }
+
+    #[test]
+    fn air_two_that_fit_show_nothing_new() {
+        // Ours has a new address, and a stranger with the same battery is nearer.
+        let mut r = Room::own();
+        for ms in (60_000..600_000).step_by(1000) {
+            r.hear(ms, 2, -45, wearing([false, false], said(9, 8)));
+            r.hear(ms + 100, 3, -64, said(9, 8));
+            assert_eq!(r.shows(ms + 200), Some((9, 9)), "{ms}");
+            assert_ne!(r.worn(ms + 200), Some([false, false]), "{ms}");
+        }
+    }
+
+    #[test]
+    fn air_wearing_is_only_told_fresh() {
+        let r = Room::own();
+        assert_eq!(r.worn(63_000), Some([true, true]));
+        assert_eq!((r.shows(66_000), r.worn(66_000)), (Some((9, 9)), None));
+        assert_eq!((r.shows(600_000), r.worn(600_000)), (Some((9, 9)), None));
+        // Just found: not yet.
+        let mut r = Room::new();
+        for ms in (0..5000).step_by(500) {
+            r.hear(ms, 1, -55, said(8, 7));
+        }
+        assert_eq!((r.shows(5000), r.worn(5000)), (Some((8, 7)), None));
     }
 
     /// Listens on this PC for 10 seconds. Prints two numbers, no addresses and no names.

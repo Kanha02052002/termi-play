@@ -82,7 +82,7 @@ fn allowed(message: &[u8]) {
         0xC007 | 0xC00E | 0xC01E | 0xC01F | 0xC041 | 0xC04E | 0xC050 => payload.is_empty(),
         0xF004 => matches!(payload, [1, 1, 0 | 1]),
         0xF00F => matches!(payload, [1, 1..=5 | 7, 0]),
-        0xF010 => matches!(payload, [0..=6, 0]),
+        0xF010 => matches!(payload, [0..=5, 0]),
         0xF01D => matches!(payload, [0..=7, 0]),
         0xF040 => matches!(payload, [1 | 2]),
         0xF051 => matches!(payload, [0 | 1, 0..=10]),
@@ -122,7 +122,7 @@ fn only_their_own_names_are_claimed() {
     // With their own service a name without the brand is enough, but a phone or a watch still isn't.
     assert!(find("Buds Pro", &[SERVICE]).is_some());
     assert!(find("Headphone (1)", &[SERVICE]).is_some());
-    for name in ["Nothing Phone (2)", "CMF Watch Pro 2", "CMF Speaker S", "Living room"] {
+    for name in ["Nothing Phone (2)", "CMF Watch Pro 2", "CMF Speaker S", "Living room", "Nothing Gear", "Nothing Bear (2)", "CMF Clipper", "Nothingness Ear"] {
         assert!(find(name, &[SERVICE]).is_none(), "{name}");
     }
     assert!(find("Buds Pro", &[0x1101]).is_none());
@@ -236,6 +236,14 @@ fn left_and_right_charging_and_unknown() {
         talk.read(&says(0x4007, &[2, 2, wrong, 3, 60]), &mut state);
         assert_eq!((state.left, state.right), (None, full(60)), "{wrong}");
     }
+    // The answer names everything that is there, except the closed case; what is pushed may be a part of it.
+    talk.read(&says(0x4007, &[3, 2, 50, 3, 60, 4, 70]), &mut state);
+    talk.read(&says(0x4007, &[1, 2, 51]), &mut state);
+    assert_eq!((state.left, state.right, state.case), (full(51), None, full(70)));
+    talk.read(&says(0xE001, &[1, 3, 61]), &mut state);
+    assert_eq!((state.left, state.right, state.case), (full(51), full(61), full(70)));
+    talk.read(&says(0x4007, &[2, 3, 62, 4, 0xFF]), &mut state);
+    assert_eq!((state.left, state.right, state.case), (None, full(62), None));
     // A count that isn't true: nothing of it is believed.
     let before = state.clone();
     for lie in [vec![], vec![0], vec![3, 2, 50], vec![1, 2, 50, 3, 50], vec![255, 2, 50]] {
@@ -317,7 +325,7 @@ fn answers_with_contents_nobody_knows_are_left_alone() {
     let (mut talk, mut state) = talked("CMF Buds Pro 2");
     let before = state.clone();
     for strange in [
-        says(0x401E, &[]), says(0x401E, &[1, 1]), says(0x401E, &[1, 99, 0]), says(0x401E, &[9, 1, 0]), says(0x4041, &[7]), says(0x4041, &[]), says(0x404E, &[1]),
+        says(0x401E, &[]), says(0x401E, &[1, 1]), says(0x401E, &[9, 1, 0]), says(0x4041, &[7]), says(0x4041, &[]), says(0x404E, &[1]),
         says(0x404E, &[1, 11]), says(0x404E, &[9, 4]), says(0x400E, &[1, 2, 0]), says(0x400E, &[1, 1, 9]), says(0x4050, &[]),
         says(0x401F, &[1]), says(0x4006, b"a serial number"),
     ] {
@@ -374,6 +382,21 @@ fn noise_cancelling_comes_back_as_strong_as_it_was() {
 }
 
 #[test]
+fn an_unknown_noise_mode_does_not_leave_the_old_one() {
+    let (mut talk, mut state) = (starting_at("Ear (2)", 1), State::default());
+    for command in [0x401E, 0xE003] {
+        // 0 and FE are told by some, never sent. The second comes with the strength first.
+        for (said, noise) in [(vec![1, 0, 0], Some("Off")), (vec![2, 3, 0, 1, 0xFE, 0], Some("Transparency")), (vec![1, 99, 0], None), (vec![1, 6, 0], None), (vec![1, 0xFF, 0, 2, 3, 0], None)] {
+            talk.read(&says(command, &[1, 3, 0]), &mut state);
+            assert_eq!(now(&state, What::Noise), Some("Noise cancelling"));
+            talk.read(&says(command, &said), &mut state);
+            assert_eq!((now(&state, What::Noise), choices(&state, What::Noise).len()), (noise, 3), "{said:02x?}");
+            assert_eq!(now(&state, What::Strength), Some("Low"));
+        }
+    }
+}
+
+#[test]
 fn listening_modes() {
     let (mut talk, mut state) = (starting_at("CMF Buds Pro 2", 1), State::default());
     talk.read(&says(0x4050, &[3, 0]), &mut state);
@@ -389,8 +412,12 @@ fn listening_modes() {
         assert_eq!((now(&state, What::Tone), choices(&state, What::Tone)[0]), (Some("Rock"), "Dirac"));
         assert_eq!(talk.set(What::Tone, 0, &state)[0], frame(0xF01D, 1, &[id, 0]));
     }
-    // The same for the older equalizer's own setting.
-    for id in [5, 6] {
+    // The same for the older equalizer's own setting. Only one project calls 6 that, so 6 is not named there.
+    let (mut talk, mut state) = (starting_at("Ear (2)", 1), State::default());
+    talk.read(&says(0x401F, &[3]), &mut state);
+    talk.read(&says(0x401F, &[6]), &mut state);
+    assert_eq!((now(&state, What::Tone), choices(&state, What::Tone).len()), (None, 4));
+    for id in [5] {
         let (mut talk, mut state) = (starting_at("Ear (2)", 1), State::default());
         talk.read(&says(0x401F, &[id]), &mut state);
         assert_eq!(now(&state, What::Tone), Some("Custom"));

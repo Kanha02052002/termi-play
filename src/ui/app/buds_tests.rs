@@ -180,6 +180,48 @@ fn the_page_says_what_is_not_possible_and_why() {
     assert!(serde_json::from_str::<Settings>(r#"{"volume":50}"#).unwrap().earphones, "older settings have it on");
 }
 
+#[test]
+fn the_page_warns_before_and_asks_for_a_level() {
+    let mut a = app(160, 42);
+    let mut v = buds();
+    let scale = |now| Control { what: What::Ambient, choices: vec!["x"; 20], now };
+    v.controls = vec![Control { what: What::Noise, choices: vec!["Off", "Noise cancelling", "Ambient"], now: Some(0) }, scale(None), Control { what: What::TwoDevices, choices: vec!["Off", "On"], now: Some(0) }];
+    tell(&mut a, v.clone());
+    a.key(Key::Char('U'));
+    let p = page(&a);
+    assert!(p.contains("stop the music for a few seconds") && p.contains("LDAC off") && p.contains("also switch to ambient") && !p.contains("not charging"), "{p}");
+    a.buds_job(BudsJob::Set(What::Noise, 2));
+    a.hear(Event::Buds(News::Unsent(What::Noise)));
+    assert!(a.msg.contains("Choose a level under \"Sounds around you\" first") && a.buds.view.wish.is_none(), "{}", a.msg);
+    // And then one can be chosen, though nobody knows where it stands.
+    a.cmds.clear();
+    a.buds_job(BudsJob::Step(What::Ambient, false));
+    assert!(a.cmds.is_empty());
+    a.buds_job(BudsJob::Step(What::Ambient, true));
+    assert_eq!(a.cmds, [Cmd::Buds(Order::Set(What::Ambient, 0))]);
+    v.controls[1] = scale(Some(0));
+    tell(&mut a, v);
+    a.hear(Event::Buds(News::Unsent(What::Noise)));
+    assert!(a.msg.starts_with("Not changed."), "{}", a.msg);
+    a.hear(Event::Buds(News::Handed));
+    assert!(a.msg.starts_with("Sent to PodPC."), "{}", a.msg);
+}
+
+/// Prints the page at 84 columns. cargo test print_the_page -- --ignored --nocapture
+#[test]
+#[ignore]
+fn print_the_page() {
+    let mut a = app(84, 40);
+    let mut v = buds();
+    v.controls.push(Control { what: What::LowDelay, choices: vec!["Off", "On"], now: Some(0) });
+    v.controls.push(Control { what: What::TwoDevices, choices: vec!["Off", "On"], now: Some(1) });
+    tell(&mut a, v);
+    a.key(Key::Char('U'));
+    a.advance(600.0, &[0.0; BANDS]);
+    let s = draw(&a, false);
+    (0..s.h).for_each(|y| println!("{}", s.row(y)));
+}
+
 fn sound_screen(a: &App) {
     for pics in [true, false] {
         assert!(!draw(a, pics).hits.is_empty());

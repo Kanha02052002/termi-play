@@ -66,6 +66,16 @@ fn title(w: What) -> &'static str {
     }
 }
 
+/// What to know before it is changed.
+fn beware(w: What) -> Option<&'static str> {
+    Some(match w {
+        What::Strength => "Choosing one can also turn noise cancelling on.",
+        What::Ambient => "Choosing one can also switch to ambient sound.",
+        What::TwoDevices => "Changing this can stop the music for a few seconds. Some, such as SoundPEATS, also turn LDAC off, the better sound.",
+        _ => return None,
+    })
+}
+
 fn ago(secs: u64) -> String {
     match secs / 60 {
         m @ 0..60 => count(m.max(1) as usize, "minute"),
@@ -136,7 +146,7 @@ impl App {
                 note("TermiPlay only reads the battery of AirPods. Windows doesn't let programs send them anything, so noise cancelling can't be switched from here. Press and hold the stem of an AirPod instead."),
                 note("It is possible with PodPC, a free program by somebody else. It moves the Bluetooth radio of this PC to another driver, which can upset other Bluetooth devices. TermiPlay doesn't install it. If you do, the switch appears here."),
             ]),
-            Line::Listening => all.push(note("Switched through PodPC on this PC. Which one is on now can't be seen here, and not every model has all of them.")),
+            Line::Listening => all.push(note("Switched through PodPC on this PC. Which one is on now can't be seen here, and not every model has all of them. \"Off\" may also change a setting in the AirPods themselves.")),
             Line::Waiting(no) => {
                 all.push(Row::Warn(match no {
                     No::Refused => "They didn't take the connection. Another app may hold it, for example on your phone, or a second TermiPlay. Close that one. TermiPlay tries again by itself.",
@@ -190,6 +200,7 @@ impl App {
             all.push(Row::Note(format!("{name}:")));
             all.extend(c.choices.iter().enumerate().map(|(i, t)| job(BudsJob::Set(c.what, i), format!("  {t}{}", if wish == Some(i) { "..." } else if wish.is_none() && c.now == Some(i) { "   on now" } else { "" }))));
         }
+        all.extend(beware(c.what).map(|t| Row::Note(t.into())));
     }
 
     pub(super) fn buds_job(&mut self, j: BudsJob) {
@@ -215,7 +226,9 @@ impl App {
                             self.buds_set(what, to);
                         }
                     }
-                    None => self.say("The headphones haven't told where it stands."),
+                    // Nobody knows where it stands, so it begins at the lowest.
+                    None if up => self.buds_set(what, 0),
+                    None => self.say("The headphones haven't told where it stands. \"More\" begins at the lowest."),
                 }
             }
         }
@@ -245,7 +258,12 @@ impl App {
                 self.held(1, |a| a.buds.view.wish = None);
                 self.warn("Not changed. Some earphones only switch while you wear them.");
             }
-            News::Handed => self.say("PodPC has passed it on. AirPods don't tell whether they did it."),
+            News::Unsent(what) => {
+                self.held(1, |a| a.buds.view.wish = None);
+                let level = self.buds.view.controls.iter().any(|c| c.what == What::Ambient && c.now.is_none());
+                self.warn(if what == What::Noise && level { format!("Choose a level under \"{}\" first.", title(What::Ambient)) } else { "Not changed. The headphones can't do that now.".into() });
+            }
+            News::Handed => self.say("Sent to PodPC. AirPods don't tell whether they did it."),
             News::Trouble(e) => {
                 self.held(1, |a| a.buds.view.wish = None);
                 self.warn(e);

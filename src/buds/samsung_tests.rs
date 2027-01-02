@@ -210,6 +210,12 @@ fn unknown_batteries_stay_unknown() {
             }
         }
     }
+    // The case said nothing (0, 101): what it said last stays. Anything else isn't a battery.
+    for (value, want) in [(0, full(70, false)), (101, full(70, false)), (102, None), (255, None)] {
+        let (mut t, mut s) = heard("Galaxy Buds2 Pro", &message(false, 0x60, &[13, 50, 60, 1, 0, 0x31, 70, 0]));
+        t.read(&message(false, 0x60, &[13, 50, 200, 0, 0, 0x01, value, 0]), &mut s);
+        assert_eq!((s.left, s.right, s.case), (full(50, false), None, want), "{value}");
+    }
     // An earphone that went silent is no longer shown; the case keeps what it said last, because it only speaks with an earphone inside.
     let (mut t, mut s) = heard("Galaxy Buds2 Pro", &message(false, 0x60, &[13, 50, 60, 1, 0, 0x31, 70, 0]));
     t.read(&message(false, 0x60, &[13, 0, 60, 0, 0, 0x01, 101, 0]), &mut s);
@@ -308,6 +314,16 @@ fn a_switch_counts_when_the_earphones_confirm_it() {
         t.read(&message(false, 0x42, &[id, 1]), &mut s);
         assert_eq!(now(&s, what), Some(1));
     }
+    t.read(&message(false, 0x77, &[9]), &mut s);
+    assert_eq!(now(&s, What::Noise), None);
+    t.read(&message(false, 0x42, &[0x86, 6]), &mut s);
+    assert_eq!(now(&s, What::Tone), None);
+    // Each of several quick ones is read back, and news nobody asked for draws no question.
+    let quick: Vec<_> = [What::Noise, What::Tone, What::Tone].iter().flat_map(|w| t.set(*w, 1, &s)).collect();
+    assert_eq!(quick.iter().filter(|m| m[3] == 0x61).count(), 3);
+    for _ in 0..50 {
+        assert!(t.read(&message(false, 0x77, &[1]), &mut s).is_empty());
+    }
     let before = s.clone();
     for odd in [&[0x78][..], &[], &[0x50, 0], &[0x90, 1]] {
         t.read(&message(false, 0x42, odd), &mut s);
@@ -326,6 +342,19 @@ fn nothing_to_switch_before_the_earphones_said_what_they_have() {
             assert!(t.set(what, 0, &State::default()).is_empty());
         }
     }
+    // The page may hand over a state of an earlier connection, or of other earphones.
+    for (_, m) in ALL {
+        let (_, old) = heard("Galaxy Buds3 Pro", &hex(BUDS3_PRO));
+        let (mut t, _) = heard("Galaxy Buds9 Ultra", &message(false, 0x60, &[4, 10, 20, 1, 0, 0x33, 30, 0]));
+        let (mut u, _) = heard("Galaxy Buds2", &payload(m)[..1]);
+        for what in EVERY {
+            assert!(t.set(what, 0, &old).is_empty() && u.set(what, 0, &old).is_empty());
+        }
+    }
+    let (mut t, s) = heard("Galaxy Buds2", &hex(BUDS2));
+    assert!(!t.set(What::Noise, 0, &s).is_empty());
+    t.hello();
+    assert!(t.set(What::Noise, 0, &s).is_empty());
     let (mut t, s) = heard("Galaxy Buds2", &hex(BUDS2));
     assert!(t.set(What::Noise, 3, &s).is_empty());
     assert!(t.set(What::Tone, usize::MAX, &s).is_empty());
@@ -384,6 +413,12 @@ fn another_generation_than_the_name_says_only_shows_its_battery() {
     // A name that tells no model: the colour number does.
     let (_, s) = heard("Galaxy Buds of Anna", &hex(BUDS3_PRO));
     assert_eq!((s.model.as_deref(), s.controls.len()), (Some("Galaxy Buds3 Pro"), 6));
+    for (name, m) in [("Galaxy Buds Live von Anna", LIVE), ("Galaxy Buds von Anna", PRO)] {
+        let (_, s) = heard(name, &hex(m));
+        assert!(s.model.is_some() && !s.controls.is_empty(), "{name}");
+    }
+    let (_, s) = heard("Galaxy Buds von Anna", &hex(PLUS));
+    assert_eq!((s.left, s.right, s.controls.len()), (full(87, false), full(84, false), 0));
     // Neither.
     let mut p = payload(BUDS3_PRO);
     p[14..18].copy_from_slice(&[0xff; 4]);
@@ -412,8 +447,14 @@ fn whose_earphones() {
     for name in ["Galaxy Buds+ (A1B2)", "Galaxy Buds Live (A1B2)", "GALAXY BUDS PRO"] {
         assert_eq!(services(name, &[]), Some(vec![STANDARD]), "{name}");
     }
-    for name in &NAMES[4..15] {
+    for name in &NAMES[4..14] {
         assert_eq!(services(name, &[]), Some(vec![MODERN]), "{name}");
+    }
+    // Renamed: it may be one of the older ones. What Windows names decides.
+    for name in ["Galaxy Buds Live von Anna", "Galaxy Buds9 Ultra"] {
+        assert_eq!(services(name, &[]), Some(vec![MODERN, STANDARD]), "{name}");
+        assert_eq!(services(name, &[STANDARD]), Some(vec![STANDARD]), "{name}");
+        assert_eq!(services(name, &[MODERN, STANDARD]), Some(vec![MODERN, STANDARD]), "{name}");
     }
     assert_eq!(services("Anna's Buds2 Pro", &[MODERN]), Some(vec![MODERN]));
     for name in [

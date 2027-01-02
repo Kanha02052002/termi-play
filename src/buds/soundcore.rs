@@ -1,13 +1,17 @@
 //! Soundcore (Anker), over RFCOMM. The earphones answer one question with everything they know, and where each thing sits in that
 //! answer depends on the model. So the model has to be known first: by the last digits of Soundcore's own service, or by the name.
-//! Sources: CREDITS.md. Tried with real earphones by their authors, not yet by TermiPlay.
+//! Sources: CREDITS.md. The switches of the Space A40 are confirmed by somebody who has one. About 20 more models have recorded answers
+//! (among them P30i, Q20i, Life Note 3i, P40i, AeroClip, Space 2 and Space One Pro); the rest comes from tables. Nothing was tried by TermiPlay.
 use super::{Charge, Control, State, Talk, What};
+use std::time::{Duration, Instant};
 
 /// The last five digits say the model, such as b3936 for the A3936 and d1402 for the D1402.
 const OWN: u128 = 0x0cf12d31_fac3_4553_bd80_d6832e700000;
 const SERIAL: u128 = 0x00001101_0000_1000_8000_00805f9b34fb;
 /// The longest answer known has 250 bytes.
 const LONGEST: usize = 1024;
+/// So long an order without an answer still counts for the next one.
+const WISH: Duration = Duration::from_secs(3);
 
 const STATE: [u8; 2] = [1, 1];
 const SET_GAME: [u8; 2] = [1, 0x87];
@@ -168,15 +172,17 @@ fn model(name: &str, services: &[u128]) -> Option<(Model, Vec<u128>)> {
 /// unknown number is not asked at all.
 pub fn find(name: &str, services: &[u128]) -> Option<Box<dyn Talk>> {
     let (model, services) = model(name, services)?;
-    Some(Box::new(Soundcore { model, services, buf: Vec::new(), block: Vec::new(), orders: Vec::new() }))
+    Some(Box::new(Soundcore { model, services, buf: Vec::new(), block: Vec::new(), orders: Vec::new(), wish: None }))
 }
 
 struct Soundcore {
     model: Model,
     services: Vec<u128>,
     buf: Vec<u8>,
-    /// The noise settings as they are, or as they were just asked to be: they are always sent all together.
+    /// The noise settings as they are: they are always sent all together.
     block: Vec<u8>,
+    /// As they were just asked to be, and when: for a second order before the answer. They may also have refused it.
+    wish: Option<(Vec<u8>, Instant)>,
     /// What was switched and isn't confirmed yet: each is read back once.
     orders: Vec<[u8; 2]>,
 }
@@ -238,6 +244,7 @@ impl Soundcore {
     }
 
     fn noise(&mut self, b: &[u8], s: &mut State) {
+        self.wish = None;
         if b.len() != self.model.noise.1 || b.is_empty() {
             unknown(s, What::Noise);
             return unknown(s, What::Strength);
@@ -248,8 +255,8 @@ impl Soundcore {
             *wind &= 1;
         }
         if self.model.strength {
-            // Soundcore's program always writes 0 here, whatever the earphones said.
-            self.block[5] = 0;
+            // Environment detection: on or off, and FF when it was never set.
+            self.block[5] = (b[5] == 1) as u8;
             let now = match (b[3], b[1] >> 4) {
                 (1, _) => Some(0),
                 (0, n @ 1..=5) => Some(n as usize),
@@ -346,35 +353,39 @@ impl Talk for Soundcore {
     }
 
     fn read(&mut self, bytes: &[u8], state: &mut State) -> Vec<Vec<u8>> {
-        self.buf.extend(bytes);
-        let (mut at, mut again) = (0, false);
-        while let Some(h) = self.buf[at..].windows(2).position(|w| w == [9, 0xff]) {
-            at += h;
-            let b = &self.buf[at..];
-            if b.len() < 9 {
-                break;
+        let mut again = false;
+        // In parts, so that little is kept however much comes at once.
+        for part in bytes.chunks(LONGEST) {
+            self.buf.extend(part);
+            let mut at = 0;
+            while let Some(h) = self.buf[at..].windows(2).position(|w| w == [9, 0xff]) {
+                at += h;
+                let b = &self.buf[at..];
+                if b.len() < 9 {
+                    break;
+                }
+                let len = u16::from_le_bytes([b[7], b[8]]) as usize;
+                if b[2..5] != [0, 0, 1] || !(10..=LONGEST).contains(&len) {
+                    at += 1;
+                    continue;
+                }
+                if b.len() < len {
+                    break;
+                }
+                if sum(&b[..len - 1]) != b[len - 1] {
+                    at += 1;
+                    continue;
+                }
+                let (what, body) = ([b[5], b[6]], b[9..len - 1].to_vec());
+                again |= self.hear(what, &body, state);
+                at += len;
             }
-            let len = u16::from_le_bytes([b[7], b[8]]) as usize;
-            if b[2..5] != [0, 0, 1] || !(10..=LONGEST).contains(&len) {
-                at += 1;
-                continue;
+            // Without a beginning in it, only the last byte can matter.
+            if !self.buf[at..].windows(2).any(|w| w == [9, 0xff]) {
+                at = self.buf.len() - (self.buf.len() > at && self.buf.ends_with(&[9])) as usize;
             }
-            if b.len() < len {
-                break;
-            }
-            if sum(&b[..len - 1]) != b[len - 1] {
-                at += 1;
-                continue;
-            }
-            let (what, body) = ([b[5], b[6]], b[9..len - 1].to_vec());
-            again |= self.hear(what, &body, state);
-            at += len;
+            self.buf.drain(..at);
         }
-        // Without a beginning in it, only the last byte can matter.
-        if !self.buf[at..].windows(2).any(|w| w == [9, 0xff]) {
-            at = self.buf.len() - (self.buf.len() > at && self.buf.ends_with(&[9])) as usize;
-        }
-        self.buf.drain(..at);
         if again { self.ask() } else { Vec::new() }
     }
 
@@ -382,14 +393,17 @@ impl Talk for Soundcore {
         if !state.controls.iter().any(|c| c.what == what && choice < c.choices.len()) {
             return Vec::new();
         }
+        let mut b = self.wish.as_ref().filter(|w| w.1.elapsed() < WISH).map_or(&self.block, |w| &w.0).clone();
         let m = match what {
-            What::Noise | What::Strength if !self.block.is_empty() && (what == What::Noise || self.block[0] < 3) => {
+            What::Noise | What::Strength if !b.is_empty() && if what == What::Noise { choice < 3 } else { self.model.strength && choice < 6 && b[0] < 3 } => {
                 match (what, choice) {
-                    (What::Noise, _) => self.block[0] = MODES[choice].1,
-                    (_, 0) => self.block[3] = 1,
-                    _ => (self.block[1], self.block[3]) = (self.block[1] & 15 | (choice as u8) << 4, 0),
+                    (What::Noise, _) => b[0] = MODES[choice].1,
+                    (_, 0) => b[3] = 1,
+                    _ => (b[1], b[3]) = (b[1] & 15 | (choice as u8) << 4, 0),
                 }
-                message(SET_NOISE, &self.block)
+                let m = message(SET_NOISE, &b);
+                self.wish = Some((b, Instant::now()));
+                m
             }
             What::Tone => {
                 let Some(i) = self.tones().get(choice).copied() else { return Vec::new() };
@@ -403,8 +417,9 @@ impl Talk for Soundcore {
                 }
                 message(SET_TONE, &b)
             }
-            What::LowDelay => message(SET_GAME, &[choice as u8]),
-            What::TwoDevices => message(SET_TWO, &[choice as u8]),
+            What::LowDelay if self.model.game > 0 && choice < 2 => message(SET_GAME, &[choice as u8]),
+            // Some, such as the A40, begin their connection anew after this.
+            What::TwoDevices if self.model.two > 0 && choice < 2 => message(SET_TWO, &[choice as u8]),
             _ => return Vec::new(),
         };
         self.orders.drain(..self.orders.len().saturating_sub(15));

@@ -3,9 +3,9 @@ use super::find;
 
 const ONE: u128 = 0x96cc203e_5068_46ad_b32d_e316f5e069ba;
 const TWO: u128 = 0x956c7b26_d49a_4ba8_b03f_b17d393cb6e2;
-/// Answers to the first message. The first is recorded from a WH-1000XM4; of the second only the length is documented.
+/// Answers to the first message, recorded from a WH-1000XM4 and (Gadgetbridge) a WH-1000XM5.
 const V1: &str = "01007000";
-const V2: &str = "0100000000000000";
+const V2: &str = "0100030000000000";
 
 fn hex(s: &str) -> Vec<u8> {
     let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
@@ -137,7 +137,7 @@ fn first_version_recorded() {
 #[test]
 fn second_version_recorded() {
     let mut p = xm5();
-    assert_eq!(p.sent, ["0000", "2209", "2201", "220a", "6617", "5600"].map(hex));
+    assert_eq!(p.sent, ["0000", "2209", "2201", "220a", "2202", "6617", "5600"].map(hex));
     assert_eq!((p.state.left, p.state.right, p.state.case, p.state.whole), (full(100, false), full(100, false), full(100, false), None));
     assert_eq!((p.now(What::Noise), p.now(What::Ambient), p.now(What::Tone)), (Some(2), Some(9), Some(7)));
     // Recorded while the right one was laid into the case.
@@ -173,7 +173,7 @@ fn unknown_batteries_stay_unknown() {
         // The case is only heard with an earphone inside: what it said last stays.
         p.say("250a2800");
         p.say(&format!("250a{value}00"));
-        assert_eq!(p.state.case, want.or(full(40, false)));
+        assert_eq!(p.state.case, if value == "00" { full(40, false) } else { want });
     }
     let mut p = xm4();
     p.say("1300ff00");
@@ -185,13 +185,14 @@ fn unknown_batteries_stay_unknown() {
 /// In the first version 0x22 switches the headphones off; in the second it asks for the battery.
 #[test]
 fn the_versions_are_never_mixed_up() {
-    for name in ["WH-1000XM4", "WF-1000XM5", "WH-CH999"] {
+    for name in ["WH-1000XM4", "WF-1000XM5", "WH-CH999", "WF-C999"] {
         for answer in ["", "01", "010070", "0100700000", "01000000000000", "010000000000000000", "02007000", V1, V2] {
             let mut p = Phones::new(name, &[("0000", answer)]);
             let out = p.talk.ask();
             p.deliver(out);
             let second = p.sent.iter().any(|m| m[0] == 0x22);
             let first = p.sent.iter().any(|m| m[0] == 0x10);
+            assert!(!first || p.sent.iter().all(|m| m[0] != 0x22));
             assert_eq!((first, second), (answer == V1, answer == V2), "{name} {answer}");
             if !first && !second {
                 assert!(p.sent.iter().all(|m| m == &[0, 0]));
@@ -295,11 +296,123 @@ fn unknown_models_are_only_asked_for_the_battery() {
         q.say("6717010101000a");
         assert!(q.state.controls.is_empty());
         let p = Phones::new(name, &[("0000", V1)]);
-        assert_eq!(p.sent, ["0000", "1000"].map(hex));
+        let pair = name.starts_with("LinkBuds") || name.starts_with("WF");
+        assert_eq!(p.sent, if pair { vec![hex("0000"), hex("1001"), hex("1002")] } else { vec![hex("0000"), hex("1000")] });
     }
     // No source read the equalizer of this one.
     let p = Phones::new("WH-1000XM3", &[("0000", V1)]);
     assert_eq!(p.sent, ["0000", "1000", "6602"].map(hex));
+}
+
+/// Gadgetbridge reads 8 bytes from the WF-1000XM4, with one more in the middle. Read as 7, its ambient level would be wrong.
+#[test]
+fn another_length_is_another_layout() {
+    for answer in ["6717010101000112", "67170101010012000000"] {
+        let p = Phones::new("WF-1000XM5", &[("0000", V2), ("6617", answer)]);
+        assert!(p.state.controls.is_empty(), "{answer}");
+    }
+    let mut p = Phones::new("WF-1000XM4", &[("0000", V2), ("5600", "570016060a0a0a0a0a0a"), ("6617", "6717010101000a")]);
+    assert_eq!(p.sent, ["0000", "2209", "2201", "220a", "2202", "5600"].map(hex));
+    p.say("6917010101000a");
+    assert_eq!(p.state.controls.iter().map(|c| c.what).collect::<Vec<_>>(), [What::Tone]);
+    assert!(p.set(What::Noise, 1).is_empty());
+}
+
+#[test]
+fn an_unknown_mode_is_not_the_old_one() {
+    for content in ["6917010201000a", "6917010102000a", "6917010101020a", "69170101010015", "6917010101000112"] {
+        let mut p = xm5();
+        p.say(content);
+        assert_eq!((p.now(What::Noise), p.now(What::Ambient)), (None, None), "{content}");
+    }
+    for content in ["690202020001010f", "690201020301010f", "6902010200010115", "690201000001010f", "6902010200010000"] {
+        let mut p = xm4();
+        p.say(content);
+        assert_eq!((p.now(What::Noise), p.now(What::Ambient)), (None, None), "{content}");
+    }
+    for content in ["5901a0060a0a0a0a0a0a", "59011005aabbccddee"] {
+        let mut p = xm4();
+        p.say(content);
+        assert_eq!(p.now(What::Tone), None, "{content}");
+    }
+}
+
+/// The page may hand over a state of an earlier connection, or of other headphones.
+#[test]
+fn a_foreign_state_opens_nothing() {
+    let (one, two) = (xm4().state, xm5().state);
+    for name in ["WH-1000XM6", "WH-1000XM4", "WF-1000XM5", "WF-1000XM4"] {
+        for version in [V1, V2] {
+            let mut p = Phones::new(name, &[("0000", version)]);
+            for s in [&one, &two] {
+                p.state = s.clone();
+                for what in [What::Noise, What::Ambient, What::Tone] {
+                    assert!(p.set(what, 1).is_empty(), "{name} {what:?}");
+                }
+            }
+        }
+    }
+    let mut p = xm4();
+    p.talk.hello();
+    assert!(p.talk.set(What::Noise, 1, &one).is_empty());
+}
+
+#[test]
+fn batteries_of_earphones_in_the_first_version_and_of_other_cases() {
+    let mut p = Phones::new("WF-1000XM3", &[("0000", "01004010"), ("1001", "11010a011400"), ("1002", "11021e01")]);
+    assert_eq!(p.sent, ["0000", "1001", "1002"].map(hex));
+    assert_eq!((p.state.left, p.state.right, p.state.case, p.state.whole), (full(10, true), full(20, false), full(30, true), None));
+    p.say("130100001401");
+    assert_eq!((p.state.left, p.state.right), (None, full(20, true)));
+    p.say("13020000");
+    assert_eq!(p.state.case, full(30, true));
+    let p = Phones::new("WF-C999", &[("0000", V2), ("2201", "23010a001401"), ("2202", "23021e00")]);
+    assert_eq!((p.state.left, p.state.right, p.state.case), (full(10, false), full(20, true), full(30, false)));
+    // Once it is known which question is answered, only that one is asked.
+    let mut p = p;
+    p.sent.clear();
+    let out = p.talk.ask();
+    p.deliver(out);
+    assert_eq!(p.sent, ["2201", "2202"].map(hex));
+}
+
+#[test]
+fn no_ambient_level_is_made_up() {
+    let mut p = Phones::new("WH-1000XM4", &[("0000", V1), ("6602", "6702010202010000")]);
+    assert_eq!((p.now(What::Noise), p.now(What::Ambient)), (Some(1), None));
+    assert!(p.set(What::Noise, 2).is_empty());
+    assert_eq!(p.set(What::Ambient, 4)[0], "6802110200010005");
+    p.say("6902010200010005");
+    assert_eq!(p.set(What::Noise, 2)[0], "6802110200010005");
+    // In the second version too, and a 0 while cancelling noise doesn't wipe out the level.
+    let mut p = Phones::new("WH-1000XM5", &[("0000", V2), ("6617", "67170101000000")]);
+    assert!(p.set(What::Noise, 2).is_empty());
+    let mut p = xm5();
+    p.say("69170101000000");
+    assert_eq!(p.now(What::Ambient), Some(9));
+    assert_eq!(p.set(What::Noise, 2)[0], "6817010101000a");
+}
+
+#[test]
+fn quick_switches_are_read_back_and_unasked_news_is_not() {
+    let mut p = xm5();
+    let mut out = p.talk.set(What::Noise, 0, &p.state);
+    out.extend(p.talk.set(What::Tone, 1, &p.state));
+    out.extend(p.talk.set(What::Tone, 2, &p.state));
+    p.sent.clear();
+    p.deliver(out);
+    assert_eq!(p.sent, ["6817010001000a", "58001100", "5600", "6617"].map(hex));
+    // The same twice, the first already on its way: the last one is read back.
+    let mut out = p.talk.set(What::Noise, 1, &p.state);
+    out.extend(p.talk.set(What::Noise, 2, &p.state));
+    p.sent.clear();
+    p.deliver(out);
+    assert_eq!(p.sent, ["6817010100000a", "6817010101000a", "6617"].map(hex));
+    p.sent.clear();
+    for _ in 0..50 {
+        p.say("6917010101000a");
+    }
+    assert!(p.sent.is_empty());
 }
 
 #[test]
@@ -415,7 +528,7 @@ fn several_at_once_and_rubbish() {
 
 #[test]
 fn only_harmless_messages_are_ever_sent() {
-    for name in ["WH-1000XM4", "WH-1000XM3", "WF-1000XM5", "WH-CH720N", "WH-1000XM6", "LinkBuds S", "WH-CH999"] {
+    for name in ["WH-1000XM4", "WH-1000XM3", "WF-1000XM5", "WH-CH720N", "WH-1000XM6", "LinkBuds S", "WF-1000XM4", "WH-CH999"] {
         for (version, noise, tone) in [(V1, "670201020001010f", "570100060a0a0a0a0a0a"), (V2, "6717010101000a", "570016060a0a0a0a0a0a")] {
             let mut p = Phones::new(name, &[("0000", version), ("6602", noise), ("6617", noise), ("5600", tone), ("5601", tone)]);
             for command in 2..=255u8 {
@@ -434,7 +547,7 @@ fn only_harmless_messages_are_ever_sent() {
             p.deliver(out);
             for m in &p.sent {
                 let fine = match (version == V1, &m[..]) {
-                    (_, [0, 0]) | (true, [0x10, 0] | [0x66, 2] | [0x56, 1]) | (false, [0x22, 0 | 1 | 9 | 10] | [0x66, 0x17] | [0x56, 0]) => true,
+                    (_, [0, 0]) | (true, [0x10, 0 | 1 | 2] | [0x66, 2] | [0x56, 1]) | (false, [0x22, 0 | 1 | 2 | 9 | 10] | [0x66, 0x17] | [0x56, 0]) => true,
                     (true, [0x68, 2, 0 | 0x11, 2, 0 | 2, 1, 0 | 1, 0..=20]) | (false, [0x68, 0x17, 1, 0 | 1, 0 | 1, 0 | 1, 1..=20]) => true,
                     (true, [0x58, 1, 0 | 0x10..=0x17, 0]) | (false, [0x58, 0, 0 | 0x10..=0x17 | 0xa0, 0]) => true,
                     _ => false,

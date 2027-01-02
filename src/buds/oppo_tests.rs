@@ -116,19 +116,28 @@ fn only_their_own_names_are_claimed() {
     }
     for name in [
         "OnePlus 12", "OnePlus Nord 4", "OnePlus Watch 2", "OPPO Find X8", "OPPO Reno 12", "realme GT 6", "realme 12 Pro", "Buds 3", "Buds Pro", "Galaxy Buds3 Pro", "CMF Buds Pro 2",
-        "OnePlus Buds", "Somebody's OnePlus Buds 3", "", "OPPO",
+        "OnePlus Buds", "Somebody's OnePlus Buds 3", "", "OPPO", "Jabra Encore",
     ] {
         assert!(find(name, &[]).is_none(), "{name}");
     }
     for name in ["OnePlus 12", "OPPO Find X8", "realme GT 6", "Living room", "Galaxy Buds3 Pro"] {
         assert!(find(name, &[MAIN, OLDER]).is_none(), "{name}");
     }
+    // Only whole words count, and a service that other makers use too proves nothing.
+    for name in ["Jabra Encore", "Encore Buds", "OnePlus Rosebuds", "Shopposite Buds", "realmex Buds"] {
+        assert!(find(name, &[MAIN, OLDER]).is_none(), "{name}");
+    }
+    for name in ["OnePlus Buds 9", "OPPO Enco Z", "realme Buds Air9"] {
+        assert!(find(name, &[OLDER, SERIAL]).is_none(), "{name}");
+        assert!(find(name, &[MAIN]).is_some(), "{name}");
+    }
+    assert!(find("OPPO Enco Buds9", &[MAIN]).is_some() && find("OnePlus BulletsWireless Z9", &[MAIN]).is_some());
 }
 
 #[test]
 fn unknown_models_are_only_asked_for_their_battery() {
     for name in ["OnePlus Buds 9", "OPPO Enco Z", "Somebody's realme Buds Air7"] {
-        let mut talk = find(name, &[OLDER]).expect("their own service");
+        let mut talk = find(name, &[MAIN]).expect("their own service");
         let mut state = State::default();
         for sent in [talk.hello(), talk.ask()] {
             assert_eq!(sent.iter().map(|m| command(m)).collect::<Vec<_>>(), [0x0106]);
@@ -211,7 +220,20 @@ fn recorded_batteries() {
     assert_eq!((state.left, state.right, state.case), (charging, full(100), full(30)));
     for unknown in [0xFF, 0x7F, 101, 0, 0x80] {
         talk.read(&frame(0x8106, 3, &[0, 2, 1, unknown, 2, 9]), &mut state);
-        assert_eq!((state.left, state.right), (None, full(9)), "{unknown}");
+        assert_eq!((state.left, state.right, state.case), (None, full(9), full(30)), "{unknown}");
+    }
+    // The answer names everything that is there, so what it leaves out is gone; only the closed case is silent. A push may be partial.
+    talk.read(&frame(0x8106, 3, &[0, 1, 1, 50]), &mut state);
+    assert_eq!((state.left, state.right, state.case), (full(50), None, full(30)));
+    talk.read(&frame(0x0204, 3, &[1, 1, 2, 60]), &mut state);
+    assert_eq!((state.left, state.right, state.case), (full(50), full(60), full(30)));
+    talk.read(&frame(0x8106, 3, &[0, 1, 2, 61]), &mut state);
+    assert_eq!((state.left, state.right, state.case), (None, full(61), full(30)));
+    for invalid in [0xFF, 0x7F, 101] {
+        talk.read(&frame(0x0204, 3, &[1, 1, 3, 30]), &mut state);
+        assert_eq!(state.case, full(30));
+        talk.read(&frame(0x8106, 3, &[0, 2, 2, 61, 3, invalid]), &mut state);
+        assert_eq!((state.right, state.case), (full(61), None), "{invalid}");
     }
     let before = state.clone();
     for lie in [vec![], vec![0], vec![0, 0], vec![0, 3, 1, 50], vec![0, 255, 1, 50], vec![1, 1, 1, 50], vec![0, 1, 9, 50], vec![0, 2, 1, 50, 1, 60]] {
@@ -256,6 +278,24 @@ fn recorded_noise_modes() {
     // A mode TermiPlay has no name for is not shown as another one.
     talk.read(&frame(0x810C, 1, &[0, 1, 1, 0x40]), &mut state);
     assert_eq!((now(&state, What::Noise), choices(&state, What::Noise).len()), (None, 3));
+    // None or several bits are no mode TermiPlay knows: the old one must not stay.
+    for (command, head) in [(0x810C, [0, 1, 1]), (0x0204, [3, 1, 1])] {
+        for mask in [&[0u8][..], &[3], &[0, 0], &[1, 8], &[0x80, 1, 0, 0]] {
+            talk.read(&frame(0x0204, 1, &[3, 1, 1, 1]), &mut state);
+            assert_eq!(now(&state, What::Noise), Some("Off"));
+            talk.read(&frame(command, 1, &[&head, mask].concat()), &mut state);
+            assert_eq!((now(&state, What::Noise), choices(&state, What::Noise).len()), (None, 3), "{command:04x} {mask:02x?}");
+        }
+    }
+    // Some realme leave out one byte; "1" is then the mode, not the kind.
+    for (value, noise) in [(1, "Off"), (2, "Transparency"), (8, "Noise cancelling")] {
+        talk.read(&frame(0x0204, 1, &[3, 1, value]), &mut state);
+        assert_eq!(now(&state, What::Noise), Some(noise), "{value}");
+    }
+    let (mut other, mut stays) = open("OnePlus Buds 3");
+    other.read(&frame(0x0204, 1, &[3, 1, 1, 4]), &mut stays);
+    other.read(&frame(0x0204, 1, &[3, 1, 1]), &mut stays);
+    assert_eq!(now(&stays, What::Noise), Some("Transparency"), "only realme");
     // OnePlus Nord Buds 2 and others count from noise cancelling.
     let (mut talk, mut state) = open("OnePlus Nord Buds 2");
     for (value, noise) in [(1, "Noise cancelling"), (2, "Off"), (4, "Transparency")] {
@@ -273,8 +313,25 @@ fn auto_stays_auto_when_asked_again() {
     assert_eq!(now(&state, What::Strength), Some("Auto"));
     talk.read(&frame(0x0204, 1, &[3, 1, 1, 0x20]), &mut state);
     assert_eq!(now(&state, What::Strength), Some("Medium"));
+    // Ordered but refused, or not answered yet: still auto.
     talk.read(&frame(0x0204, 1, &[3, 1, 1, 0x80]), &mut state);
-    talk.set(What::Strength, 0, &state);
+    let order = talk.set(What::Strength, 0, &state);
+    talk.read(&frame(0x810C, 1, &[0, 1, 1, 0x40]), &mut state);
+    assert_eq!(now(&state, What::Strength), Some("Auto"), "not confirmed yet");
+    talk.read(&frame(0x8404, order[0][6], &[0x0E]), &mut state);
+    talk.read(&frame(0x810C, 1, &[0, 1, 1, 0x40]), &mut state);
+    assert_eq!(now(&state, What::Strength), Some("Auto"), "refused");
+    let order = talk.set(What::Strength, 0, &state);
+    talk.read(&frame(0x8404, order[0][6], &[0]), &mut state);
+    talk.read(&frame(0x810C, 1, &[0, 1, 1, 0x40]), &mut state);
+    assert_eq!(now(&state, What::Strength), Some("Low"));
+    // Auto ordered again while it is auto doesn't end it; another mode does, even when only an answer tells.
+    talk.read(&frame(0x0204, 1, &[3, 1, 1, 0x80]), &mut state);
+    let order = talk.set(What::Strength, 3, &state);
+    talk.read(&frame(0x8404, order[0][6], &[0]), &mut state);
+    talk.read(&frame(0x810C, 1, &[0, 1, 1, 0x40]), &mut state);
+    assert_eq!(now(&state, What::Strength), Some("Auto"));
+    talk.read(&frame(0x810C, 1, &[0, 1, 1, 1]), &mut state);
     talk.read(&frame(0x810C, 1, &[0, 1, 1, 0x40]), &mut state);
     assert_eq!(now(&state, What::Strength), Some("Low"));
 }
@@ -317,8 +374,8 @@ fn recorded_worn() {
         // OnePlus Buds 4, one fell out: the other still is in the ear.
         ("aa0f00000402 01 0800 02 03 010f 0200 0304", [true, false]), ("aa0f00000981 01 0800 00 03 0107 0207 0304", [true, true]),
     ] {
-        let mut message = hex(message);
-        message[7] = 8;
+        // One of them says 11 and brings 8: the length of the whole message counts.
+        let message = hex(message);
         talk.read(&message, &mut state);
         assert_eq!(state.worn, Some(worn), "{message:02x?}");
     }
@@ -344,7 +401,9 @@ fn they_are_told_the_time_and_asked_what_they_push() {
     let answer = talk.read(&frame(0x0500, 0x41, &[0, 0, 0, 0]), &mut state);
     assert_eq!(answer.len(), 1, "without it they close the connection");
     assert_eq!((answer[0][..9].to_vec(), answer[0][9]), (hex("AA0C0000 0085 41 0500"), 0));
-    assert!(talk.read(&[frame(0x0500, 1, &[]), frame(0x0500, 2, &[])].concat(), &mut state).len() <= 2);
+    assert!(talk.read(&[frame(0x0500, 1, &[]), frame(0x0500, 2, &[])].concat(), &mut state).is_empty(), "once a second is enough");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(talk.read(&[frame(0x0500, 7, &[]), frame(0x0500, 8, &[])].concat(), &mut state).iter().map(|m| m[6]).collect::<Vec<_>>(), [7]);
     // Recorded: OnePlus Buds 4 offer nine; battery, ears and noise are wanted.
     let (mut talk, mut state) = open("OnePlus Buds 4");
     let offer = hex("aa1200000082 05 0b00 00 09 01020304080bf1f2f3");
@@ -406,14 +465,47 @@ fn what_was_switched_is_read_back() {
     let (mut talk, mut state) = talked("OnePlus Buds 3");
     let before = state.clone();
     for (what, acknowledged, question) in [(What::Noise, 0x8404, (0x010C, vec![1, 1])), (What::Tone, 0x8406, (0x010F, vec![])), (What::TwoDevices, 0x8403, (0x010D, vec![1, 0x11]))] {
-        talk.set(what, 1, &state);
-        // 0E: refused, no earphone is in an ear.
+        // 0E: refused, no earphone is in an ear. Nobody ordered anything: nothing to read back.
         for status in [0, 0x0E] {
-            let sent = talk.read(&frame(acknowledged, 1, &[status]), &mut state);
+            assert!(talk.read(&frame(acknowledged, 1, &[status]), &mut state).is_empty());
+            let order = talk.set(what, 1, &state);
+            let sent = talk.read(&frame(acknowledged, order[0][6], &[status]), &mut state);
             assert_eq!((parts(&sent[0]), sent.len()), (question.clone(), 1));
+            assert!(talk.read(&frame(acknowledged, order[0][6], &[status]), &mut state).is_empty(), "once per order");
             assert_eq!(state, before);
         }
     }
+}
+
+#[test]
+fn two_quick_switches_are_both_read_back() {
+    let asked = |talk: &mut Box<dyn Talk>, state: &mut State, numbers: [u8; 2]| {
+        let sent = talk.read(&numbers.map(|n| frame(0x8403, n, &[0])).concat(), state);
+        sent.iter().map(|m| parts(m)).collect::<Vec<_>>()
+    };
+    let question = |id| (0x010D, vec![1, id]);
+    for turned in [false, true] {
+        let (mut talk, mut state) = talked("OnePlus Buds 3");
+        let mut numbers = [What::LowDelay, What::InEar].map(|what| talk.set(what, 1, &state)[0][6]);
+        let mut wanted = [question(6), question(4)];
+        if turned {
+            numbers.reverse();
+            wanted.reverse();
+        }
+        assert_eq!(asked(&mut talk, &mut state, numbers), wanted);
+    }
+    // Some realme answer with a number of their own: then the order sent first is meant.
+    let (mut talk, mut state) = talked("realme Buds Air7");
+    talk.set(What::LowDelay, 1, &state);
+    talk.set(What::InEar, 1, &state);
+    assert_eq!(asked(&mut talk, &mut state, [0xF0, 0xF1]), [question(6), question(4)]);
+    assert!(asked(&mut talk, &mut state, [0xF0, 0xF1]).is_empty());
+    // Orders that are never confirmed don't pile up.
+    for _ in 0..1000 {
+        talk.set(What::LowDelay, 1, &state);
+    }
+    let sent: usize = (0..1000).map(|_| talk.read(&frame(0x8403, 0xFF, &[0]), &mut state).len()).sum();
+    assert!(sent <= 16, "{sent}");
 }
 
 #[test]
@@ -478,7 +570,7 @@ fn rubbish_does_no_harm() {
         for bytes in [&rubbish[..], &requests, &[0xAA; 100_000], &[0xFF; 20_000], &[0; 20_000]] {
             let (mut talk, mut state) = open(name);
             let sent = talk.read(bytes, &mut state);
-            assert!(sent.len() <= 16, "{}", sent.len());
+            assert!(sent.len() <= 8, "{}", sent.len());
             sent.iter().for_each(|m| allowed(m));
             sane(&state);
             for _ in 0..140 {
@@ -503,7 +595,7 @@ fn other_messages_and_slices_are_passed_over() {
     long.extend([0x41; 0x86]);
     for strange in [
         long, hex("AA3700000402033500F47B22636D64223A22666163746F72795F7265736574222C2265617273696465223A2252222C22636F756E74223A327D"),
-        hex("aa0a 01 00 00 0581 01 0300 00"), frame(0x8105, 1, b"\0\x01138"), frame(0x810C, 1, &[0, 1, 1, 0]), frame(0x810C, 1, &[0, 1, 1, 3]), frame(0x810C, 1, &[0, 1]),
+        hex("aa0a 01 00 00 0581 01 0300 00"), frame(0x8105, 1, b"\0\x01138"), frame(0x810C, 1, &[0, 1]),
         frame(0x810C, 1, &[0]), frame(0x810F, 1, &[]), frame(0x810F, 1, &[1, 1]), frame(0x810D, 1, &[0, 1, 6, 2]), frame(0x810D, 1, &[0, 1, 0x18, 1]), frame(0x0503, 1, &[9]),
         frame(0x0204, 1, &[5, 0, 0, 1]), frame(0x0204, 1, &[]),
     ] {

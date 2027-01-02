@@ -139,6 +139,67 @@ fn other_boat_models_get_only_what_is_sure() {
     assert_eq!(talk("boAt Rockerz 333").hello(), [hex("05 5A 03 00 D6 0C 00"), hex("05 5A 02 00 00 0D")]);
 }
 
+/// Chooses, lets the earphones answer how things are now, and gives back what is then written.
+fn wish(t: &mut dyn Talk, s: &mut State, what: What, word: &str, now: &str) -> Vec<u8> {
+    let question = hex("05 5a 02 00 0a 00");
+    assert_eq!(choose(t, s, what, word), [question.clone()], "asks first");
+    let answer = hex(&format!("05 5B 06 00 0A 00 00 {now}"));
+    let mut sent = t.read(&answer, s);
+    assert_eq!((sent.len(), sent.pop()), (2, Some(question)), "read back");
+    assert!(t.read(&answer, s).is_empty(), "only once");
+    sent.remove(0)
+}
+
+#[test]
+fn technics_quick_orders_old_orders_and_touch() {
+    let mut t = talk("EAH-AZ100");
+    let (mut s, _) = play(&mut *t, &AZ100);
+    choose(&mut *t, &s, What::Noise, "Off");
+    choose(&mut *t, &s, What::Strength, "25 %");
+    assert_eq!(t.read(&hex(AZ100[5]), &mut s)[0], hex("055a05000b0000194c"), "both");
+    // Changed by touch: what it says then is not known, so it is asked for, but not without end.
+    let touch = "05 5D 06 00 0A 00 00 02 64 4C".repeat(50);
+    assert_eq!(t.read(&hex(&touch), &mut s), [hex("05 5a 02 00 0a 00")]);
+    assert_eq!(now(&s, What::Noise), Some("Noise cancelling"));
+    // An order that was not answered in time is not carried out later.
+    let long_ago = Instant::now().checked_sub(std::time::Duration::from_secs(7));
+    let mut t = Technics { model: "EAH-AZ100", sure: true, wishes: [Some(0), None, None], wished: long_ago, ..Default::default() };
+    assert!(t.read(&hex(AZ100[5]), &mut s).is_empty());
+    // Nor one that can't be written with levels that are no levels.
+    choose(&mut t, &s, What::Noise, "Off");
+    assert!(t.read(&hex("05 5B 06 00 0A 00 00 01 C8 4C"), &mut s).is_empty());
+}
+
+#[test]
+fn technics_refusals_clear_what_was_asked() {
+    let mut t = talk("EAH-AZ100");
+    let (mut s, _) = play(&mut *t, &AZ100);
+    t.ask();
+    // The first has an answer, the second refuses.
+    t.read(&hex("05 5B 03 00 D6 0C 00 05 5B 03 00 D6 0C 01"), &mut s);
+    assert_eq!((s.left, s.right), (full(80), None));
+    t.read(&hex("05 5B 03 00 3A 00 01 05 5B 03 00 0A 00 01"), &mut s);
+    assert_eq!((now(&s, What::Noise), now(&s, What::Ambient), now(&s, What::LowDelay)), (None, None, None));
+    t.ask();
+    t.read(&hex("05 5B 03 00 D6 0C 01"), &mut s);
+    assert_eq!(s.left, None);
+}
+
+#[test]
+fn lucid_asks_when_something_was_changed_by_touch() {
+    let mut t = talk("Nirvana Lucid");
+    let (mut s, _) = play(&mut *t, &LUCID);
+    for kind in ["5C", "5D"] {
+        let notice = format!("05 {kind} 05 00 01 09 05 00 00").repeat(50);
+        let sent = talk("Nirvana Lucid").read(&hex(&notice), &mut s);
+        assert_eq!(sent, [hex("05 5A 04 00 01 09 05 00")]);
+    }
+    assert!(talk("Rockerz 333").read(&hex("05 5D 05 00 01 09 05 00 00"), &mut s).is_empty());
+    // Refused: unknown. The other earphone's battery is still known.
+    t.read(&hex("05 5B 08 00 01 09 05 00 FF 03 00 00 05 5B 03 00 D6 0C 01"), &mut s);
+    assert_eq!((now(&s, What::Noise), s.whole), (None, full(96)));
+}
+
 #[test]
 fn technics_is_read() {
     let mut t = talk("EAH-AZ100");
@@ -161,12 +222,12 @@ fn technics_switches_and_keeps_the_levels() {
     let mut t = talk("EAH-AZ100");
     let (mut s, _) = play(&mut *t, &AZ100);
     assert_eq!(choose(&mut *t, &s, What::LowDelay, "Steady sound")[0], hex("055a03003b0001"));
-    assert_eq!(choose(&mut *t, &s, What::Noise, "Noise cancelling")[0], hex("055a05000b0001354c"));
-    t.read(&hex("05 5B 06 00 0A 00 00 01 64 4C"), &mut s);
-    assert_eq!(choose(&mut *t, &s, What::Noise, "Off")[0], hex("055a05000b0000644c"));
+    assert_eq!(wish(&mut *t, &mut s, What::Noise, "Noise cancelling", "01 35 4C"), hex("055a05000b0001354c"));
+    assert_eq!(wish(&mut *t, &mut s, What::Noise, "Off", "01 64 4C"), hex("055a05000b0000644c"));
     assert_eq!(now(&s, What::Strength), Some("100 %"));
-    assert_eq!(choose(&mut *t, &s, What::Ambient, "50 %")[0], hex("055a05000b00016432"));
-    assert_eq!(choose(&mut *t, &s, What::Strength, "25 %")[0], hex("055a05000b0001194c"));
+    assert_eq!(wish(&mut *t, &mut s, What::Ambient, "50 %", "01 64 4C"), hex("055a05000b00016432"));
+    // It was turned off by touch in the meantime, and stays off.
+    assert_eq!(wish(&mut *t, &mut s, What::Strength, "25 %", "00 64 4C"), hex("055a05000b0000194c"));
 }
 
 #[test]
@@ -202,7 +263,7 @@ fn lucid_unknown_answers_and_no_endless_questions() {
     t.hello();
     let (mut s, _) = play(&mut *t, &LUCID);
     // Nobody asked for these.
-    for m in [LUCID[2], "05 5D 08 00 01 09 05 00 00 03 00 00", "05 5D 04 00 06 0E 00 0B"] {
+    for m in [LUCID[2], "05 5D 04 00 06 0E 00 0B"] {
         assert!(t.read(&hex(&m.repeat(50)), &mut s).is_empty(), "{m}");
     }
     t.read(&hex("05 5B 08 00 01 09 05 00 00 77 00 00 05 5B 06 00 01 09 06 00 00 09 05 5B 04 00 21 03 01 07"), &mut s);
@@ -223,5 +284,5 @@ fn technics_unknown_answers_clear_the_old_ones() {
     assert_eq!((now(&s, What::Noise), s.left, s.right, s.case), (None, full(80), None, None));
     assert!(s.controls.iter().all(|c| !matches!(c.what, What::Strength | What::Ambient)));
     // The unknown mode is not sent back, but one that is known can be chosen.
-    assert_eq!(choose(&mut *t, &s, What::Noise, "Off")[0], hex("055a05000b0000354c"));
+    assert_eq!(wish(&mut *t, &mut s, What::Noise, "Off", "07 35 4C"), hex("055a05000b0000354c"));
 }

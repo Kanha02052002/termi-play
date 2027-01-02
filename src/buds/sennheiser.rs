@@ -48,6 +48,8 @@ const ADAPTIVE: u8 = 3;
 #[derive(Clone, Copy, PartialEq)]
 enum Noise {
     None,
+    /// Cancelling or transparency. This one is never off.
+    On,
     /// Cancelling, transparency, off.
     Plain,
     /// Adaptive or by hand, with a level from cancelling to surroundings. This one can't be off.
@@ -76,7 +78,7 @@ static MODELS: [Model; 9] = [
     model(&["M5AEBT"], "MOMENTUM 5", Noise::LevelOff, true, false),
     model(&["HDB 630", "HDBT"], "HDB 630", Noise::LevelOff, true, true),
     model(&["ACPAEBT", "ACP1"], "ACCENTUM Plus", Noise::Level, true, false),
-    model(&["ACAEBT", "AC1"], "ACCENTUM", Noise::Plain, true, false),
+    model(&["ACAEBT", "AC1"], "ACCENTUM", Noise::On, true, false),
     model(&["ATW1"], "ACCENTUM True Wireless", Noise::Plain, false, false),
     model(&["MTW3"], "MOMENTUM True Wireless 3", Noise::Plain, false, false),
     model(&["MTW4"], "MOMENTUM True Wireless 4", Noise::Plain, false, false),
@@ -125,11 +127,14 @@ struct Sennheiser {
     /// The groups of news that are still to be asked for. It holds until the connection ends.
     register: Vec<u8>,
     battery: Vec<u8>,
-    charging: bool,
+    /// Of headphones, or of the left and the right earphone. 1 is charging, 2 is charged up.
+    charging: Vec<u8>,
     sensor: bool,
     in_ear: Option<bool>,
     /// The number of bands, and the lowest and highest value. None with older firmware, where other commands differ too.
     bands: Option<[u8; 3]>,
+    /// Bass and curve were asked in this round.
+    asked: bool,
     curve: Option<[i8; 5]>,
     /// 0 is without the equalizer, 1 with it, the others are sounds of their own.
     sound: Option<u8>,
@@ -151,6 +156,14 @@ impl Sennheiser {
         self.known().map_or(Noise::None, |m| m.noise)
     }
 
+    fn noise_values(&self) -> &'static [u16] {
+        match self.noise() {
+            Noise::None => &[],
+            Noise::On | Noise::Plain => &[ANC, HEAR],
+            _ => &[ANC, MODES, LEVEL, HEAR],
+        }
+    }
+
     fn questions(&self) -> Vec<(u16, Vec<u8>)> {
         if self.model.is_none() {
             return vec![(MODEL, message(MODEL, &[]))];
@@ -165,11 +178,7 @@ impl Sennheiser {
             if m.tone {
                 ids.push(SOUND);
             }
-            match m.noise {
-                Noise::None => {}
-                Noise::Plain => ids.extend([ANC, HEAR]),
-                _ => ids.extend([ANC, MODES, LEVEL, HEAR]),
-            }
+            ids.extend(self.noise_values());
         }
         all.extend(ids.into_iter().map(|i| (i, message(i, &[]))));
         all
@@ -179,6 +188,10 @@ impl Sennheiser {
         let mut all = Vec::new();
         let mut add = |what, choices: &[&'static str], now| all.push(Control { what, choices: choices.to_vec(), now });
         match (self.noise(), self.anc, self.adaptive, self.hear) {
+            (Noise::On, anc, _, Some(hear)) => {
+                let now = if hear { Some(1) } else { (anc != Some(false)).then_some(0) };
+                add(What::Noise, &["Noise cancelling", "Transparency"], now);
+            }
             (Noise::Plain, Some(anc), _, Some(hear)) => {
                 let now = if hear { 1 } else if anc { 0 } else { 2 };
                 add(What::Noise, &["Noise cancelling", "Transparency", "Off"], Some(now));
@@ -215,10 +228,18 @@ impl Sennheiser {
 
     fn show_battery(&self, state: &mut State) {
         // 0 is an earphone that doesn't tell, which is not the same as an empty one.
-        let part = |b: u8| (1..=100).contains(&b).then_some(Charge { percent: b, charging: false });
+        let part = |b: u8, charging: bool| (1..=100).contains(&b).then_some(Charge { percent: b, charging });
+        let (left_on, right_on) = match self.charging[..] {
+            [left, right] => (left == 1, right == 1),
+            _ => (false, false),
+        };
+        // What is no longer told is gone.
+        (state.left, state.right, state.case, state.whole) = (None, None, None, None);
         match self.battery[..] {
-            [one] => state.whole = (one <= 100).then_some(Charge { percent: one, charging: self.charging }),
-            [left, right, case] => (state.left, state.right, state.case) = (part(left), part(right), part(case)),
+            [one] => state.whole = (one <= 100).then_some(Charge { percent: one, charging: self.charging.first() == Some(&1) }),
+            [left, right] => (state.left, state.right) = (part(left, left_on), part(right, right_on)),
+            // Nothing tells whether the case is charging.
+            [left, right, case] => (state.left, state.right, state.case) = (part(left, left_on), part(right, right_on), part(case, false)),
             _ => {}
         }
     }
@@ -243,48 +264,53 @@ impl Sennheiser {
             self.register.remove(0);
             return;
         }
-        if kind == REFUSED || self.model.is_none() {
+        if self.model.is_none() {
             return;
         }
+        // A refusal is like an answer that says nothing.
+        let p = if kind == REFUSED { &[] } else { p };
         let on = match p {
             [b @ 0..=1] => Some(*b == 1),
             _ => None,
         };
-        match (id, p) {
-            (BATTERY, [_] | [_, _, _]) => {
-                self.battery = p.to_vec();
-                return self.show_battery(state);
-            }
-            // 2 is charged up.
-            (CHARGING, [b] | [b, _]) => {
-                self.charging = *b == 1;
-                return self.show_battery(state);
-            }
-            _ => {}
+        if matches!(id, BATTERY | CHARGING) {
+            *(if id == BATTERY { &mut self.battery } else { &mut self.charging }) = p.to_vec();
+            return self.show_battery(state);
         }
         let Some(m) = self.known() else { return };
         match (id, p) {
-            (WORN, [b]) if m.band => state.worn = match b {
-                2 => Some([false; 2]),
-                3 => Some([true; 2]),
+            (WORN, _) if m.band => state.worn = match p {
+                [2] => Some([false; 2]),
+                [3] => Some([true; 2]),
                 _ => None,
             },
             (SENSOR, _) => self.sensor = on == Some(true),
             (IN_EAR, _) => self.in_ear = on,
-            (BANDS, [count, low, high, ..]) if kind == ANSWER => {
-                self.bands = Some([*count, *low, *high]);
+            (BANDS, _) if kind != NEWS => {
+                self.bands = p.first_chunk().copied();
+                let Some([count, ..]) = self.bands.filter(|_| !self.asked) else {
+                    state.controls = self.controls();
+                    return;
+                };
+                self.asked = true;
                 self.queue.add(BASS, message(BASS, &[]));
-                if m.tone && *count == 5 {
+                if m.tone && count == 5 {
                     self.queue.add(CURVE, message(CURVE, &[0]));
                 }
             }
-            (CURVE | CURVE_NEWS, [a, b, c, d, e]) if (id == CURVE) == (kind == ANSWER) => self.curve = Some([*a, *b, *c, *d, *e].map(|g| g as i8)),
-            (SOUND, [0, mode]) => self.sound = Some(*mode),
+            (CURVE | CURVE_NEWS, _) if (id == CURVE) == (kind != NEWS) => self.curve = p.try_into().ok().map(|c: [u8; 5]| c.map(|g| g as i8)),
+            (SOUND, _) => self.sound = match p {
+                [0, mode] => Some(*mode),
+                _ => None,
+            },
             (BASS, _) => self.bass = on,
             (ANC, _) => self.anc = on,
             (HEAR, _) => self.hear = on,
-            (MODES, _) if p.len() % 2 == 0 => self.adaptive = p.chunks_exact(2).find(|c| c[0] == ADAPTIVE && c[1] <= 1).map(|c| c[1] == 1),
-            (LEVEL, [l]) => self.level = (*l <= 100).then_some(*l),
+            (MODES, _) => self.adaptive = p.chunks_exact(2).find(|c| p.len() % 2 == 0 && c[0] == ADAPTIVE && c[1] <= 1).map(|c| c[1] == 1),
+            (LEVEL, _) => self.level = match p {
+                [l @ 0..=100] => Some(*l),
+                _ => None,
+            },
             _ => return,
         }
         state.controls = self.controls();
@@ -362,6 +388,9 @@ impl Talk for Sennheiser {
         let (on, off) = ((SET_ANC, vec![1]), (SET_ANC, vec![0]));
         let (hear, no_hear) = ((SET_HEAR, vec![1]), (SET_HEAR, vec![0]));
         let steps = match (what, self.noise(), choice) {
+            (What::Noise, Noise::On, 0) if self.anc == Some(false) => vec![no_hear, on],
+            (What::Noise, Noise::On, 0) => vec![no_hear],
+            (What::Noise, Noise::On, _) => vec![hear],
             (What::Noise, Noise::Plain, 0) => vec![no_hear, on],
             (What::Noise, Noise::Plain, 1) => vec![hear],
             (What::Noise, Noise::Plain, _) => vec![no_hear, off],
@@ -399,10 +428,19 @@ impl Talk for Sennheiser {
             }
             _ => return Vec::new(),
         };
-        self.queue.switch(what, steps.into_iter().map(|(id, contents)| (id, message(id, &contents))).collect())
+        // One value can change others, and a refusal in the middle leaves them half way.
+        let questions: Vec<(u16, &[u8])> = match what {
+            What::Tone => vec![(SOUND, &[]), (CURVE, &[0])],
+            What::Bass => vec![(BASS, &[])],
+            What::InEar => vec![(IN_EAR, &[])],
+            _ => self.noise_values().iter().map(|i| (*i, &[][..])).collect(),
+        };
+        let steps = steps.into_iter().map(|(id, contents)| (id, message(id, &contents))).collect();
+        self.queue.switch(what, steps, false, questions.into_iter().map(|(id, contents)| (id, message(id, contents))).collect())
     }
 
     fn ask(&mut self) -> Vec<Vec<u8>> {
+        self.asked = false;
         let all = self.questions();
         self.queue.start(all)
     }

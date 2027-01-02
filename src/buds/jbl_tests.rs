@@ -156,6 +156,8 @@ fn rubbish_never_hurts_and_little_is_kept() {
             assert!(t.buf.len() <= LONGEST);
         }
         t.read(&[0xaa; 100_000], &mut s);
+        t.read(&noise, &mut s);
+        assert!(t.buf.capacity() <= 8192);
         t.read(&[0xaa, RECORDS].repeat(50_000), &mut s);
         assert!(t.buf.len() <= LONGEST);
         assert!([s.left, s.right, s.case, s.whole].iter().flatten().all(|c| c.percent <= 100));

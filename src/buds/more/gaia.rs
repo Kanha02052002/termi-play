@@ -2,7 +2,7 @@
 //! A question `03 xx` is answered by `83 xx`, 00 and the value; other earphones than these may mean something else by a number,
 //! so each brand has its own table. What a model doesn't have, it doesn't answer, and then it isn't shown.
 use super::super::{State, Talk, What};
-use super::{Cut, ON_OFF, Pieces, SERIAL, charge, hide, known, percent, said, show, wanted};
+use super::{Cut, ON_OFF, Pieces, SERIAL, charge, hide, known, percent, said, show, unsure, wanted};
 
 #[derive(Clone, Copy)]
 pub struct Row {
@@ -61,6 +61,12 @@ impl Gaia {
         let value = match value {
             [0, value @ ..] => value,
             [_, ..] if battery.is_some() => &[0],
+            [_, ..] => {
+                if let Some(row) = self.rows.iter().find(|r| r.get == command) {
+                    unsure(state, row.what);
+                }
+                return;
+            }
             _ => return,
         };
         if let Some(part) = battery {

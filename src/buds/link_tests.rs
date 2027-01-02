@@ -63,13 +63,20 @@ impl Talk for Letters {
             b'r' => s.right = c,
             b'c' => s.case = c,
             b'n' => s.controls = vec![Control { what: What::Noise, choices: vec!["Off", "On"], now: Some(n as usize) }],
+            b't' => s.controls = vec![Control { what: What::TwoDevices, choices: vec!["Off", "On"], now: Some(n as usize) }],
+            b'a' => s.controls = vec![Control { what: What::Ambient, choices: vec!["1", "2"], now: None }],
+            // A question: the order goes out as its answer.
+            b'q' => return vec![b"order".to_vec()],
             b'f' => return vec![vec![0; 10]; 500],
             b'w' => s.worn = Some([true, false]),
             _ => {}
         }
         vec![]
     }
-    fn set(&mut self, _: What, choice: usize, _: &State) -> Vec<Vec<u8>> {
+    fn set(&mut self, what: What, choice: usize, _: &State) -> Vec<Vec<u8>> {
+        if what == What::Ambient {
+            return vec![];
+        }
         vec![format!("set{choice}").into_bytes()]
     }
     fn ask(&mut self) -> Vec<Vec<u8>> {
@@ -257,6 +264,66 @@ fn a_switch_counts_when_the_earphones_confirm_it() {
     b.later(2);
     b.until("told", |b| b.news.iter().any(|n| matches!(n, News::Unheeded(What::Noise))));
     assert!(b.w.view.wish.is_none() && b.w.view.controls[0].now == Some(1));
+}
+
+#[test]
+fn a_break_after_two_devices_is_no_failure() {
+    let mut b = Bench::on("Letters");
+    b.says("t0");
+    b.until("switch", |b| !b.w.view.controls.is_empty());
+    b.news.clear();
+    b.order(Order::Set(What::TwoDevices, 1));
+    b.until("sent", |b| b.sent("set1") == 1);
+    b.later(4);
+    b.with(|m| m.ends = true);
+    b.until("over", |b| b.w.call.is_none());
+    assert_eq!(b.w.view.line, Line::Connecting);
+    // Not there yet: still no failure.
+    b.later(2);
+    b.until("tried again", |b| b.sent("hello") == 2 && b.w.call.is_none());
+    b.with(|m| m.ends = false);
+    b.says("t1");
+    b.later(2);
+    b.until("back", |b| b.w.view.line == Line::On && b.w.view.controls.iter().any(|c| c.now == Some(1)));
+    assert!(b.news.iter().all(|n| match n {
+        News::View(v) => !matches!(v.line, Line::Waiting(_)),
+        _ => false,
+    }));
+    // Long after it, an end is an end.
+    for _ in 0..4 {
+        b.later(10);
+        b.step(None);
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    b.with(|m| m.ends = true);
+    b.until("lost", |b| b.w.view.line == Line::Waiting(No::Lost));
+}
+
+#[test]
+fn what_cannot_be_sent_now_is_told_as_that() {
+    let mut b = Bench::on("Letters");
+    b.says("a");
+    b.until("switch", |b| !b.w.view.controls.is_empty());
+    b.order(Order::Set(What::Ambient, 1));
+    b.until("told", |b| b.news.iter().any(|n| matches!(n, News::Unsent(What::Ambient))));
+    assert!(b.w.view.wish.is_none() && !b.news.iter().any(|n| matches!(n, News::Unheeded(_))));
+}
+
+#[test]
+fn an_order_that_follows_an_answer_goes_out_and_is_read_back() {
+    let mut b = Bench::on("Letters");
+    b.says("n0");
+    b.until("switch", |b| !b.w.view.controls.is_empty());
+    b.order(Order::Set(What::Noise, 1));
+    b.until("wish", |b| b.w.view.wish.is_some());
+    b.later(1);
+    b.until("read back", |b| b.sent("ask") == 1);
+    b.says("q");
+    b.until("the order", |b| b.sent("order") == 1);
+    b.later(1);
+    b.until("read back again", |b| b.sent("ask") == 2);
+    b.says("n1");
+    b.until("done", |b| b.w.view.wish.is_none() && b.w.view.controls[0].now == Some(1));
 }
 
 #[test]

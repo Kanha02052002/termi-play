@@ -1,6 +1,6 @@
 //! Xiaomi and Redmi: `FE DC BA`, flags, command, length, content, `EF`. There is no checksum, so every value is looked at twice.
 //! Only the Redmi Buds 6 Lite: it answers without a login. The others want one first whose numbers come out of Xiaomi's app.
-//! Sources: CREDITS.md. Tried with real earphones by their authors, not yet by TermiPlay.
+//! Sources: CREDITS.md. Measured by others on this one model; not tried by TermiPlay.
 use super::{Charge, Control, State, Talk, What};
 
 /// Xiaomi's own, which phones and watches may have too: the name has to decide.

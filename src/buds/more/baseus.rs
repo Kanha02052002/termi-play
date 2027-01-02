@@ -85,7 +85,7 @@ struct Baseus {
     model: &'static str,
     kind: Kind,
     pieces: Pieces,
-    /// What the BP1 Ultra keeps while it is not in use.
+    /// What they last said, for when it is turned on again. FF, to the BP1 Pro, leaves the strength as it is.
     strength: u8,
     ambient: u8,
     bass: u8,
@@ -132,7 +132,9 @@ impl Baseus {
                 } else {
                     hide(state, What::Strength);
                 }
-                if ultra && table.iter().any(|t| t.1 == strength) {
+                // The BP1 Pro says its strength only while it is in use.
+                let keep = if ultra { table.iter().any(|t| t.1 == strength) } else { mode == 1 && strength <= 0x68 };
+                if keep {
                     self.strength = strength;
                 }
                 match *rest {
@@ -217,7 +219,7 @@ impl Talk for Baseus {
 pub fn find(name: &str, _services: &[u128]) -> Option<Box<dyn Talk>> {
     let model = known(name, "Baseus", &MODELS.iter().map(|m| m.0).collect::<Vec<_>>())?;
     let kind = MODELS.iter().find(|m| m.0 == model)?.1;
-    Some(Box::new(Baseus { model, kind, pieces: Pieces::default(), strength: 0x68, ambient: 1, bass: 1 }))
+    Some(Box::new(Baseus { model, kind, pieces: Pieces::default(), strength: if kind == Kind::Ultra { 0x68 } else { 0xff }, ambient: 1, bass: 1 }))
 }
 
 #[cfg(test)]
