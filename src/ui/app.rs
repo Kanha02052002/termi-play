@@ -3,6 +3,7 @@
 use super::paint::{cut, width};
 use super::theme::{self, THEMES};
 use super::vis::{self, BANDS};
+mod apple;
 mod hearing;
 mod mend;
 mod pages;
@@ -86,6 +87,8 @@ pub enum ListId {
     /// All music in the user's folders.
     Local,
     Downloads,
+    /// A public list, "apple:us/album/1", or one of the user's library, "apple:me/p.1".
+    Apple(String),
 }
 
 impl ListId {
@@ -95,7 +98,7 @@ impl ListId {
             ListId::Local => "local".into(),
             ListId::Downloads => "downloads".into(),
             ListId::Own(n) => format!("own:{n}"),
-            ListId::Spotify(s) | ListId::YouTube(s) => s.clone(),
+            ListId::Spotify(s) | ListId::YouTube(s) | ListId::Apple(s) => s.clone(),
         }
     }
 }
@@ -245,6 +248,9 @@ pub enum Event {
     Described(Box<crate::mood::words::Answer>),
     /// The colours of a song's cover.
     Tones(Track, super::ambient::Tones),
+    /// Whether a login for Apple Music lies on this PC.
+    AppleKept(bool),
+    AppleForgot(Result<(), String>),
     Tube(u64, Result<crate::tube::Answer, String>),
     /// The next song comes in by itself at this second, or doesn't.
     Mixing(Track, Option<f64>),
@@ -387,7 +393,7 @@ impl Ask {
             Ask::Cookies => "Path of your cookies file, then enter",
             Ask::NewList => "Name of the new playlist, then enter",
             Ask::Rename => "New name of this playlist, then enter",
-            Ask::Import => "Path of a .zip, .json, .m3u8, .csv or .txt file, then enter",
+            Ask::Import => "Path of a .zip, .json, .m3u8, .csv, .txt or .xml file, then enter",
             Ask::Folder => "Path of a folder with music, then enter",
             Ask::SaveDir => "Path of the folder for downloads, then enter",
             Ask::SaveName => "File name, made of {artist} {title} {list}, then enter",
@@ -502,6 +508,8 @@ pub enum Job {
     KeepList,
     StopSaving,
     ClearDone,
+    AppleIn,
+    AppleOut,
     Together(together::Near),
     Hearing(HearJob),
     Focus(focus::FocusJob),
@@ -604,7 +612,8 @@ struct Under {
 }
 
 enum Step {
-    Queue,
+    /// The step of the queue with this number. The queue keeps fewer of them, so it may be gone.
+    Queue(u64),
     /// Songs that were put into this playlist together.
     Put(u64, Vec<Track>),
     Equalizer(Equalizer),
@@ -841,6 +850,7 @@ pub struct App {
     pub wave: [f32; crate::dsp::WAVE],
     /// Runs faster the more the music does.
     pub travel: f64,
+    pub apple: apple::Apple,
     /// The colours of the cover, and the light around the edges.
     pub ambient: super::ambient::Ambient,
     pub hear: Hear,
@@ -1016,6 +1026,7 @@ impl App {
             mixing: Default::default(),
             set,
             library,
+            apple: Default::default(),
         };
         a.set.volume = a.set.volume.min(MAX_VOLUME);
         a.shelve(Service::Spotify, Vec::new());
@@ -1160,17 +1171,17 @@ impl App {
 
     fn linked(t: &str) -> bool {
         let t = t.trim();
-        !t.contains(' ') && (t.starts_with("https://") || t.starts_with("http://") || youtube::is_address(t) || crate::spotify::address(t).is_some() || t.starts_with("open.spotify.com/"))
+        crate::apple::asked(t).is_some() || !t.contains(' ') && (t.starts_with("https://") || t.starts_with("http://") || youtube::is_address(t) || crate::spotify::address(t).is_some() || t.starts_with("open.spotify.com/") || t.starts_with("music.apple.com/"))
     }
 
     /// The playlist or album in the pasted address.
     fn link(&self) -> Option<ListId> {
-        youtube::list_id(&self.text).map(ListId::YouTube).or_else(|| crate::spotify::address(&self.text).filter(|u| !u.contains(":track:")).map(ListId::Spotify))
+        youtube::list_id(&self.text).map(ListId::YouTube).or_else(|| crate::spotify::address(&self.text).filter(|u| !u.contains(":track:")).map(ListId::Spotify)).or_else(|| self.apple_link()?.list.map(ListId::Apple))
     }
 
     /// The service of the single song in the pasted address.
     fn link_song(&self) -> Option<Service> {
-        if youtube::song_id(&self.text).is_some() { Some(Service::YouTube) } else { crate::spotify::address(&self.text).filter(|u| u.contains(":track:")).map(|_| Service::Spotify) }
+        if youtube::song_id(&self.text).is_some() { Some(Service::YouTube) } else { crate::spotify::address(&self.text).filter(|u| u.contains(":track:")).map(|_| Service::Spotify).or_else(|| self.apple_link()?.song.map(|_| Service::Apple)) }
     }
 
     fn matches<'a>(&'a self) -> impl Iterator<Item = (usize, &'a Track)> {
@@ -1192,7 +1203,7 @@ impl App {
 
     /// Where the song of a link is looked for: without Spotify its songs come from YouTube.
     fn found_by(&self, s: Service) -> Service {
-        if self.spotify_in() { s } else { Service::YouTube }
+        if self.spotify_in() && s != Service::Apple { s } else { Service::YouTube }
     }
 
     pub fn spotify_in(&self) -> bool {
@@ -1273,6 +1284,7 @@ impl App {
             }
             o.push(Row::Blank);
         }
+        o.append(&mut self.apple_lists());
         o.push(Row::Do(Job::AddLink, "Add a link".into(), None));
         o
     }
@@ -1310,14 +1322,19 @@ impl App {
 
     fn search_rows(&self) -> Vec<Row<'_>> {
         if self.text.trim().is_empty() {
-            return ["", "Type a song or artist, or paste a YouTube or Spotify link."].iter().map(|s| Row::Note(s.to_string())).collect();
+            return ["", "Type a song or artist, or paste a link from YouTube, Spotify or Apple Music."].iter().map(|s| Row::Note(s.to_string())).collect();
+        }
+        if let Some(Err(e)) = crate::apple::asked(&self.text) {
+            return vec![Row::Warn(e.into())];
         }
         if self.is_link() {
             let (song, list) = (self.link_song(), self.link());
             let mut o = Vec::new();
             if let Some(s) = song {
                 let by = self.found_by(s);
-                o.push(Row::Service(by, if by == s { "SONG FROM YOUR LINK" } else { "YOUR SPOTIFY SONG ON YOUTUBE" }.into()));
+                // A song of Apple Music stays itself: where it plays from is found out when it starts.
+                let apple = s == Service::Apple;
+                o.push(Row::Service(if apple { s } else { by }, if apple || by == s { "SONG FROM YOUR LINK" } else { "YOUR SPOTIFY SONG ON YOUTUBE" }.into()));
                 match &self.found[slot(by)].songs {
                     None => o.push(Row::Note("  Getting the song...".into())),
                     Some(Err(e)) => o.push(Row::Warn(format!("  {e}"))),
@@ -1330,11 +1347,12 @@ impl App {
                     ListId::YouTube(i) if i.starts_with("RD") && !crate::youtube::made_by_hand(i) => (Service::YouTube, "mix"),
                     ListId::YouTube(_) => (Service::YouTube, "playlist"),
                     ListId::Spotify(u) if u.contains(":album:") => (Service::Spotify, "album"),
+                    ListId::Apple(u) => (Service::Apple, if u.contains("/album/") { "album" } else { "playlist" }),
                     _ => (Service::Spotify, "playlist"),
                 };
                 o.push(Row::Do(Job::OpenLink, if song.is_some() { format!("Open the {what} it belongs to") } else { format!("Open this {} {what}", s.name()) }, Some(s)));
             } else if song.is_none() {
-                o.push(Row::Note("This link isn't a song, album or playlist from YouTube or Spotify.".into()));
+                o.push(Row::Note("This link isn't a song, album or playlist from YouTube, Spotify or Apple Music.".into()));
                 o.push(Row::Note("With a short link, open it in the browser first and copy the full address.".into()));
             }
             return o;
@@ -1374,7 +1392,7 @@ impl App {
 
     /// The playlists of a group: made here, Spotify, YouTube.
     pub fn group(&self, g: usize) -> impl Iterator<Item = usize> + '_ {
-        let of = [None, Some(Service::Spotify), Some(Service::YouTube)][g];
+        let of = [None, Some(Service::Spotify), Some(Service::YouTube), Some(Service::Apple)][g];
         // A list from a link that is still loading has no name yet.
         let ready = |f: &Shelf| !f.guest && !(f.name == "New playlist" && Some(&f.id) == self.loading.as_ref());
         self.shelves.iter().enumerate().filter(move |(_, f)| f.service == of && ready(f)).map(|(i, _)| i)
@@ -1384,7 +1402,7 @@ impl App {
         let mut o = vec![Row::Head("PLAYLISTS".into(), String::new())];
         for g in 0..3 {
             o.push(Row::Fold(g));
-            if self.set.closed[g] {
+            if self.is_closed(g) {
                 continue;
             }
             o.extend(self.group(g).map(Row::Shelf));
@@ -1397,11 +1415,12 @@ impl App {
                 },
             }
         }
+        o.append(&mut self.apple_tree());
         o
     }
 
     fn toggle_group(&mut self, g: usize) {
-        self.held(0, |a| a.set.closed[g] = !a.set.closed[g]);
+        self.held(0, |a| a.turn_group(g));
         self.cmds.push(Cmd::Save);
     }
 
@@ -1644,7 +1663,7 @@ impl App {
 
     fn manage_rows(&self) -> Vec<Row<'_>> {
         let n = |s: Service| self.list.tracks.iter().filter(|t| t.service == s).count();
-        let mut o = vec![Row::Blank, Row::Note(format!("{}: {} from Spotify, {} from YouTube, {} on this PC", cut(&self.list.name, 40), n(Service::Spotify), n(Service::YouTube), n(Service::Local)))];
+        let mut o = vec![Row::Blank, Row::Note(format!("{}: {} from Spotify, {} from YouTube, {}{} on this PC", cut(&self.list.name, 40), n(Service::Spotify), n(Service::YouTube), Some(n(Service::Apple)).filter(|n| *n > 0).map_or(String::new(), |n| format!("{n} from Apple Music, ")), n(Service::Local)))];
         if self.shelves[self.open].guest {
             o.extend([Row::Blank, Row::Do(Job::KeepList, "Keep it in my playlists".into(), None)]);
         }
@@ -1730,11 +1749,9 @@ impl App {
             Row::Do(Job::Linking(Service::Spotify), format!("Spotify: {}", if self.linked[0] { "linked" } else { "link it with your own key" }), Some(Service::Spotify)),
             Row::Do(Job::Linking(Service::YouTube), format!("YouTube: {}", if self.linked[1] { "linked" } else { "link it with your own key" }), Some(Service::YouTube)),
             Row::Blank,
-            Row::Account(None, "Apple Music".into(), "not available".into()),
-            Row::Note("Apple's player only runs on its own platforms and on web pages.".into()),
-            Row::Blank,
-            Row::Note(format!("Memory in use: {} MB", self.memory)),
         ]);
+        o.append(&mut self.apple_account());
+        o.extend([Row::Blank, Row::Note(format!("Memory in use: {} MB", self.memory))]);
         o
     }
 
@@ -2081,19 +2098,41 @@ impl App {
 
     fn add(&mut self, t: &Track, first: bool) {
         let uid = self.held(0, |a| a.queue.add(t, first));
-        self.undo.push(Step::Queue);
+        self.queue_step();
         self.flash = Some((uid, self.t));
         self.say(format!("{}: {}. Press u to undo.", if first { "Playing next" } else { "Added to the queue" }, cut(&t.title, 50)));
     }
 
     fn remove(&mut self, uid: u64) {
         if let Some(t) = self.held(0, |a| a.queue.remove(uid)) {
-            self.undo.push(Step::Queue);
+            self.queue_step();
             self.say(format!("Removed {}. Press u to undo.", cut(&t.title, 50)));
         }
     }
 
+    /// The queue was changed in a way that it can undo.
+    fn queue_step(&mut self) {
+        self.undo.push(Step::Queue(self.queue.step()));
+    }
+
+    /// The steps of the queue, to be put away with it. What was done to playlists and the equalizer stays.
+    fn queue_steps(&mut self) -> Vec<Step> {
+        let (away, stay) = std::mem::take(&mut self.undo).into_iter().partition(|s| matches!(s, Step::Queue(_)));
+        self.undo = stay;
+        away
+    }
+
+    /// A queue is back with its steps. They go below what was done since, and those of the queue it takes over from are gone.
+    fn steps_back(&mut self, mut kept: Vec<Step>) {
+        self.queue_steps();
+        kept.append(&mut self.undo);
+        self.undo = kept;
+    }
+
     fn undo(&mut self) {
+        while matches!(self.undo.last(), Some(Step::Queue(n)) if !self.queue.can_undo(*n)) {
+            self.undo.pop();
+        }
         match self.undo.pop() {
             None => self.say("There is nothing to undo."),
             Some(Step::Equalizer(e)) => {
@@ -2126,7 +2165,7 @@ impl App {
                     self.say("The playlist this song was in is gone.");
                 }
             }
-            Some(Step::Queue) => match self.held(0, |a| a.queue.undo()) {
+            Some(Step::Queue(_)) => match self.held(0, |a| a.queue.undo()) {
                 Undone::Nothing => self.say("There is nothing to undo."),
                 Undone::Done(m) => self.say(m),
                 Undone::Replay(t) => {
@@ -2157,7 +2196,7 @@ impl App {
             format!("Kept {} in Saved songs.", cut(&t.title, 40))
         };
         if self.shelves[self.open].id == ListId::Saved {
-            let list = Arc::new(List { from: ListId::Saved.key(), name: "Saved songs".into(), tracks: self.library.saved.clone() });
+            let list = self.shared(List { from: ListId::Saved.key(), name: "Saved songs".into(), tracks: self.library.saved.clone() });
             self.held(1, |a| a.list = list);
         }
         self.cmds.push(Cmd::Save);
@@ -2413,7 +2452,7 @@ impl App {
         let playing = self.queue.context.as_ref().map(|c| c.list.clone()).filter(|l| l.from == id.key() && !l.tracks.is_empty() && id != ListId::Saved);
         self.loading = None;
         if let Some(tracks) = kept {
-            self.list = Arc::new(List { from: id.key(), name, tracks });
+            self.list = self.shared(List { from: id.key(), name, tracks });
         } else if let Some(l) = playing {
             self.list = l;
         } else {
@@ -2422,6 +2461,11 @@ impl App {
             self.cmds.push(Cmd::Load(id));
         }
         self.top();
+    }
+
+    /// The list itself when it is here already: each song that was played keeps its whole list.
+    fn shared(&self, l: List) -> Arc<List> {
+        std::iter::once(&self.list).chain(self.queue.lists()).find(|x| x.same(&l)).cloned().unwrap_or_else(|| Arc::new(l))
     }
 
     /// The songs of a list that is on this PC.
@@ -2439,7 +2483,7 @@ impl App {
     fn refresh(&mut self, id: ListId) {
         if self.shelves[self.open].id == id {
             if let Some(tracks) = self.kept_list(&id) {
-                let list = Arc::new(List { from: id.key(), name: self.list.name.clone(), tracks });
+                let list = self.shared(List { from: id.key(), name: self.list.name.clone(), tracks });
                 return self.held(1, |a| a.list = list);
             }
         }
@@ -2458,7 +2502,7 @@ impl App {
         let mut all = vec![Shelf { id: ListId::Saved, name: "Saved songs".into(), service: None, guest: false }];
         all.extend(self.own.all.iter().map(|p| Shelf { id: ListId::Own(p.id), name: p.name.clone(), service: None, guest: false }));
         all.extend([(ListId::Downloads, "Downloads"), (ListId::Local, "My music")].map(|(id, n)| Shelf { id, name: n.into(), service: None, guest: false }));
-        for one in [Service::Spotify, Service::YouTube] {
+        for one in [Service::Spotify, Service::YouTube, Service::Apple] {
             if one == s {
                 all.extend(lists.iter().map(|(id, name)| Shelf { id: id.clone(), name: name.clone(), service: Some(one), guest: false }));
             } else {
@@ -2466,8 +2510,8 @@ impl App {
             }
             // Playlists added by link stay, whoever is signed in.
             for (id, name) in &self.library.playlists {
-                let id = if id.starts_with("spotify:") { ListId::Spotify(id.clone()) } else { ListId::YouTube(id.clone()) };
-                if matches!(id, ListId::Spotify(_)) == (one == Service::Spotify) && !all.iter().any(|f| f.id == id) {
+                let id = apple::kept_id(id);
+                if apple::service_of(&id) == one && !all.iter().any(|f| f.id == id) {
                     all.push(Shelf { id, name: name.clone(), service: Some(one), guest: false });
                 }
             }
@@ -2482,7 +2526,7 @@ impl App {
 
     fn open_link(&mut self, id: ListId) {
         let i = self.shelves.iter().position(|f| f.id == id).unwrap_or_else(|| {
-            let service = if matches!(id, ListId::YouTube(_)) { Service::YouTube } else { Service::Spotify };
+            let service = apple::service_of(&id);
             self.shelves.push(Shelf { id, name: "New playlist".into(), service: Some(service), guest: false });
             self.shelves.len() - 1
         });
@@ -2679,7 +2723,7 @@ impl App {
             Some(i) => {
                 self.open = i;
                 if let Some(p) = self.own_open() {
-                    let list = Arc::new(List { from: ListId::Own(p.id).key(), name: p.name.clone(), tracks: p.tracks.clone() });
+                    let list = self.shared(List { from: ListId::Own(p.id).key(), name: p.name.clone(), tracks: p.tracks.clone() });
                     self.held(1, |a| a.list = list);
                 }
             }
@@ -2885,6 +2929,8 @@ impl App {
             Job::SpotifyOut => {
                 self.accounts[0] = Account::Out;
                 self.shelve(Service::Spotify, Vec::new());
+                // Its page shows songs of the account.
+                (self.homes[0], self.homing[0]) = (None, false);
                 self.cmds.push(Cmd::SignOut(Service::Spotify));
                 self.say("Signed out of Spotify.");
             }
@@ -2902,11 +2948,13 @@ impl App {
                 self.set.youtube = None;
                 self.shelve(Service::YouTube, Vec::new());
                 self.tube_forget();
-                // The accounts lie over the page that was open, and it waits for its songs again.
+                self.cmds.extend([Cmd::SignOut(Service::YouTube), Cmd::Save]);
+                // An answer that is still on its way belongs to the account and never comes.
+                self.homing[1] = false;
+                // The accounts lie over the page that was open, and it waits for its songs again. It is asked for after signing out, or this answer wouldn't come either.
                 if self.page == Page::YouTube && !self.set.tube.all {
                     self.ask_front(Service::YouTube);
                 }
-                self.cmds.extend([Cmd::SignOut(Service::YouTube), Cmd::Save]);
                 self.say("YouTube account disconnected. Search and playing still work.");
             }
             Job::Density => {
@@ -2914,6 +2962,7 @@ impl App {
                 self.cmds.push(Cmd::Save);
                 (0..3).for_each(|p| self.fix(p));
             }
+            Job::AppleIn | Job::AppleOut => self.apple_job(j == Job::AppleIn),
             Job::Together(n) => self.together_job(n),
             Job::Hearing(j) => self.hear_job(j),
             j => self.page_job(j),
@@ -3074,7 +3123,7 @@ impl App {
     pub fn borrow(&mut self, yes: bool) {
         self.borrowed = yes;
         if yes && !std::mem::replace(&mut self.told, true) {
-            self.say("This is the YouTube version. Spotify itself only plays here with Premium.");
+            self.say(if self.now().is_some_and(|t| t.service == Service::Apple) { "This is the YouTube version. Apple's own sound can't play here." } else { "This is the YouTube version. Spotify itself only plays here with Premium." });
         }
     }
 
@@ -3194,7 +3243,7 @@ impl App {
         };
         // On the left, the arrows fold a group of playlists in and out.
         if let (0, Key::Left | Key::Right, Some(&Row::Fold(g))) = (p, k, self.rows(0).get(self.sel[0])) {
-            if self.set.closed[g] == (k == Key::Right) {
+            if self.is_closed(g) == (k == Key::Right) {
                 return self.toggle_group(g);
             }
         }
@@ -3350,7 +3399,7 @@ impl App {
             Key::Char('c') => match self.held(0, |a| a.queue.clear()) {
                 0 => self.say("There is nothing to clear."),
                 n => {
-                    self.undo.push(Step::Queue);
+                    self.queue_step();
                     self.say(format!("Cleared {}. Press u to undo.", count(n, "added song")));
                 }
             },
@@ -3599,7 +3648,7 @@ impl App {
                 let replaces = p.pick.as_ref().is_some_and(|k| self.queue.replaces(k));
                 let skipped = self.held(0, |a| p.pick.map_or(0, |k| a.queue.commit(k)));
                 if replaces {
-                    self.undo.push(Step::Queue);
+                    self.queue_step();
                     self.say("Playing what you described. Press u to go back to what played before.");
                 }
                 // Songs from the quick answers learn their length when they start.
@@ -3619,7 +3668,7 @@ impl App {
                     self.cmds.push(Cmd::Pause(true));
                 }
                 if skipped > 0 {
-                    self.undo.push(Step::Queue);
+                    self.queue_step();
                     self.say(format!("Skipped {}. Press u to undo.", count(skipped, "song")));
                 }
                 self.prep = None;
@@ -3760,7 +3809,7 @@ impl App {
                         let linked = self.shelves[self.open].service.is_some() && self.shelves[self.open].name == "New playlist";
                         if linked {
                             let key = match &id {
-                                ListId::Spotify(s) | ListId::YouTube(s) => s.clone(),
+                                ListId::Spotify(s) | ListId::YouTube(s) | ListId::Apple(s) => s.clone(),
                                 _ => return,
                             };
                             self.shelves[self.open].name = l.name.clone();
@@ -3770,7 +3819,7 @@ impl App {
                             l.name = self.shelves[self.open].name.clone();
                         }
                         l.from = id.key();
-                        self.list = Arc::new(l);
+                        self.list = self.shared(l);
                     }
                     Err(e) => {
                         if self.shelves[self.open].service.is_some() && self.shelves[self.open].name == "New playlist" {
@@ -3795,6 +3844,9 @@ impl App {
                 Ok(l) => self.shelve(s, l),
                 Err(e) => self.warn(e),
             },
+            Event::Account(Service::Apple, a) => self.apple_news(a),
+            Event::AppleKept(yes) => self.held(1, |a| a.apple.kept = yes),
+            Event::AppleForgot(r) => self.apple_forgot(r),
             Event::Account(s, a) => {
                 match &a {
                     Account::Failed(e) => self.warn(format!("{}: {e}", s.name())),
@@ -4028,7 +4080,7 @@ impl App {
         if let Some(Sleep::At(a)) = self.sleep {
             if self.t >= a {
                 self.sleep = None;
-                if self.more || self.sounding() || self.means_to_play() {
+                if self.more || self.sounding() || self.means_to_play() || self.room_plays() {
                     self.set_playing(false);
                     self.say("The sleep timer stopped the music.");
                 }

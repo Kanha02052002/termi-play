@@ -964,7 +964,7 @@ fn a_hearing_test_isnt_disturbed_and_brings_no_music() {
 }
 
 #[test]
-fn a_break_ends_a_repeat_and_leaves_speed_and_pitch() {
+fn a_break_puts_a_repeat_aside_and_leaves_speed_and_pitch() {
     let mut d = Desk::new();
     d.calm(3);
     (d.a.practice.speed, d.a.practice.pitch, d.a.practice.part) = (80, 2, Some((70.0, Some(90.0))));
@@ -974,7 +974,7 @@ fn a_break_ends_a_repeat_and_leaves_speed_and_pitch() {
     assert_eq!((d.now().as_str(), d.a.practice.part), ("calm0", None));
     d.clock(5 * MIN);
     d.pass(5.0);
-    assert_eq!((d.now().as_str(), d.a.practice.part), ("own2", None));
+    assert_eq!((d.now().as_str(), d.a.practice.part), ("own2", Some((70.0, Some(90.0)))));
     assert_eq!((d.a.practice.speed, d.a.practice.pitch), (80, 2));
     // Where nothing takes the song's place, its part goes too.
     d.a.practice.part = Some((70.0, Some(90.0)));

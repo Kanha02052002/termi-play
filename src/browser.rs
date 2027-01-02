@@ -224,21 +224,46 @@ fn kept() -> PathBuf {
     store::data_dir().join("youtube.login")
 }
 
-pub fn keep(login: &str) -> Result<(), String> {
-    store::replace(&kept(), &win::lock(login.as_bytes()).ok_or("Windows couldn't protect the login.")?)
+pub fn keep(login: &str, stop: &AtomicBool) -> Result<(), String> {
+    store::keep_login(stop, || store::replace(&kept(), &win::lock(login.as_bytes()).ok_or("Windows couldn't protect the login.")?))
 }
 
 pub fn read() -> Option<String> {
     String::from_utf8(win::unlock(&std::fs::read(kept()).ok()?)?).ok()
 }
 
-pub fn forget() {
-    let _ = std::fs::remove_file(kept());
+/// False when the login is still there. Another program, such as a virus scanner, may hold the file for a moment.
+pub fn forget() -> bool {
+    let mut gone = false;
+    store::drop_login(|| gone = (0..5).any(|i| {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        std::fs::remove_file(kept()).map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |_| true)
+    }));
+    gone
+}
+
+/// At the start without a YouTube account: delete a login that couldn't be deleted when signing out.
+/// A fresh one may belong to another window that is signing in at this moment.
+pub fn tidy() {
+    if std::fs::metadata(kept()).and_then(|m| m.modified()).is_ok_and(|t| old(t.elapsed().ok())) {
+        forget();
+    }
+}
+
+fn old(age: Option<Duration>) -> bool {
+    age.is_some_and(|a| a > Duration::from_secs(600))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_old_login_is_a_leftover() {
+        assert!(old(Some(Duration::from_secs(601))) && !old(Some(Duration::from_secs(600))) && !old(None));
+    }
 
     #[test]
     fn messages_of_every_length() {

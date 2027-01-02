@@ -26,6 +26,8 @@
 })();
 </script>
 <link rel="stylesheet" href="style.css">
+<!-- Without scripts, what only works with them is left out, and window.png stands in for the drawn window. -->
+<noscript><style>canvas, .stage, .tries, .copy, .round, .themes, #sections a[href="#themes"] { display: none !important; } .walk, .credits { grid-template-columns: minmax(0, 1fr); } .walk li { min-height: 0; padding: 1rem 0; } .walk ol { padding: 0; } .top nav { flex-wrap: wrap; }</style></noscript>
 </head>
 <body>
 <a class="skip" href="#main">Skip to the content</a>
@@ -115,33 +117,56 @@
     </div>
     <ol>
       <li data-to="4" data-view="36,1,70"><h3>One search for both</h3><p>Type a song or paste a link. Spotify, YouTube and your saved songs answer on one page, each song with its logo.</p></li>
-      <li data-to="3" data-view="36,1,62"><h3>Playlists that mix services</h3><p>A Spotify song can sit right after a YouTube one. Carry a playlist over to the other service, or keep it as a file.</p></li>
+      <li data-to="3" data-view="36,1,62"><h3>Playlists that mix services</h3><p>A Spotify song can sit right after a YouTube one. Bring your playlists over from Spotify, also without Premium: copy one in the Spotify app, or drop in a file with all of them.</p></li>
+      <li data-to="2" data-view="37,1,60" class="swap"><h3>Karaoke and practice</h3><p>Press <kbd>y</kbd> and the singer gets quieter, while the lyrics open in the middle. To learn a part, press <kbd>X</kbd> where it starts and again where it ends, and it repeats. <kbd>Y</kbd> makes the song slower or faster at the same pitch, or moves it higher or lower.</p>
+        <div class="tries" role="group" aria-label="Karaoke or practice"><button type="button" aria-pressed="true" data-to="2" data-view="37,1,60">Karaoke</button><button type="button" aria-pressed="false" data-to="13" data-view="0,0,113" data-near="37,1,76">Practice</button></div></li>
+      <li data-to="14" data-view="37,2,76"><h3>Describe what you want to hear</h3><p>Press <kbd>W</kbd> and type “calm, no singing, 2 hours”. TermiPlay makes a queue from your own songs, and says which words it didn't understand. It knows mood, tempo, singing and length, but not kinds of music such as rock.</p></li>
+      <li data-to="15" data-view="37,2,76"><h3>Listen together</h3><p>Press <kbd>C</kbd> to open a room and tell the others its code. Up to seven others near you then hear the same song at the same time, each from their own accounts. Everybody can add songs. It works on the same network, not over the internet.</p></li>
+      <li data-to="16" data-view="37,2,76"><h3>All of YouTube, as sound</h3><p>Switch the YouTube page from Music to All of YouTube, and search videos, channels and playlists. You hear them without the picture. You can follow channels without an account.</p></li>
       <li data-to="1" data-view="37,2,76"><h3>Put the sound where you want it</h3><p>Twelve ready-made surround modes, from a small room to a cathedral. In My room you drag the voice, left, right and bass around your head, and let them circle or swing.</p></li>
-      <li data-to="2" data-view="37,2,76"><h3>An equalizer with ten bands</h3><p>Start from a preset or move each band yourself. You can also set the balance and how wide the stereo sounds.</p></li>
-      <li data-to="5" data-view="112,24,48"><h3>Louder than 100%</h3><p>The volume goes up to 200%, for quiet songs and small speakers. Loud moments are turned down just before they would break up.</p></li>
-      <li data-to="0" data-view="113,2,47" class="vis"><h3>Something to watch</h3><p>Twenty-four visualizers follow the drums and the voice, and a new one can come with every song. Below them the lyrics move with the song; click a line to jump there.</p>
+      <li data-to="0" data-view="113,2,47" class="swap"><h3>Something to watch</h3><p>Twenty-four visualizers follow the drums and the voice, and a new one can come with every song. Below them the lyrics move with the song; click a line to jump there.</p>
         <div class="tries" role="group" aria-label="Visualizers"><button type="button" aria-pressed="true" data-to="0">Bars</button><button type="button" aria-pressed="false" data-to="6">Sunburst</button><button type="button" aria-pressed="false" data-to="7">Skyline</button><button type="button" aria-pressed="false" data-to="8">Fire</button><button type="button" aria-pressed="false" data-to="9">Ridges</button><button type="button" aria-pressed="false" data-to="10">Globe</button><button type="button" aria-pressed="false" data-to="11">Sea</button><button type="button" aria-pressed="false" data-to="12">Sunset</button></div></li>
       <li data-to="0" data-view="0,2,37"><h3>A queue that stays put</h3><p>What you added comes first, then the rest of the list. Drag songs to reorder them, or drop files from Explorer on the window. Everything works with the keyboard too.</p></li>
     </ol>
   </div>
   <div class="rest">
     <h3>Also in it</h3>
-    <ul>
-      <li>Save YouTube songs you have the right to keep, with cover and lyrics</li>
-      <li>Play your own MP3, FLAC, M4A, AAC, OGG and WAV files</li>
-      <li>Explore new songs, charts and moods</li>
-      <li>Skip talking in music videos, with SponsorBlock</li>
-      <li>Fade one song into the next</li>
-      <li>Keep playing similar songs when the queue ends</li>
-      <li>Control it from any other terminal: <code>termi-play next</code></li>
-      <li>Media keys and the Windows media panel</li>
-      <li>No telemetry</li>
-    </ul>
+    <div class="lists">
+      <div><h4>Sound</h4>
+        <ul>
+          <li>An equalizer with ten bands, balance and stereo width</li>
+          <li>Volume up to 200%, with loud moments held back before they break up</li>
+          <li>Hearing profile: a short test, not a medical one, then a little more of the pitches each ear hears less well</li>
+          <li>Fade one song into the next, on the beat when TermiPlay is certain of it in both</li>
+        </ul></div>
+      <div><h4>Songs and playlists</h4>
+        <ul>
+          <li>Open Apple Music's public lists or your exported library, and hear the songs from YouTube or Spotify</li>
+          <li>Find the best version of a song, and replace songs that no longer play</li>
+          <li>Save YouTube songs you have the right to keep, with cover and lyrics</li>
+          <li>Play your own MP3, FLAC, M4A, AAC, OGG and WAV files</li>
+          <li>Explore new songs, charts and moods</li>
+        </ul></div>
+      <div><h4>While it plays</h4>
+        <ul>
+          <li>Focus timer: work and breaks in turns, and the music waits in the break</li>
+          <li>A progress line that is thicker where the song is loud, so you can find the chorus</li>
+          <li>Ambient light: a glow in the cover's colours along the edges of the window</li>
+          <li>Skip talking in music videos, with SponsorBlock</li>
+          <li>Keep playing similar songs when the queue ends</li>
+        </ul></div>
+      <div><h4>Around it</h4>
+        <ul>
+          <li>Control it from any other terminal: <code>termi-play next</code></li>
+          <li>Media keys and the Windows media panel</li>
+          <li>No telemetry</li>
+        </ul></div>
+    </div>
   </div>
 </section>
 
 <section class="themes" id="themes">
-  <div class="head"><h2>Dress the whole page in its themes</h2><p>TermiPlay has 39. Pick one of these 38 and this page wears it too. The last one uses your own terminal's colours, so it can't be shown here.</p></div>
+  <div class="head"><h2>Dress the whole page in its themes</h2><p>TermiPlay has 40. Pick one of these 38 and this page wears it too. The other two can't be shown here: Terminal uses your own terminal's colours, and Cover takes them from the cover of the song that plays.</p></div>
   <div class="picks" role="radiogroup" aria-label="Themes"></div>
   <button type="button" class="every" aria-expanded="false" hidden>Show all 38 themes</button>
   <p class="wearing"><span aria-live="polite"></span> <button type="button" class="back" hidden></button></p>
@@ -198,6 +223,8 @@
         <dt>Windows only, for now</dt><dd>It needs 64-bit Windows. A Mac version is being worked on and isn't ready.</dd>
         <dt>Windows doesn't know its maker</dt><dd>A certificate that says so costs money every year. The install line works without one, but if you download the program with a browser, Windows may warn you.</dd>
         <dt>Spotify playback needs Premium</dt><dd>That is Spotify's rule for other players. With a free account, Spotify songs play from YouTube instead, which can be a different version.</dd>
+        <dt>No sound from Apple Music</dt><dd>It only plays in Apple's own players. Its public lists and your exported library open here, and the songs play from YouTube, or from Spotify with Premium.</dd>
+        <dt>Listening together is new</dt><dd>It hasn't been tried between two real PCs yet, and neither has its Bluetooth link.</dd>
         <dt>The services don't endorse it</dt><dd>It isn't made or approved by Spotify or Google. Spotify's developer policy doesn't want its music mixed with other services, and YouTube's terms don't allow saving without permission.</dd>
       </dl>
     </div>
@@ -207,7 +234,8 @@
         <dt>YouTube can break it</dt><dd>Songs are found by yt-dlp, a free program other people keep up to date. When YouTube changes something, songs may stop until yt-dlp is updated. Some songs also ask for a sign-in.</dd>
         <dt>Spotify songs can't be saved</dt><dd>They are protected. TermiPlay saves the YouTube version instead, or nothing.</dd>
         <dt>Pictures need the right terminal</dt><dd>Covers and icons show in Windows Terminal. Older consoles get words instead, and Hindi text can look oddly spaced.</dd>
-        <dt>No Apple Music</dt><dd>And the YouTube page is YouTube Music's home, not all of YouTube.</dd>
+        <dt>Karaoke leaves a part of the voice</dt><dd>It needs a song with the voice in the middle. Other instruments in the middle get quieter too, and mono songs stay as they are.</dd>
+        <dt>Most songs don't mix on the beat</dt><dd>It needs two songs with a certain beat and close speeds. Most of the time you get the ordinary fade.</dd>
       </dl>
     </div>
   </div>
@@ -231,7 +259,7 @@
       <section aria-labelledby="first"><h3 id="first">Your first song</h3>
         <ol><li>Open TermiPlay from the Start menu, or type <code>termi-play</code> and press <kbd>Enter</kbd>.</li><li>Press <kbd>/</kbd>, type a song and press <kbd>Enter</kbd>. YouTube needs no account.</li><li>Press <kbd>i</kbd> to sign in to Spotify or YouTube. The mouse works too.</li></ol>
         <details><summary>The keys you'll use most</summary>
-          <dl class="keys"><div><dt><kbd>space</kbd></dt><dd>Pause and go on</dd></div><div><dt><kbd>/</kbd></dt><dd>Search, or paste a link</dd></div><div><dt><kbd>a</kbd></dt><dd>Add the song to the queue</dd></div><div><dt><kbd>o</kbd></dt><dd>Put it in a playlist</dd></div><div><dt><kbd>v</kbd> <kbd>z</kbd></dt><dd>Visualizers, full screen</dd></div><div><dt><kbd>S</kbd> <kbd>E</kbd></dt><dd>Surround sound, equalizer</dd></div><div><dt><kbd>t</kbd></dt><dd>Themes</dd></div><div><dt><kbd>?</kbd></dt><dd>Every key</dd></div></dl></details></section>
+          <dl class="keys"><div><dt><kbd>space</kbd></dt><dd>Pause and go on</dd></div><div><dt><kbd>/</kbd></dt><dd>Search, or paste a link</dd></div><div><dt><kbd>a</kbd></dt><dd>Add the song to the queue</dd></div><div><dt><kbd>o</kbd></dt><dd>Put it in a playlist</dd></div><div><dt><kbd>L</kbd></dt><dd>Lyrics in the middle</dd></div><div><dt><kbd>y</kbd></dt><dd>Karaoke, on and off</dd></div><div><dt><kbd>W</kbd></dt><dd>Describe what you want to hear</dd></div><div><dt><kbd>S</kbd> <kbd>E</kbd></dt><dd>Surround sound, equalizer</dd></div><div><dt><kbd>v</kbd> <kbd>t</kbd></dt><dd>Visualizers, themes</dd></div><div><dt><kbd>?</kbd></dt><dd>Every key</dd></div></dl></details></section>
       <section aria-labelledby="stops"><h3 id="stops">If it stops</h3>
         <p>The red text says why. Running the same line again is safe; it starts over.</p>
         <p class="red" aria-hidden="true">GitHub couldn't be reached. Check the connection, then run this again.</p>

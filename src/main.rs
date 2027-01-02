@@ -1,4 +1,5 @@
 //! TermiPlay: Spotify and YouTube in one small terminal player.
+mod apple;
 mod audio;
 mod bring;
 mod browser;
@@ -64,8 +65,11 @@ pub enum Msg {
     Spotify(u64, librespot_core::Session, String),
     /// A media key, or a button on Windows' own panel.
     Press(media::Press),
+    /// What a sign-in found out. Signing out stops it, and then nothing of it counts any more.
+    Signing(Arc<AtomicBool>, Box<Msg>),
     /// Where the YouTube login comes from, now that there is one.
     YouTube(Login),
+    Cookies(Arc<youtube::Cookies>),
     Cover(Track, ui::pic::Small),
     /// What another terminal asks for, and where the answer goes.
     Order(remote::Order, Sender<String>),
@@ -220,6 +224,7 @@ fn run() -> Result<(), String> {
     app.downloads = store::load("downloads.json");
     app.music = store::load("music.json");
     app.linked = [Service::Spotify, Service::YouTube].map(link::linked);
+    (app.apple.can, app.apple.kept) = (apple::ready(), apple::has_login());
     app.restore(store::load::<Session>("session.json"));
     let mut rounds = focus::Keeper::new(store::data_dir());
     if let Some(r) = rounds.last(seconds()) {
@@ -256,36 +261,7 @@ fn run() -> Result<(), String> {
             }
         }
     });
-    let kept = (app.set.clone(), app.library.clone(), app.own.clone());
-    let mut main = Main {
-        kept,
-        got: app.downloads.clone(),
-        writer: None,
-        unkept: false,
-        desk: Default::default(),
-        engine: Engine::new(tx.clone(), app.set.equalizer.clone(), app.set.surround.clone(), app.set.volume),
-        app,
-        tx,
-        pictures: Pictures::new(cell.unwrap_or((10, 20))),
-        pics: cell.is_some(),
-        login: Arc::default(),
-        spotify_try: (0, Arc::default()),
-        youtube_try: Arc::default(),
-        drag: None,
-        work: Arc::default(),
-        work_number: 0,
-        link_try: Arc::default(),
-        panel: None,
-        hits: None,
-        saved: Instant::now(),
-        measured: Instant::now(),
-        saver: None,
-        words: None,
-        stopped: Arc::default(),
-        scan: Arc::default(),
-        rounds,
-        flood: None,
-    };
+    let mut main = Main::new(app, tx, cell, rounds);
     mood::all().load();
     main.app.tastes = mood::all().clone();
     main.engine.out.energy().load();
@@ -297,6 +273,9 @@ fn run() -> Result<(), String> {
     }
     if store::DAMAGED.load(std::sync::atomic::Ordering::Relaxed) {
         main.app.warn(format!("A file was damaged. It was kept as \"damaged\" in {}.", store::data_dir().display()));
+    }
+    if let Some(f) = store::strange() {
+        main.app.warn(format!("{f} has songs of a service that this TermiPlay doesn't know. They are left out, and a copy is kept before the file changes."));
     }
     std::thread::spawn(browser::sweep);
     main.app.dots = main.pictures.cell.0;
@@ -444,6 +423,8 @@ struct Main {
     spotify_try: (u64, Arc<AtomicBool>),
     /// Gives up the YouTube sign-in under way.
     youtube_try: Arc<AtomicBool>,
+    /// The same for Apple Music.
+    apple_try: Arc<AtomicBool>,
     /// Stops the work on a playlist.
     work: Arc<AtomicBool>,
     work_number: u64,
@@ -467,7 +448,9 @@ struct Main {
     /// The list of saved songs as it is on the disk.
     got: Vec<(Track, std::path::PathBuf)>,
     /// The session is being written.
-    writer: Option<std::thread::JoinHandle<()>>,
+    writer: Option<std::thread::JoinHandle<bool>>,
+    /// What was written last.
+    written: Option<Session>,
     /// The settings couldn't be saved, and that was said.
     unkept: bool,
     /// The room in which others listen along.
@@ -507,6 +490,41 @@ fn key_of(k: event::KeyEvent) -> Option<Key> {
 }
 
 impl Main {
+    fn new(app: App, tx: Sender<Msg>, cell: Option<(usize, usize)>, rounds: focus::Keeper) -> Main {
+        let kept = (app.set.clone(), app.library.clone(), app.own.clone());
+        Main {
+            kept,
+            got: app.downloads.clone(),
+            writer: None,
+            unkept: false,
+            desk: Default::default(),
+            engine: Engine::new(tx.clone(), app.set.equalizer.clone(), app.set.surround.clone(), app.set.volume),
+            app,
+            tx,
+            pictures: Pictures::new(cell.unwrap_or((10, 20))),
+            pics: cell.is_some(),
+            login: Arc::default(),
+            spotify_try: (0, Arc::default()),
+            youtube_try: Arc::default(),
+            apple_try: Arc::default(),
+            drag: None,
+            work: Arc::default(),
+            work_number: 0,
+            link_try: Arc::default(),
+            panel: None,
+            hits: None,
+            saved: Instant::now(),
+            measured: Instant::now(),
+            saver: None,
+            words: None,
+            stopped: Arc::default(),
+            scan: Arc::default(),
+            rounds,
+            flood: None,
+            written: None,
+        }
+    }
+
     /// Do something slow on its own thread and tell the app the answer.
     fn aside(&self, f: impl FnOnce(&Sender<Msg>) + Send + 'static) {
         let tx = self.tx.clone();
@@ -517,10 +535,16 @@ impl Main {
         if let Some(l) = self.app.set.youtube.clone() {
             self.app.hear(Event::Account(Service::YouTube, Account::Busy));
             self.youtube_in(Some(l));
+        } else {
+            self.aside(|_| browser::tidy());
         }
         if spotify::remembered() {
             self.app.hear(Event::Account(Service::Spotify, Account::Busy));
             self.spotify_in();
+        }
+        if apple::remembered() {
+            self.app.hear(Event::Account(Service::Apple, Account::Busy));
+            self.apple_in();
         }
         self.files();
         self.learn();
@@ -556,17 +580,14 @@ impl Main {
                 Err(RecvTimeoutError::Disconnected) => return,
             };
             pace.from = due.max(pace.from).min(Instant::now());
-            let batch = gather(first, &rx);
+            let mut batch = gather(first, &rx);
             let urgent = !batch.is_empty();
 
             let now = Instant::now();
             let ms = (now - last).as_secs_f64() * 1000.0;
             last = now;
             pace.step("late");
-            // Before anything that was pressed is looked at, as it was meant for what is heard.
-            if self.engine.settle() {
-                self.news();
-            }
+            self.arrive(&mut batch);
             self.engine.watch();
             pace.step("sound device");
             if self.engine.spotify.as_ref().is_some_and(|s| s.dead()) {
@@ -606,50 +627,19 @@ impl Main {
             }
 
             pace.step("music");
-            let mut typed = Vec::new();
-            for m in batch {
-                match m {
-                    Msg::Input(Input::Resize(a, b)) => {
-                        (w, h) = (a as usize, b as usize);
-                        print!("\x1b[0m\x1b[2J");
-                        painter.reset();
-                        self.pictures.real(real_cell(w, h));
-                    }
-                    Msg::Input(Input::Key(k)) if k.kind != KeyEventKind::Release => typed.extend(key_of(k)),
-                    Msg::Input(Input::Mouse(m)) => self.mouse(m),
-                    Msg::Input(Input::Paste(s)) => {
-                        // What comes this soon after a long paste is the rest of it.
-                        let rest = self.flood.is_some_and(|f| f.elapsed() < Duration::from_secs(1));
-                        self.flood = (rest || s.len() >= FLOOD).then(Instant::now);
-                        if !rest {
-                            self.app.paste(&s);
-                        }
-                    }
-                    Msg::Input(_) => {}
-                    Msg::App(e) => self.app.hear(e),
-                    Msg::Work(n, e) if n == self.work_number => self.app.hear(e),
-                    Msg::Work(..) => {}
-                    Msg::Opened(n, r) => self.engine.opened(n, r),
-                    Msg::Broke(turn, e, gone) => self.engine.broke(turn, e, gone),
-                    Msg::Spotify(n, s, name) => self.spotify_ready(n, s, name),
-                    Msg::Press(p) => self.press(p),
-                    Msg::Order(o, answer) => {
-                        let said = self.order(o);
-                        let _ = answer.send(said);
-                    }
-                    Msg::YouTube(l) => self.app.set.youtube = Some(l),
-                    Msg::Cover(t, b) => {
-                        self.app.hear(ui::ambient::news(&t, &b));
-                        let id = self.pictures.add(b);
-                        self.app.hear(Event::Cover(t, id));
-                    }
+            for m in &batch {
+                if let Msg::Input(Input::Resize(a, b)) = m {
+                    (w, h) = (*a as usize, *b as usize);
+                    print!("\x1b[0m\x1b[2J");
+                    painter.reset();
+                    self.pictures.real(real_cell(w, h));
                 }
             }
-            self.keys(typed);
+            self.answers(batch);
             pace.step("answers");
-            self.news();
             self.commands();
             self.news();
+            self.app.mix_check();
             // A pause, a jump or a song that is ready is told, and followed, at once and not with the next picture.
             self.together();
             self.commands();
@@ -720,9 +710,91 @@ impl Main {
         }
     }
 
+    /// The next song may have come in by itself. That is told before anything else looks at the player, but a click was meant for the picture before.
+    fn arrive(&mut self, batch: &mut Vec<Msg>) {
+        if !self.engine.settling() {
+            return;
+        }
+        let (clicks, rest) = std::mem::take(batch).into_iter().partition(|m| matches!(m, Msg::Input(Input::Mouse(_))));
+        *batch = rest;
+        self.clicks(clicks);
+        // The engine knows that a jump was meant for the song before.
+        self.commands();
+        self.engine.arrive();
+        self.news();
+    }
+
+    fn clicks(&mut self, clicks: Vec<Msg>) {
+        for m in clicks {
+            if let Msg::Input(Input::Mouse(m)) = m {
+                self.mouse(m);
+            }
+        }
+    }
+
+    /// What came since the last picture. A click means the row that was seen, so it comes before everything.
+    /// News of the player come before the keys that came with them, so that those mean the song that plays now.
+    fn answers(&mut self, batch: Vec<Msg>) {
+        let (clicks, batch): (Vec<Msg>, Vec<Msg>) = batch.into_iter().partition(|m| matches!(m, Msg::Input(Input::Mouse(_))));
+        self.clicks(clicks);
+        self.news();
+        let mut typed = Vec::new();
+        for m in batch {
+            match m {
+                Msg::Input(Input::Key(k)) if k.kind != KeyEventKind::Release => typed.extend(key_of(k)),
+                Msg::Input(Input::Paste(s)) => {
+                    // What comes this soon after a long paste is the rest of it.
+                    let rest = self.flood.is_some_and(|f| f.elapsed() < Duration::from_secs(1));
+                    self.flood = (rest || s.len() >= FLOOD).then(Instant::now);
+                    if !rest {
+                        self.app.paste(&s);
+                    }
+                }
+                Msg::Input(_) => {}
+                Msg::App(e) => self.app.hear(e),
+                Msg::Work(n, e) if n == self.work_number => self.app.hear(e),
+                Msg::Work(..) => {}
+                Msg::Opened(n, r) => {
+                    self.engine.opened(n, r);
+                    self.news();
+                }
+                Msg::Broke(turn, e, gone) => {
+                    self.engine.broke(turn, e, gone);
+                    self.news();
+                }
+                Msg::Spotify(n, s, name) => {
+                    self.commands();
+                    self.spotify_ready(n, s, name);
+                }
+                Msg::Signing(stop, m) => {
+                    // A click on signing out may still wait here.
+                    self.commands();
+                    if !stop.load(Relaxed) {
+                        self.answers(vec![*m]);
+                    }
+                }
+                Msg::Press(p) => self.press(p),
+                Msg::Order(o, answer) => {
+                    let said = self.order(o);
+                    let _ = answer.send(said);
+                }
+                Msg::YouTube(l) => self.app.set.youtube = Some(l),
+                Msg::Cookies(c) => *self.login.lock().unwrap() = Some(c),
+                Msg::Cover(t, b) => {
+                    self.app.hear(ui::ambient::news(&t, &b));
+                    let id = self.pictures.add(b);
+                    self.app.hear(Event::Cover(t, id));
+                }
+            }
+        }
+        self.keys(typed);
+    }
+
     /// Also while the next song loads, the one before is still heard somewhere.
+    /// Without a player, as while a song that Spotify refused is looked for, the place on the screen stands still: then a room is told that it loads.
     fn together(&mut self) {
-        self.app.together_step(Instant::now(), self.engine.playing().then(|| self.engine.out.heard_place()));
+        let place = self.engine.heard_place().filter(|_| self.engine.playing()).unwrap_or(self.app.at);
+        self.app.together_step(Instant::now(), Some(place));
     }
 
     /// Many different letters at once are a paste, not typing.
@@ -805,6 +877,7 @@ impl Main {
                         News::Started(t) => Event::Started(t),
                         _ => continue,
                     });
+                    self.app.apple.from = self.app.now().filter(|t| t.service == Service::Apple).and_then(|t| Some((t.id.clone(), self.engine.source(t)?)));
                     self.app.borrow(self.engine.borrowed());
                     self.app.room_copy(self.engine.copy.clone());
                     self.save_energy();
@@ -931,7 +1004,7 @@ impl Main {
                             let _ = tx.send(Msg::Cover(t, b));
                         }
                     });
-                } else if let Some(url) = t.cover.clone().filter(|_| self.pics || self.app.wants_tones()) {
+                } else if let Some(url) = t.cover.clone().or_else(|| self.engine.cover_of(&t)).filter(|_| self.pics || self.app.wants_tones()) {
                     self.aside(move |tx| {
                         if let Some(b) = net::bytes(&url, 600_000).ok().and_then(|b| ui::pic::read(&b)) {
                             let _ = tx.send(Msg::Cover(t, b));
@@ -942,10 +1015,17 @@ impl Main {
             Cmd::SignIn(Service::YouTube, l) => self.youtube_in(l),
             Cmd::SignIn(Service::Spotify, _) => self.spotify_in(),
             Cmd::SignIn(Service::Local, _) | Cmd::SignOut(Service::Local) => {}
+            Cmd::SignIn(Service::Apple, _) => self.apple_in(),
+            Cmd::SignOut(Service::Apple) => {
+                self.apple_try.store(true, Relaxed);
+                self.aside(|tx| _ = tx.send(Msg::App(Event::AppleForgot(apple::forget()))));
+            }
             Cmd::SignOut(Service::YouTube) => {
                 self.youtube_try.store(true, Relaxed);
                 *self.login.lock().unwrap() = None;
-                browser::forget();
+                if !browser::forget() {
+                    self.app.warn("The YouTube login couldn't be deleted from this PC, because another program uses the file. It isn't used any more, and is deleted at the next start.");
+                }
             }
             Cmd::SignOut(Service::Spotify) => {
                 self.spotify_try.1.store(true, Relaxed);
@@ -965,11 +1045,17 @@ impl Main {
                 let Some(s) = self.engine.spotify.as_ref().map(|s| s.session.clone()) else {
                     return self.app.hear(Event::Front(Service::Spotify, Err("Spotify isn't connected.".into())));
                 };
-                self.aside(move |tx| _ = tx.send(Msg::App(Event::Front(Service::Spotify, spotify::home(&s, &songs)))));
+                let stop = self.spotify_try.1.clone();
+                self.aside(move |tx| _ = tx.send(Msg::Signing(stop, Box::new(Msg::App(Event::Front(Service::Spotify, spotify::home(&s, &songs)))))));
             }
             Cmd::Front(s, _) => {
                 let login = self.login.lock().unwrap().clone();
-                self.aside(move |tx| _ = tx.send(Msg::App(Event::Front(s, explore::home(login.as_deref())))));
+                let stop = self.youtube_try.clone();
+                self.aside(move |tx| {
+                    let m = Msg::App(Event::Front(s, explore::home(login.as_deref())));
+                    // The page for everyone belongs to no account.
+                    let _ = tx.send(if login.is_some() { Msg::Signing(stop, Box::new(m)) } else { m });
+                });
             }
             Cmd::Tube(n, what, more) => {
                 let login = self.login.lock().unwrap().clone();
@@ -1037,8 +1123,9 @@ impl Main {
             }
             Cmd::Best(t) => {
                 let session = self.engine.spotify.as_ref().map(|s| s.session.clone());
+                let heard = self.engine.source(&t);
                 self.aside(move |tx| {
-                    let r = repair::copies(&t, &|words| session.as_ref().map(|s| spotify::search(s, words).unwrap_or_default()));
+                    let r = repair::copies(&t, heard, &|words| session.as_ref().map(|s| spotify::search(s, words).unwrap_or_default()));
                     let _ = tx.send(Msg::App(Event::Best(t, r)));
                 });
             }
@@ -1167,7 +1254,7 @@ impl Main {
 
     /// Files and folders that were dropped on the window.
     fn dropped(&mut self, paths: Vec<std::path::PathBuf>) {
-        let list = |p: &std::path::PathBuf| p.extension().is_some_and(|e| ["zip", "json", "m3u8", "m3u", "csv", "txt"].iter().any(|k| e.eq_ignore_ascii_case(k)));
+        let list = |p: &std::path::PathBuf| p.extension().is_some_and(|e| ["zip", "json", "m3u8", "m3u", "csv", "txt", "xml"].iter().any(|k| e.eq_ignore_ascii_case(k)));
         let lists: Vec<_> = paths.iter().filter(|p| list(p)).cloned().collect();
         if !lists.is_empty() {
             if self.app.work.is_some() {
@@ -1228,6 +1315,11 @@ impl Main {
                 youtube::playlist(&id, login.as_deref()).map(|l| (l.name, l.tracks))
             } else if let Some(uri) = spotify::address(&text) {
                 if uri.contains(":track:") { spotify::title(&uri).and_then(|t| youtube::search(&t)).map(first) } else { Err("Open Spotify's playlists in TermiPlay itself.".into()) }
+            } else if let Some(l) = apple::asked(&text) {
+                l.map_err(String::from).and_then(|l| match (l.song, l.list) {
+                    (Some(s), _) => apple::one(&s).map(|t| first(vec![t])),
+                    (_, l) => apple::load(&l.unwrap_or_default()).map(|(l, _)| (l.name, l.tracks)),
+                })
             } else {
                 youtube::search(&text).map(first)
             };
@@ -1287,6 +1379,7 @@ impl Main {
                 let (tracks, missing) = w.find(l.songs, None, "Importing")?;
                 return Ok(Some((l.name, tracks, missing + all.skipped)));
             }
+            apple::complete(&mut all, &w.stop, &|s| w.tell(s));
             w.bring(all, false)
         });
     }
@@ -1299,10 +1392,28 @@ impl Main {
         self.aside(move |tx| {
             let m = match spotify::connect(&stop) {
                 Ok((s, name)) => Msg::Spotify(n, s, name),
-                Err(_) if stop.load(Relaxed) => return,
-                Err(e) => Msg::App(Event::Account(Service::Spotify, Account::Failed(e))),
+                Err(e) => Msg::Signing(stop, Box::new(Msg::App(Event::Account(Service::Spotify, Account::Failed(e))))),
             };
             let _ = tx.send(m);
+        });
+    }
+
+    /// The user's library at Apple Music: with the kept login, or through the browser. Untested.
+    fn apple_in(&mut self) {
+        self.apple_try.store(true, Relaxed);
+        self.apple_try = Arc::default();
+        let stop = self.apple_try.clone();
+        self.aside(move |tx| {
+            let r = apple::sign_in(&stop).and_then(|_| apple::shelves());
+            let tell = |e| _ = tx.send(Msg::Signing(stop.clone(), Box::new(Msg::App(e))));
+            match r {
+                Ok(l) => {
+                    tell(Event::Shelves(Service::Apple, Ok(l)));
+                    tell(Event::Account(Service::Apple, Account::In(String::new())));
+                }
+                Err(e) => tell(Event::Account(Service::Apple, Account::Failed(e))),
+            }
+            tell(Event::AppleKept(apple::has_login()));
         });
     }
 
@@ -1313,13 +1424,21 @@ impl Main {
         self.engine.drop_spotify();
         self.engine.spotify = Some(spotify::Spotify::new(s.clone(), self.engine.out.feed(), self.tx.clone()));
         self.app.hear(Event::Account(Service::Spotify, Account::In(name)));
+        let stop = self.spotify_try.1.clone();
         self.aside(move |tx| {
-            let _ = tx.send(Msg::App(Event::Shelves(Service::Spotify, spotify::shelves(&s))));
+            let _ = tx.send(Msg::Signing(stop, Box::new(Msg::App(Event::Shelves(Service::Spotify, spotify::shelves(&s))))));
         });
     }
 
     fn search(&self, seq: u64, text: String) {
         let (video, uri) = (youtube::song_id(&text), spotify::address(&text));
+        if let Some(l) = apple::asked(&text) {
+            // Its list, if it is one, opens with a row of its own.
+            if let Ok(apple::Link { song: Some(s), .. }) = l {
+                self.aside(move |tx| _ = tx.send(Msg::App(Event::Found(seq, Service::YouTube, apple::one(&s).map(|t| vec![t])))));
+            }
+            return;
+        }
         if let (Some(s), None) = (&self.engine.spotify, &video) {
             let (s, text, uri) = (s.session.clone(), text.clone(), uri.clone());
             self.aside(move |tx| {
@@ -1351,6 +1470,7 @@ impl Main {
         let session = self.engine.spotify.as_ref().map(|s| s.session.clone());
         let shorts = if let ListId::YouTube(l) = &id { self.app.tube_shorts(l) } else { None };
         self.aside(move |tx| {
+            let mut note = None;
             let mut cut = None;
             let r: Result<List, String> = match &id {
                 ListId::YouTube(l) if shorts.is_some() => tube::playlist(l, shorts == Some(true), login.as_deref()).map(|(l, more)| {
@@ -1359,9 +1479,23 @@ impl Main {
                 }),
                 ListId::YouTube(l) => youtube::playlist(l, login.as_deref()),
                 ListId::Spotify(l) if session.is_some() => spotify::list(session.as_ref().unwrap(), l),
+                ListId::Apple(l) => apple::load(l).map(|(l, n)| {
+                    note = n;
+                    l
+                }),
                 _ => Err("Spotify only opens this with Premium. Without it: in the Spotify app, press ctrl+A and ctrl+C in the playlist, then ctrl+V here.".into()),
             };
+            // Apple ended the login: the accounts page should know.
+            if let (ListId::Apple(l), Err(e), true) = (&id, &r, apple::ready() && !apple::remembered()) {
+                if l.starts_with("apple:me/") {
+                    let _ = tx.send(Msg::App(Event::Account(Service::Apple, Account::Failed(e.clone()))));
+                    let _ = tx.send(Msg::App(Event::AppleKept(apple::has_login())));
+                }
+            }
             let _ = tx.send(Msg::App(Event::Loaded(id, r)));
+            if let Some(n) = note {
+                let _ = tx.send(Msg::App(Event::Say(n, true)));
+            }
             if let Some(n) = cut {
                 let _ = tx.send(Msg::App(Event::Say(format!("This playlist is longer. These are its first {n} songs."), false)));
             }
@@ -1372,29 +1506,30 @@ impl Main {
     fn youtube_in(&mut self, l: Option<Login>) {
         self.youtube_try.store(true, Relaxed);
         self.youtube_try = Arc::default();
-        let (keep, stop) = (self.login.clone(), self.youtube_try.clone());
+        let stop = self.youtube_try.clone();
         self.aside(move |tx| {
+            let tell = |m| _ = tx.send(Msg::Signing(stop.clone(), Box::new(m)));
             let l = match l.map_or_else(|| youtube::sign_in(&stop), Ok) {
                 _ if stop.load(Relaxed) => return,
                 Ok(l) => l,
-                Err(e) => {
-                    let _ = tx.send(Msg::App(Event::Account(Service::YouTube, Account::Failed(e))));
-                    return;
-                }
+                Err(e) => return tell(Msg::App(Event::Account(Service::YouTube, Account::Failed(e)))),
             };
-            let _ = tx.send(Msg::YouTube(l.clone()));
+            tell(Msg::YouTube(l.clone()));
             let r = {
                 let _one = engine::HELPER.lock().unwrap_or_else(|e| e.into_inner());
                 youtube::cookies(&l)
             };
+            if stop.load(Relaxed) {
+                return;
+            }
             let r = r.and_then(|c| {
                 let lists = youtube::library(&c)?;
-                *keep.lock().unwrap() = Some(Arc::new(c));
+                tell(Msg::Cookies(Arc::new(c)));
                 Ok(lists)
             });
-            let _ = tx.send(Msg::App(match r {
+            tell(Msg::App(match r {
                 Ok(lists) => {
-                    let _ = tx.send(Msg::App(Event::Account(Service::YouTube, Account::In(String::new()))));
+                    tell(Msg::App(Event::Account(Service::YouTube, Account::In(String::new()))));
                     Event::Shelves(Service::YouTube, Ok(lists.into_iter().map(|(id, name)| (ListId::YouTube(id), name)).collect()))
                 }
                 Err(e) => Event::Account(Service::YouTube, Account::Failed(e)),
@@ -1406,17 +1541,24 @@ impl Main {
     fn save_session(&mut self, last: bool) {
         self.saved = Instant::now();
         if last || self.writer.as_ref().is_none_or(|w| w.is_finished()) {
-            if let Some(w) = self.writer.take() {
-                let _ = w.join();
+            if self.writer.take().is_some_and(|w| !w.join().unwrap_or(false)) {
+                self.written = None;
             }
             let s = self.app.session();
-            let write = move || drop(store::save("session.json", &s));
-            if last { write() } else { self.writer = Some(std::thread::spawn(write)) }
+            if last || self.written.as_ref().is_none_or(|w| !w.same(&s)) {
+                self.written = Some(s.clone());
+                let write = move || store::save("session.json", &s).is_ok();
+                if last { _ = write() } else { self.writer = Some(std::thread::spawn(write)) }
+            }
         }
         self.save_settings();
     }
 
     fn save_energy(&mut self) {
+        // No test may touch the files of whoever runs it.
+        if cfg!(test) {
+            return;
+        }
         self.measured = Instant::now();
         let e = self.engine.out.energy();
         self.aside(move |_| {
@@ -1709,5 +1851,193 @@ mod frames {
         assert_eq!(next_frame(start, start + ms(500), step), start + ms(500) + step);
         // After a quiet second the animation starts right away.
         assert_eq!(next_frame(start + ms(900), start, step), start + step);
+    }
+}
+
+#[cfg(test)]
+mod passes {
+    use super::*;
+
+    fn desk() -> (Main, Receiver<Msg>) {
+        let (tx, rx) = channel();
+        let mut m = Main::new(App::new(Settings::default(), Library::default(), 7), tx, None, focus::Keeper::new(std::env::temp_dir().join("tp-tests")));
+        m.app.resize(120, 30);
+        (m, rx)
+    }
+
+    /// Everything that a sign-in tells at the end.
+    fn found(s: Service, stop: &Arc<AtomicBool>) -> Vec<Msg> {
+        let mut all = vec![Msg::App(Event::Account(s, Account::In("me".into()))), Msg::App(Event::Shelves(s, Ok(vec![(ListId::YouTube("x".into()), "Mine".into())])))];
+        match s {
+            Service::YouTube => all.extend([Msg::YouTube(Login::Firefox), Msg::Cookies(Arc::new(youtube::Cookies::made()))]),
+            Service::Apple => all.push(Msg::App(Event::AppleKept(true))),
+            _ => {}
+        }
+        all.into_iter().map(|m| Msg::Signing(stop.clone(), Box::new(m))).collect()
+    }
+
+    /// Nothing of the account may come back, however far the sign-in had come.
+    #[test]
+    fn nothing_of_a_sign_in_counts_after_signing_out() {
+        let _one = store::KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        for s in [Service::YouTube, Service::Spotify, Service::Apple] {
+            for before in [true, false] {
+                let (mut m, _rx) = desk();
+                let stop = match s { Service::YouTube => &m.youtube_try, Service::Spotify => &m.spotify_try.1, _ => &m.apple_try }.clone();
+                let (shelves, accounts) = (m.app.shelves.len(), m.app.accounts.clone());
+                if before {
+                    m.answers(found(s, &stop));
+                    assert!(m.app.shelves.len() > shelves, "it is signed in");
+                    assert_eq!((m.app.set.youtube.is_some(), m.login.lock().unwrap().is_some()), (s == Service::YouTube, s == Service::YouTube));
+                    (m.app.set.youtube, m.app.accounts) = (None, accounts.clone());
+                    *m.login.lock().unwrap() = None;
+                    let is = |f: &ui::app::Shelf| f.name == "Mine";
+                    m.app.shelves.retain(|f| !is(f));
+                }
+                // The command still waits when the answers come.
+                m.app.cmds.push(Cmd::SignOut(s));
+                m.answers(found(s, &stop));
+                assert!(m.app.shelves.len() == shelves && format!("{:?}", m.app.accounts) == format!("{accounts:?}") && m.app.set.youtube.is_none() && m.login.lock().unwrap().is_none(), "{s:?}");
+                assert!(!m.app.msg.contains("Signed in"), "{}", m.app.msg);
+            }
+        }
+    }
+
+    #[test]
+    fn a_sign_in_that_runs_ends_without_a_word() {
+        let _one = store::KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut m, rx) = desk();
+        for out in [false, true] {
+            m.app.msg.clear();
+            m.youtube_in(Some(Login::File("Z:/there/is/no/such/file.txt".into())));
+            let all: Vec<Msg> = (0..2).map_while(|_| rx.recv_timeout(Duration::from_secs(20)).ok()).collect();
+            assert_eq!(all.len(), 2);
+            if out {
+                m.app.set.youtube = None;
+                m.app.cmds.push(Cmd::SignOut(Service::YouTube));
+            }
+            m.answers(all);
+            assert_eq!((m.app.set.youtube.is_some(), m.app.msg.contains("can't be read")), (!out, !out), "{}", m.app.msg);
+        }
+    }
+
+    #[test]
+    fn the_session_is_written_when_it_changed_and_at_the_end() {
+        let (mut m, _rx) = desk();
+        let file = store::data_dir().join("session.json");
+        let written = |m: &mut Main, last: bool| {
+            let _ = std::fs::remove_file(&file);
+            m.save_session(last);
+            while m.writer.as_ref().is_some_and(|w| !w.is_finished()) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            file.exists()
+        };
+        assert!(written(&mut m, false));
+        assert!(!written(&mut m, false), "nothing has changed");
+        m.app.at += 15.0;
+        assert!(written(&mut m, false) && !written(&mut m, false));
+        // What couldn't be written is written again.
+        m.writer = Some(std::thread::spawn(|| false));
+        while !m.writer.as_ref().unwrap().is_finished() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(written(&mut m, false));
+        assert!(written(&mut m, true), "closing always saves");
+    }
+
+    #[test]
+    fn the_youtube_login_is_not_kept_after_signing_out() {
+        let _one = store::KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let stop = AtomicBool::new(false);
+        browser::keep("a", &stop).unwrap();
+        assert!(browser::read().is_some());
+        // The browser hands it over in the moment in which it is signed out.
+        stop.store(true, Relaxed);
+        assert!(browser::forget() && browser::forget(), "nothing to delete is fine");
+        assert!(browser::keep("a", &stop).is_err() && browser::read().is_none());
+        // Something that can't be deleted stands in its place.
+        let held = store::data_dir().join("youtube.login");
+        std::fs::create_dir_all(&held).unwrap();
+        assert!(!browser::forget());
+        std::fs::remove_dir(held).unwrap();
+    }
+
+    /// A list of files that aren't there, so nothing is fetched. The second one came in on the beat, and nobody was told yet.
+    fn arriving() -> (Main, Receiver<Msg>, impl Fn(&str) -> Track) {
+        let t = |id: &str| Track { service: Service::Local, id: format!("Z:/no/{id}.mp3").into(), title: format!("Song {id}").into(), artist: "a".into(), secs: 200, cover: None };
+        let (mut m, rx) = desk();
+        m.app.library.saved = vec![t("a"), t("b"), t("c"), t("d")];
+        m.app.open_list(0);
+        let list = m.app.list.clone();
+        let p = m.app.queue.pick_in_list(&list, 0).unwrap();
+        m.app.queue.commit(p);
+        m.app.key(Key::Char(' '));
+        m.app.hear(Event::Started(t("a")));
+        m.app.at = 191.0;
+        m.app.hear(Event::Mixing(t("b"), Some(191.0)));
+        m.app.cmds.clear();
+        m.engine.just_in(t("a"), t("b"));
+        (m, rx, t)
+    }
+
+    fn click(m: &mut Main, is: impl Fn(Act, &App) -> bool) -> Msg {
+        m.app.resize(120, 30);
+        let s = ui::draw::draw(&m.app, false);
+        let (x, y) = (0..30).flat_map(|y| (0..120).map(move |x| (x, y))).filter(|(x, y)| s.act_at(*x, *y).is_some_and(|h| is(h.0, &m.app))).last().expect("it is on the screen");
+        m.hits = Some(s);
+        Msg::Input(Input::Mouse(event::MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: x as u16, row: y as u16, modifiers: KeyModifiers::NONE }))
+    }
+
+    #[test]
+    fn a_click_means_the_song_before_and_a_key_the_one_that_came_in() {
+        // A jump near the end of the song before does nothing to the new one.
+        let (mut m, _rx, t) = arriving();
+        assert!(m.engine.place().is_none() && m.engine.heard_place().is_none());
+        m.together();
+        let mut batch = vec![click(&mut m, |a, _| a == Act::Seek), Msg::Input(Input::Key(event::KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)))];
+        m.arrive(&mut batch);
+        assert!(batch.len() == 1 && m.app.now() == Some(&t("b")) && m.app.at == 0.0 && !m.app.paused);
+        assert!(m.engine.place().is_some_and(|p| p < 0.01), "{:?}", m.engine.place());
+        m.answers(batch);
+        assert!(m.app.paused, "the key pauses the new one");
+        // Nothing came in: everything stays for later.
+        let mut batch = vec![click(&mut m, |a, _| a == Act::Seek)];
+        m.arrive(&mut batch);
+        assert_eq!(batch.len(), 1);
+    }
+
+    #[test]
+    fn a_song_that_came_in_on_the_beat_is_saved_as_the_playing_one() {
+        let (mut m, _rx, t) = arriving();
+        m.written = Some(m.app.session());
+        assert!(m.written.as_ref().unwrap().same(&m.app.session()));
+        m.arrive(&mut Vec::new());
+        let s = m.app.session();
+        assert!(!m.written.as_ref().unwrap().same(&s) && s.now == Some(t("b")) && s.at == 0.0);
+        m.save_session(false);
+        assert!(m.written.as_ref().unwrap().same(&s), "it is written");
+        m.writer.take().map(|w| w.join());
+    }
+
+    /// A song got ready in the moment in which a key was pressed. The key means what plays now.
+    #[test]
+    fn a_song_that_has_started_cannot_be_cancelled() {
+        let t = |id: &str| Track { service: Service::YouTube, id: id.into(), title: format!("Song {id}").into(), artist: "a".into(), secs: 200, cover: None };
+        let (mut m, _rx) = desk();
+        m.app.library.saved = vec![t("a"), t("b"), t("c")];
+        m.app.open_list(0);
+        let list = m.app.list.clone();
+        let p = m.app.queue.pick_in_list(&list, 0).unwrap();
+        m.app.queue.commit(p);
+        m.app.hear(Event::Started(t("a")));
+        m.app.key(Key::Char('n'));
+        assert!(m.app.pending.is_some());
+        m.app.cmds.clear();
+        m.engine.news.push(News::Started(t("b")));
+        let esc = event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        m.answers(vec![Msg::Input(Input::Key(esc))]);
+        assert!(!m.app.cmds.iter().any(|c| matches!(c, Cmd::Cancel)) && !m.app.msg.contains("Cancelled"), "{}", m.app.msg);
+        assert_eq!(m.app.now(), Some(&t("b")));
     }
 }

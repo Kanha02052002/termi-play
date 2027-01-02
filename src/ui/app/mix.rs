@@ -61,21 +61,26 @@ impl App {
         !a.album.is_empty() && a.album == b.album && a.number > 0 && b.number == a.number + 1
     }
 
-    /// Asks for it in time, and takes it back when something has changed. Songs can be changed in a pause too.
-    pub(super) fn mix_step(&mut self) {
+    /// Takes it back when something has changed, such as the queue, or a room that was opened. Songs can be changed in a pause too.
+    pub fn mix_check(&mut self) {
         // Others in a room would run after another tempo.
         if (self.in_room() || self.follows()) && std::mem::take(&mut self.mixing.came) {
             self.cmds.push(Cmd::Steady);
         }
-        let want = self.may_mix();
-        if let Some((next, at)) = &self.mixing.next {
-            // It should have come in long ago: the speakers may be gone.
-            if want.as_ref() != Some(next) || self.at > at + 0.5 {
-                self.unmix();
-            }
+        // It should have come in long ago: the speakers may be gone.
+        if self.mixing.next.as_ref().is_some_and(|(next, at)| self.may_mix().as_ref() != Some(next) || self.at > at + 0.5) {
+            self.unmix();
+        }
+    }
+
+    /// Asks for it in time.
+    pub(super) fn mix_step(&mut self) {
+        let was = self.mixing();
+        self.mix_check();
+        if was {
             return;
         }
-        let (Some(next), Some(now)) = (want, self.now()) else { return };
+        let (Some(next), Some(now)) = (self.may_mix(), self.now()) else { return };
         let left = now.secs as f64 - self.at;
         let ready = matches!(&self.prep, Some((t, Ready::Yes)) if *t == next);
         if self.sounding() && ready && left < self.set.fade as f64 + EARLY && left > self.set.fade as f64 && self.mixing.no.as_ref() != Some(&now.id) && self.t - self.mixing.asked >= AGAIN {
@@ -284,6 +289,76 @@ mod tests {
         assert!(!pass(&mut a, 30.0).contains(&Cmd::Steady));
         a.in_a_room();
         assert!(pass(&mut a, 30.0).contains(&Cmd::Steady) && !pass(&mut a, 30.0).contains(&Cmd::Steady));
+    }
+
+    #[test]
+    fn stopping_after_this_song_takes_it_back_and_a_timer_does_not() {
+        let mut a = near_end();
+        a.hear(Event::Mixing(song("b", 200), Some(193.0)));
+        a.key(Key::Char('T'));
+        a.mix_check();
+        assert!(a.sleep == Some(Sleep::AfterSong) && a.cmds.contains(&Cmd::Unmix) && !a.mixing());
+        a.cmds.clear();
+        a.at = 195.1;
+        assert!(pass(&mut a, 30.0).is_empty(), "no fade either");
+        a.hear(Event::Ended);
+        assert!(a.paused && a.now() == Some(&song("a", 200)) && a.pending.is_none());
+        // Pressed once more it is a timer, and the next song may come.
+        let mut a = near_end();
+        a.hear(Event::Mixing(song("b", 200), Some(193.0)));
+        a.key(Key::Char('T'));
+        a.key(Key::Char('T'));
+        a.mix_check();
+        assert!(a.mixing());
+        // It runs out: everything waits, the next song too.
+        a.sleep = Some(Sleep::At(a.t));
+        let c = pass(&mut a, 30.0);
+        assert!(a.paused && a.mixing() && c.contains(&Cmd::Pause(true)) && !c.contains(&Cmd::Unmix), "{c:?}");
+        // It runs out after the change: the new song stops.
+        let mut a = near_end();
+        a.hear(Event::Mixing(song("b", 200), Some(193.0)));
+        a.sleep = Some(Sleep::At(a.t + 20.0));
+        a.hear(Event::Mixed(song("b", 200)));
+        assert!(!a.paused && pass(&mut a, 30.0).contains(&Cmd::Pause(true)) && a.paused && a.now() == Some(&song("b", 200)));
+    }
+
+    /// What u does is the same after both kinds of change.
+    #[test]
+    fn undo_right_after_it_is_as_after_an_ordinary_fade() {
+        let described = || Arc::new(List { from: crate::queue::DESCRIBED.into(), name: "calm".into(), tracks: vec![song("x", 200), song("y", 200)] });
+        for what in ["nothing", "the song itself", "a later song", "a description"] {
+            let end = |mix: bool| {
+                let mut a = near_end();
+                let next = match what {
+                    "the song itself" => { a.add(&song("x", 200), true); song("x", 200) }
+                    "a later song" => { a.add(&song("x", 200), true); a.add(&song("y", 200), false); song("x", 200) }
+                    "a description" => {
+                        let p = a.queue.pick_in_list(&described(), 0).unwrap();
+                        a.queue.commit(p);
+                        a.queue_step();
+                        song("y", 200)
+                    }
+                    _ => song("b", 200),
+                };
+                a.at = 195.1;
+                if mix {
+                    a.hear(Event::Mixing(next.clone(), Some(195.0)));
+                    a.hear(Event::Mixed(next.clone()));
+                } else {
+                    a.advance_song(true);
+                    a.hear(Event::Started(next.clone()));
+                }
+                assert_eq!(a.now(), Some(&next), "{what} {mix}");
+                a.cmds.clear();
+                let mut all = Vec::new();
+                for _ in 0..3 {
+                    a.key(Key::Char('u'));
+                    all.push((a.msg.clone(), a.now().cloned(), a.pending.as_ref().map(|p| p.track.clone()), a.undo.len(), std::mem::take(&mut a.cmds), a.queue.upcoming().map(|t| t.1.id.to_string()).collect::<Vec<_>>()));
+                }
+                all
+            };
+            assert_eq!(end(true), end(false), "{what}");
+        }
     }
 
     #[test]

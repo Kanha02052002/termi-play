@@ -7,6 +7,8 @@ pub enum Service {
     YouTube,
     /// A file on this PC; the song's id is its path.
     Local,
+    /// Only ever a song of a list: its sound comes from YouTube or Spotify.
+    Apple,
 }
 
 impl Service {
@@ -15,6 +17,7 @@ impl Service {
             Service::Spotify => "Spotify",
             Service::YouTube => "YouTube",
             Service::Local => "this PC",
+            Service::Apple => "Apple Music",
         }
     }
 }
@@ -47,6 +50,15 @@ pub struct List {
     pub from: String,
     pub name: String,
     pub tracks: Vec<Track>,
+}
+
+impl List {
+    /// The same list with the same songs, and nothing about them changed.
+    pub fn same(&self, o: &List) -> bool {
+        let text = |a: &Arc<str>, b: &Arc<str>| Arc::ptr_eq(a, b) || a == b;
+        let song = |(a, b): (&Track, &Track)| a.service == b.service && a.secs == b.secs && text(&a.id, &b.id) && text(&a.title, &b.title) && text(&a.artist, &b.artist) && a.cover == b.cover;
+        self.from == o.from && self.name == o.name && self.tracks.len() == o.tracks.len() && self.tracks.iter().zip(&o.tracks).all(song)
+    }
 }
 
 /// h:mm:ss or m:ss, always with two digits after the first colon.

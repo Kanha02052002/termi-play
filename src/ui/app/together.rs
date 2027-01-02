@@ -164,6 +164,11 @@ impl App {
         self.together.kept.is_some()
     }
 
+    /// The room's music plays here, or will with its next song.
+    pub(super) fn room_plays(&self) -> bool {
+        self.follows() && !self.together.away
+    }
+
     /// Others hear what plays here, or the other way round.
     pub(super) fn in_room(&self) -> bool {
         matches!(self.together.part, Part::Host | Part::Guest)
@@ -238,8 +243,12 @@ impl App {
         self.cmds.push(Cmd::Together(self.together.n, o));
     }
 
-    /// The YouTube song that is heard in place of the one that was chosen, if there is one.
+    /// The song that is heard in place of the one that was chosen, if there is one.
     pub fn room_copy(&mut self, c: Option<(String, u32)>) {
+        // The playing song can go on from another service: the room hears of it as of a new one.
+        if c != self.together.copy {
+            self.together.song = None;
+        }
         self.together.copy = c;
     }
 
@@ -597,7 +606,7 @@ impl App {
     // ---- staying together ----
 
     /// Called in every turn of the main loop, and again when something was done in it.
-    /// `place` is what comes out of the speakers now, also of the song before while the next one loads. None when nothing plays.
+    /// `place` is what comes out of the speakers now, also of the song before while the next one loads. None when it isn't known: then the song counts as heard.
     pub fn together_step(&mut self, now: Instant, place: Option<f64>) {
         let at = place.unwrap_or(self.at) - self.set.room_late as f64 / 1000.0;
         match self.together.part {
@@ -625,11 +634,11 @@ impl App {
         f.on
     }
 
-    /// The song as it is heard here. A Spotify song that comes from YouTube is told as that one, so that all hear the same recording.
+    /// The song as it is heard here. A song of Spotify or Apple Music that comes from elsewhere is told as that one, so that all hear the same recording.
     fn told_song(&self) -> Option<Song> {
         let t = self.now()?;
         match &self.together.copy {
-            Some((id, secs)) if self.borrowed && t.service == Service::Spotify => Song::of(&Track { service: Service::YouTube, id: id.as_str().into(), secs: if *secs > 0 { *secs } else { t.secs }, ..t.clone() }),
+            Some((id, secs)) if matches!(t.service, Service::Spotify | Service::Apple) && (self.borrowed || id.starts_with("spotify:")) => Song::of(&Track { service: if self.borrowed { Service::YouTube } else { Service::Spotify }, id: id.as_str().into(), secs: if *secs > 0 { *secs } else { t.secs }, ..t.clone() }),
             _ => Song::of(t),
         }
     }
@@ -677,7 +686,7 @@ impl App {
     /// The guest's own queue waits until the room is left.
     fn put_aside(&mut self) {
         let (playing, heard) = self.focus_yields();
-        let kept = Kept { at: self.at, playing, heard, ended: self.ended, undo: std::mem::take(&mut self.undo), queue: std::mem::take(&mut self.queue) };
+        let kept = Kept { at: self.at, playing, heard, ended: self.ended, undo: self.queue_steps(), queue: std::mem::take(&mut self.queue) };
         self.together.kept = Some(Box::new(kept));
         if self.just_tested() {
             self.together.away = true;
@@ -703,7 +712,7 @@ impl App {
             });
             songs.into_iter().for_each(|s| self.order(Order::Add(s)));
             // It is the room's now, and can't be taken back here.
-            self.undo.retain(|s| !matches!(s, super::Step::Queue));
+            self.queue_steps();
             self.queue.forget_past();
         }
         let want: Vec<Track> = m.next.iter().filter_map(|s| self.known(s)?).collect();
@@ -755,6 +764,13 @@ impl App {
         // The sleep timer ended the music here.
         if std::mem::take(&mut self.ended) {
             self.together.away = true;
+        }
+        // The song that was to be the last is over in the room, though its end may not have been heard here.
+        if self.together.begun.is_some_and(|b| b != m.turn || m.song.is_none()) && self.sleep.take_if(|s| *s == Sleep::AfterSong).is_some() {
+            self.together.away = true;
+            self.hush_song();
+            self.say("Stopped after this song, as you asked.");
+            self.sleep_won();
         }
         if self.together.begun != Some(m.turn) || m.song.is_none() || self.pending.is_some() || !self.loaded || self.paused || !m.playing || self.together.away {
             self.nudge(1.0);
@@ -918,7 +934,7 @@ impl App {
         }
         let room = std::mem::replace(&mut self.queue, k.queue);
         drop(room);
-        self.undo = k.undo.into_iter().chain(std::mem::take(&mut self.undo).into_iter().filter(|s| !matches!(s, super::Step::Queue))).collect();
+        self.steps_back(k.undo);
         (self.over, self.prep) = (false, None);
         let own = self.queue.playing().cloned();
         if let Some(t) = heard {
@@ -1384,6 +1400,53 @@ mod tests {
     }
 
     #[test]
+    fn a_room_that_opens_takes_back_a_song_that_comes_in_on_the_beat() {
+        let about = || {
+            let mut a = app();
+            a.set.fade = 5;
+            a.at = 190.0;
+            let next = a.next_up().unwrap().track;
+            a.hear(Event::Mixing(next.clone(), Some(193.0)));
+            a.mix_check();
+            assert!(a.cmds.is_empty());
+            (a, next)
+        };
+        let open = |a: &mut App| {
+            a.together_job(Near::Open);
+            news(a, News::Open("X".into(), vec![]));
+        };
+        let (mut a, _) = about();
+        open(&mut a);
+        a.mix_check();
+        assert!(a.cmds.contains(&Cmd::Unmix));
+        // It came in at that very moment: everyone hears of it, and it runs at its own tempo.
+        let (mut a, next) = about();
+        open(&mut a);
+        a.hear(Event::Mixed(next.clone()));
+        a.mix_check();
+        assert!(a.cmds.contains(&Cmd::Steady) && a.now() == Some(&next));
+        a.cmds.clear();
+        let m = told(&mut a, 30.0, 0.2).unwrap();
+        assert!(m.song == Song::of(&next) && m.at == 0.2);
+        // Joining one: the room's song comes, and the own queue waits as it was.
+        for late in [false, true] {
+            let (mut a, next) = about();
+            join(&mut a);
+            if late {
+                a.hear(Event::Mixed(next.clone()));
+            }
+            a.mix_check();
+            assert!(a.cmds.contains(if late { &Cmd::Steady } else { &Cmd::Unmix }), "{late}");
+            news(&mut a, News::Now(moment(1, 70, 60.0, &[71])));
+            a.cmds.clear();
+            step(&mut a, 800.0);
+            assert_eq!(starts(&a), [(70, 60)], "{late}");
+            a.hear(Event::Started(t(70)));
+            assert_eq!(a.together.kept.as_ref().unwrap().queue.playing().cloned(), Some(if late { next } else { t(2) }), "{late}");
+        }
+    }
+
+    #[test]
     fn the_room_hears_where_the_song_really_is() {
         let mut a = host();
         told(&mut a, 30.0, 33.0);
@@ -1452,6 +1515,28 @@ mod tests {
     }
 
     #[test]
+    fn a_song_that_is_looked_for_after_a_refusal_counts_as_loading() {
+        let mut a = host();
+        for i in 1..20 {
+            told(&mut a, 30.0, 33.0 + i as f64 * 0.03);
+        }
+        a.at = 33.57;
+        assert!(a.together.told.as_ref().is_some_and(|m| m.playing && !m.loads));
+        // Spotify refused it. Nothing plays until it is found elsewhere, and the screen still means to play.
+        for _ in 0..30 {
+            a.advance(30.0, &[0.0; BANDS]);
+            a.at = 33.57;
+            a.together_step(Instant::now(), Some(a.at));
+        }
+        assert!(a.sounding() && a.together.told.as_ref().is_some_and(|m| !m.playing && m.loads), "{:?}", a.together.told);
+        // It is heard again.
+        for i in 0..20 {
+            told(&mut a, 30.0, 33.57 + i as f64 * 0.03);
+        }
+        assert!(a.together.told.as_ref().is_some_and(|m| m.playing && !m.loads));
+    }
+
+    #[test]
     fn a_tiny_step_back_is_no_loading() {
         let mut a = host();
         told(&mut a, 30.0, 33.0);
@@ -1503,6 +1588,53 @@ mod tests {
         a.room_copy(Some(("abcdefghi_-".into(), 207)));
         let s = told(&mut a, 30.0, 1.03).unwrap().song.unwrap();
         assert_eq!((s.at, s.id.as_str(), s.secs, s.title.as_str()), (At::YouTube, "abcdefghi_-", 207, "Song 9"));
+    }
+
+    fn apple(i: usize) -> Track {
+        Track { service: Service::Apple, id: format!("apple:{i}").into(), ..t(i) }
+    }
+
+    #[test]
+    fn a_host_tells_what_an_apple_song_plays_from() {
+        let mut a = host();
+        a.launch(None, apple(9), 0.0, false);
+        a.queue.now.as_mut().unwrap().track = apple(9);
+        a.hear(Event::Started(apple(9)));
+        // Not known yet, or a saved copy: the guests look for it by its name.
+        let m = told(&mut a, 30.0, 1.0).unwrap();
+        let s = m.song.unwrap();
+        assert_eq!((s.at, s.id.as_str(), s.title.as_str()), (At::Elsewhere, "", "Song 9"));
+        // From Spotify.
+        a.room_copy(Some(("spotify:track:3nqQXoyQOWXiESFLlDF1hG".into(), 0)));
+        let n = told(&mut a, 30.0, 1.03).unwrap();
+        let s = n.song.unwrap();
+        assert_eq!((s.at, s.id.as_str(), s.secs), (At::Spotify, "spotify:track:3nqQXoyQOWXiESFLlDF1hG", 200));
+        assert!(n.turn > m.turn);
+        // Spotify refused it, and it goes on from YouTube.
+        a.borrow(true);
+        a.room_copy(Some(("abcdefghi_-".into(), 207)));
+        let o = told(&mut a, 30.0, 1.06).unwrap();
+        let s = o.song.unwrap();
+        assert_eq!((s.at, s.id.as_str(), s.secs, s.title.as_str()), (At::YouTube, "abcdefghi_-", 207, "Song 9"));
+        assert!(o.turn > n.turn);
+    }
+
+    #[test]
+    fn a_guest_hears_an_apple_song_as_one_that_plays_here() {
+        let mut a = guest();
+        let s = Song::of(&apple(80)).unwrap();
+        news(&mut a, News::Now(Moment { song: Some(s.clone()), ..moment(2, 80, 0.0, &[]) }));
+        step(&mut a, 800.0);
+        assert!(orders(&mut a).contains(&Order::Find(s.clone())));
+        news(&mut a, News::Found(s, Some(t(81))));
+        step(&mut a, 800.0);
+        assert_eq!(starts(&a).first().map(|s| s.0), Some(81));
+        assert!(!a.cmds.iter().any(|c| matches!(c, Cmd::Start(t, _) if t.service == Service::Apple)));
+        // The guest's own Apple song goes to the room by its name only.
+        a.cmds.clear();
+        a.add(&apple(5), false);
+        step(&mut a, 30.0);
+        assert!(orders(&mut a).contains(&Order::Add(Song { at: At::Elsewhere, id: String::new(), ..Song::of(&t(5)).unwrap() })));
     }
 
     #[test]
@@ -2113,5 +2245,202 @@ mod tests {
         // Without any of it nothing is said about it.
         let a = host();
         assert!(!a.msg.contains("comes back"), "{}", a.msg);
+    }
+
+    // ---- the sleep timer, undo and parts through breaks and rooms ----
+
+    #[test]
+    fn stop_after_this_song_counts_when_the_room_goes_on_first() {
+        for work in [false, true] {
+            let mut a = if work { working(false) } else { app() };
+            enter_room(&mut a);
+            a.key(Key::Char('T'));
+            // The room's next song comes before this one has ended here.
+            news(&mut a, News::Now(moment(2, 71, 0.0, &[72])));
+            live(&mut a, 0.1);
+            assert!(!a.sounding() && a.sleep.is_none() && a.msg.contains(if work { "focus timer is off" } else { "as you asked" }), "{}", a.msg);
+            live(&mut a, 3.0);
+            news(&mut a, News::Now(moment(3, 72, 0.0, &[])));
+            live(&mut a, 3.0);
+            assert!(!a.sounding() && a.follows() && a.focus_now().is_none(), "it stays quiet");
+            a.key(Key::Char(' '));
+            live(&mut a, 2.0);
+            assert!(a.sounding() && a.now() == Some(&t(72)));
+        }
+        // While the song that it is meant for still loads, it isn't over.
+        let mut a = guest();
+        news(&mut a, News::Now(moment(2, 71, 0.0, &[72])));
+        step(&mut a, 800.0);
+        a.key(Key::Char('T'));
+        live(&mut a, 2.0);
+        assert!(a.sounding() && a.sleep.is_some());
+    }
+
+    #[test]
+    fn the_timer_counts_while_the_room_plays_what_is_missing_here() {
+        for missing in [true, false] {
+            let mut a = guest();
+            if missing {
+                let file = Song { at: At::Elsewhere, id: String::new(), ..Song::of(&t(80)).unwrap() };
+                news(&mut a, News::Now(Moment { song: Some(file), ..moment(2, 80, 0.0, &[81]) }));
+                live(&mut a, 2.0);
+                assert!(!a.sounding());
+            }
+            a.key(Key::Char('T'));
+            a.key(Key::Char('T'));
+            step(&mut a, 15.5 * 60_000.0);
+            assert!(a.sleep.is_none() && a.msg.contains("sleep timer stopped"), "{}", a.msg);
+            news(&mut a, News::Now(moment(3, 81, 0.0, &[])));
+            live(&mut a, 3.0);
+            assert!(!a.sounding(), "{missing}");
+        }
+    }
+
+    #[test]
+    fn undo_of_playlists_goes_on_in_a_break_and_a_room() {
+        for room in [false, true] {
+            let mut a = working(true);
+            let id = a.own.create("Mine");
+            let songs = |a: &App| a.own.get(id).unwrap().tracks.len();
+            a.put_into(id, vec![t(5)]);
+            a.add(&t(60), false);
+            a.put_into(id, vec![t(6)]);
+            if room { _ = enter_room(&mut a) } else { _ = minutes(&mut a, 25) }
+            assert_eq!(a.now(), Some(&t(if room { 70 } else { 91 })));
+            a.key(Key::Char('u'));
+            assert_eq!((songs(&a), a.msg.as_str()), (1, "Took 1 song out again."));
+            a.put_into(id, vec![t(7)]);
+            if room { a.together_job(Near::Leave) } else { _ = minutes(&mut a, 5) }
+            assert!(added(&a).contains(&60));
+            // First what was done to playlists, in its order, and then the queue.
+            a.key(Key::Char('u'));
+            assert_eq!(a.own.get(id).unwrap().tracks, [t(5)]);
+            a.key(Key::Char('u'));
+            assert_eq!((songs(&a), added(&a).contains(&60)), (0, true));
+            a.key(Key::Char('u'));
+            assert!(!added(&a).contains(&60), "{}", a.msg);
+        }
+    }
+
+    #[test]
+    fn a_repeated_part_comes_back_after_a_break() {
+        let part = Some((30.0, Some(40.0)));
+        let begin = || {
+            let mut a = working(true);
+            a.practice.part = part;
+            a
+        };
+        let mut a = begin();
+        minutes(&mut a, 25);
+        assert_eq!((a.now(), a.practice.part), (Some(&t(91)), None));
+        assert_eq!((minutes(&mut a, 5), a.practice.part), (vec![(2, 33)], part));
+        // A room inside a break, left in it.
+        let mut a = begin();
+        minutes(&mut a, 25);
+        enter_room(&mut a);
+        a.together_job(Near::Leave);
+        live(&mut a, 3.0);
+        assert_eq!((a.now(), a.practice.part), (Some(&t(92)), None));
+        assert_eq!((minutes(&mut a, 5), a.practice.part), (vec![(2, 33)], part));
+        // A break that begins inside a room, and the room is left in it.
+        let mut a = begin();
+        enter_room(&mut a);
+        minutes(&mut a, 25);
+        a.together_job(Near::Leave);
+        live(&mut a, 3.0);
+        assert_eq!((a.now(), a.practice.part), (Some(&t(91)), None));
+        assert_eq!((minutes(&mut a, 5), a.practice.part), (vec![(2, 33)], part));
+        // The same for the one who opened it.
+        let mut a = begin();
+        a.together_job(Near::Open);
+        news(&mut a, News::Open("X".into(), vec![]));
+        minutes(&mut a, 25);
+        assert_eq!((a.now(), a.practice.part), (Some(&t(2)), None));
+        a.together_job(Near::Leave);
+        live(&mut a, 6.0);
+        assert_eq!(a.now(), Some(&t(91)));
+        minutes(&mut a, 5);
+        assert_eq!((a.now(), a.practice.part), (Some(&t(2)), part));
+    }
+
+    #[test]
+    fn the_steps_of_undo_keep_their_order() {
+        let mut a = app();
+        let id = a.own.create("Mine");
+        a.put_into(id, vec![t(5)]);
+        (100..160).for_each(|i| a.add(&t(i), false));
+        // The queue keeps 50 steps. After them comes what was done before.
+        for i in 0..50 {
+            a.key(Key::Char('u'));
+            assert!(a.msg.contains("out of the queue"), "{i}: {}", a.msg);
+        }
+        a.key(Key::Char('u'));
+        assert_eq!((a.msg.as_str(), a.own.get(id).unwrap().tracks.len()), ("Took 1 song out again.", 0));
+        a.key(Key::Char('u'));
+        assert_eq!((a.msg.as_str(), added(&a).len()), ("There is nothing to undo.", 11));
+        // A song that has played since.
+        let mut a = app();
+        a.queue.clear();
+        a.add(&t(51), false);
+        a.add(&t(52), true);
+        a.key(Key::Char('n'));
+        live(&mut a, 0.1);
+        assert_eq!((a.now(), added(&a)), (Some(&t(52)), vec![51]));
+        a.key(Key::Char('u'));
+        assert!(a.msg.contains("in the queue any more") && added(&a) == [51], "{}", a.msg);
+        a.key(Key::Char('u'));
+        assert!(added(&a).is_empty(), "{}", a.msg);
+    }
+
+    #[test]
+    fn a_list_that_is_opened_again_and_again_is_kept_once() {
+        let mut a = App::new(Settings::default(), Library { saved: (1..40).map(t).collect(), ..Default::default() }, 7);
+        a.resize(120, 30);
+        for i in 0..30 {
+            a.open_list(0);
+            let p = a.queue.pick_in_list(&a.list, i).unwrap();
+            a.play(p);
+            live(&mut a, 0.1);
+        }
+        assert_eq!(a.queue.lists().len(), 1);
+        // A changed one isn't taken for it, whatever changed.
+        a.library.saved[38].title = "Another title".into();
+        a.open_list(0);
+        assert!(&*a.list.tracks[38].title == "Another title" && !Arc::ptr_eq(&a.list, a.queue.lists()[0]));
+        a.keep(&t(38));
+        assert_eq!(a.list.tracks.len(), 38);
+    }
+
+    #[test]
+    fn a_session_is_written_only_when_something_changed() {
+        let mut a = app();
+        a.key(Key::Char(' '));
+        let was = a.session();
+        live(&mut a, 20.0);
+        assert!(a.session().same(&was), "paused");
+        a.queue.repeat = Repeat::List;
+        let changes: [(&str, fn(&mut App)); 7] = [
+            ("the place", |a| a.at += 1.0),
+            ("a song more", |a| a.add(&t(61), false)),
+            ("moved", |a| assert!(a.queue.swap(a.queue.added[1].uid, -1))),
+            ("shuffled", |a| _ = a.queue.toggle_shuffle()),
+            ("repeat", |a| _ = a.queue.cycle_repeat()),
+            ("the next song", |a| { a.key(Key::Char('n')); live(a, 0.1); }),
+            ("a list", |a| { let p = a.queue.pick_in_list(&list(20..25), 0).unwrap(); a.play(p); live(a, 0.1); }),
+        ];
+        for (what, f) in changes {
+            let was = a.session();
+            f(&mut a);
+            assert!(!a.session().same(&was), "{what}");
+            assert!(a.session().same(&a.session()), "{what}");
+        }
+        // Also below the one that plays, in a break and in a room.
+        let mut a = working(true);
+        minutes(&mut a, 25);
+        let was = a.session();
+        live(&mut a, 20.0);
+        assert!(a.session().same(&was));
+        a.add(&t(61), false);
+        assert!(!a.session().same(&was));
     }
 }

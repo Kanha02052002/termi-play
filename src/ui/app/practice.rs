@@ -7,6 +7,9 @@ use crate::ui::theme::{Role, Theme};
 /// Parts shorter than this are a key that was pressed twice.
 const SHORT: f64 = 0.2;
 
+/// A song, and the start and end of its repeated part in seconds.
+pub(super) type Marked = (Track, (f64, Option<f64>));
+
 pub struct Practice {
     /// Percent of the song's own speed.
     pub speed: i32,
@@ -17,7 +20,7 @@ pub struct Practice {
     /// Speed and pitch from before a room. They come back after it.
     aside: Option<(i32, i32)>,
     /// The part from before a room, and its song.
-    waits: Option<(Track, (f64, Option<f64>))>,
+    waits: Option<Marked>,
 }
 
 impl Default for Practice {
@@ -68,6 +71,21 @@ impl App {
             (self.practice.speed, self.practice.pitch) = (speed, pitch);
             self.cmds.push(Cmd::Pace(speed, pitch));
         }
+    }
+
+    /// The part of the song that is put aside, also one that still waits from before a room.
+    pub(super) fn part_aside(&mut self) -> Option<Marked> {
+        let now = self.now().cloned()?;
+        let waits = self.practice.waits.take();
+        match self.practice.part.take() {
+            Some(p) => Some((now, p)),
+            None => waits.filter(|w| w.0 == now),
+        }
+    }
+
+    /// It is repeated again once its song plays.
+    pub(super) fn part_waits(&mut self, p: Option<Marked>) {
+        self.practice.waits = p;
     }
 
     /// This song plays now. If its part was put aside for a room, it is repeated again; with another song that is over.

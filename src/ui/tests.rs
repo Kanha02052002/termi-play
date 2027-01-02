@@ -151,7 +151,10 @@ fn many_actions(pics: bool, w: usize, h: usize) {
     a.set.tube.all = pics;
     let id = a.own.create("Road trip 夜");
     (0..9).for_each(|i| assert!(a.own.add(id, &t(if i % 2 == 0 { Service::Spotify } else { Service::YouTube }, i))));
+    assert!(a.own.add(id, &t(Service::Apple, 9)));
     a.show_own();
+    a.apple.can = w % 2 == 0;
+    a.hear(Event::Shelves(Service::Apple, Ok(vec![(ListId::Apple("apple:me/loved".into()), "Loved songs 夜".into())])));
     a.resize(w, h);
     a.key(Key::Enter);
     answer(&mut a);
@@ -2365,11 +2368,36 @@ fn export_screens() {
                 choose(&mut a, "My room");
                 a.key(Key::Enter);
             }
-            2 => {
-                a.key(Key::Char('E'));
-                a.key(Key::Right);
+            2 => a.key(Key::Char('y')),
+            13 => {
+                // Loud parts that come twice, as in a song with a chorus, and the second one repeats.
+                a.energy = std::array::from_fn(|i| [7, 8, 11, 12, 20, 24, 23, 25, 22, 10, 9, 12, 11, 21, 25, 24, 26, 23, 12, 8][i / 6] + (i * 7 % 5) as u8 / 2);
+                for at in [67.0, 99.0] {
+                    a.at = at;
+                    a.key(Key::Char('X'));
+                }
+                a.key(Key::Char('Y'));
+                (0..5).for_each(|_| _ = a.key(Key::Left));
                 a.key(Key::Down);
-                (0..3).for_each(|_| _ = a.key(Key::Right));
+                (0..2).for_each(|_| _ = a.key(Key::Left));
+            }
+            14 => {
+                a.key(Key::Char('W'));
+                keys(&mut a, "calm, no singing, 25 minutes");
+                a.key(Key::Enter);
+            }
+            15 => {
+                a.set.room_name = "Kian".into();
+                a.key(Key::Char('C'));
+                choose(&mut a, "Open a room on this network");
+                a.key(Key::Enter);
+            }
+            16 => {
+                a.set.tube.all = true;
+                a.show_page(Page::YouTube);
+                a.key(Key::Char('/'));
+                keys(&mut a, "night trains");
+                a.key(Key::Enter);
             }
             4 => {
                 a.accounts[0] = Account::In("Premium".into());
@@ -2401,10 +2429,10 @@ fn export_screens() {
         let mut classes: HashMap<Vec<String>, usize> = HashMap::new();
         let mut colors: Vec<Vec<String>> = Vec::new();
         let mut screens = Vec::new();
-        for which in 0..13 {
+        for which in 0..17 {
             let mut a = make(which);
             let mut frames: Vec<Value> = Vec::new();
-            let count = match which { 0 => 36, 6.. => 30, _ => 1 };
+            let count = match which { 0 => 36, 6..=12 => 30, _ => 1 };
             // Three rounds of the same music first, so the last frame runs into the first.
             for n in 0..36 * 3 + count {
                 let beat = (n % 9) as f32 / 9.0;
@@ -2415,11 +2443,32 @@ fn export_screens() {
                     (0.24 + 0.5 * kick + 0.2 * (turn * (1.0 + (b % 4) as f32) + b as f32 * 1.7).sin() * (1.0 - k * 0.5)).clamp(0.05, 0.95)
                 });
                 a.advance(1000.0 / 15.0, &want);
+                // The same beat as the drums of a song would give it, so the visualizers are as bright as with music.
+                let fell = |every: usize, late: usize| (1.0 - ((n + every - late) % every) as f32 / 4.0).max(0.0);
+                let parts = crate::dsp::Parts { kick: fell(9, 0), snare: fell(18, 9), hat: fell(9, 4), voice: 0.5, level: 0.8, light: 0.0, low: 0.55, mid: 0.5, high: 0.35 };
+                a.beat(parts, [n % 9 == 0, n % 18 == 9, n % 9 == 4], 1000.0 / 15.0);
                 for c in std::mem::take(&mut a.cmds) {
                     if let Cmd::Search(n, _) = c {
                         let found = |s: Service, v: [(&str, &str, u32); 7]| v.iter().enumerate().map(|(i, (title, artist, secs))| Track { service: s, id: format!("{s:?}{i}").into(), title: (*title).into(), artist: (*artist).into(), secs: *secs, cover: None }).collect::<Vec<_>>();
                         a.hear(Event::Found(n, Service::Spotify, Ok(found(Service::Spotify, [("Night Bus Home", "Pocket Radio", 214), ("All Night Diner", "Lift Music Club", 189), ("Nightjar", "Mira Vale", 247), ("Late Night Static", "Static Gardens", 203), ("One Night in June", "Kite Season", 231), ("Night Swimmers", "Harbour Lights", 258), ("The Night Ferry", "The Night Ferry", 196)]))));
                         a.hear(Event::Found(n, Service::YouTube, Ok(found(Service::YouTube, [("Night Market (live on the pier)", "Anaya Rao", 312), ("Night Bus Home (remix)", "Pocket Radio", 268), ("A night at Studio Nine, full set", "Lift Music Club", 2714), ("Nightjar (rehearsal)", "Mira Vale", 284), ("Raat Ki Rail (Night Train)", "Anaya Rao", 275), ("Midnight Saffron", "Kite Season", 222), ("Night Shift", "Low Tide Trio", 240)]))));
+                    }
+                    if let Cmd::Describe(l, songs) = &c {
+                        let of = |t: &Track| SONGS.iter().position(|s| s.0 == &*t.title).map(|i| crate::mood::Mood { bpm: 74.0 + i as f64 * 3.0, energy: if matches!(i % 5, 1 | 3) { 0.8 } else { 0.1 }, voice: if i % 4 == 3 { 0.9 } else { 0.05 }, sure: 0.9, clear: 0.9, beat_at: 0.0 });
+                        a.hear(Event::Described(Box::new(crate::mood::words::answer(l, songs, of, |_| false, true, 3))));
+                    }
+                    if let Cmd::Together(n, crate::together::Order::Open { .. }) = &c {
+                        use crate::together::News;
+                        // Nobody can take this for a real code.
+                        a.hear(Event::Together(*n, News::Open("THIS-CODE-ISNT-REAL".into(), Vec::new())));
+                        a.hear(Event::Together(*n, News::People(vec!["Kian".into(), "Mina".into(), "Tove".into(), "Sam".into()], 0)));
+                        a.hear(Event::Say(String::new(), false));
+                    }
+                    if let Cmd::Tube(n, ..) = &c {
+                        use crate::tube::{Answer, Entry, Mark, Video};
+                        let mut entries = vec![Entry::Channel { id: "c".into(), name: "Night Train Diaries".into(), about: "48K subscribers".into() }, Entry::List { id: "l".into(), name: "Whole journeys by night".into(), about: "31 videos".into() }];
+                        entries.extend([("Night train over the pass, no talking", "Night Train Diaries", 11_460, "2 years ago", "1.2M views"), ("Why night trains came back", "The Slow Map", 1_122, "8 months ago", "640K views"), ("I slept in the cheapest berth", "Wren on Rails", 1_395, "3 weeks ago", "212K views"), ("Rain on a sleeping car, 8 hours", "Quiet Corner", 28_800, "1 year ago", "3.4M views"), ("The cook of the night express", "Small Jobs", 1_810, "5 months ago", "95K views"), ("A talk with a night train driver", "The Long Shift", 4_275, "4 years ago", "178K views"), ("Building a model sleeper carriage", "Bench and Glue", 2_260, "1 month ago", "54K views"), ("Night trains explained in 12 minutes", "The Slow Map", 728, "2 months ago", "301K views"), ("Last night train of the winter", "Wren on Rails", 1_940, "1 year ago", "88K views"), ("Station sounds after midnight", "Quiet Corner", 7_200, "6 months ago", "430K views")].into_iter().enumerate().map(|(i, (title, by, secs, age, views))| Entry::Video(Video { track: Track { service: Service::YouTube, id: format!("v{i}").into(), title: title.into(), artist: by.into(), secs, cover: None }, age: age.into(), views: views.into(), mark: Mark::None })));
+                        a.hear(Event::Tube(*n, Ok(Answer { name: String::new(), entries, more: Some("more".into()) })));
                     }
                     if let Cmd::Lyrics(t) = c {
                         a.hear(Event::Lyrics(t, Ok(Lyrics::Timed(["Lanterns on the water", "drifting one by one", "", "Somebody is singing", "at the far side of the bay", "and the boats all turn to listen", "", "Hold the light a little higher", "we are nearly home", "", "Lanterns on the water", "carry us along", "past the sleeping harbour", "to the end of this song"].iter().enumerate().map(|(i, t)| Line { at: 40.0 + i as f32 * 6.0, text: t.to_string() }).collect()))));
@@ -2442,7 +2491,7 @@ fn export_screens() {
                         Glyph::Ch(c) => text.push(*c),
                         Glyph::Pic(p, w, rows, row) => {
                             text.push(' ');
-                            let name = match p { Pic::Line(n, ..) => format!("Line {n}"), Pic::Wedge(i, n, on, _) => format!("Wedge {i} {n} {on}"), Pic::Cover(..) => "Cover".into(), p => format!("{p:?}") };
+                            let name = match p { Pic::Line(n, _, 0) => format!("Line {n}"), Pic::Line(n, _, l) => format!("Line {n} {l}"), Pic::Wedge(i, n, on, _) => format!("Wedge {i} {n} {on}"), Pic::Cover(..) => "Cover".into(), p => format!("{p:?}") };
                             if !name.contains(' ') && name != "Cover" {
                                 signs.entry(name.clone()).or_insert_with(|| super::pic::sample(*p, 48).concat().iter().map(|b| format!("{b:02x}")).collect::<String>());
                             }
@@ -2550,4 +2599,135 @@ fn look_at_the_visualizers() {
         }
     }
     std::fs::write(std::env::var("LOOK").unwrap(), json!(all).to_string()).unwrap();
+}
+
+/// Everything the left and the middle say.
+fn words(a: &App) -> String {
+    (0..2).flat_map(|p| a.rows(p)).map(|r| match r {
+        Row::Do(_, t, _) | Row::Note(t) | Row::Warn(t) | Row::Service(_, t) | Row::Head(t, _) => t + "\n",
+        Row::Account(_, a, b) => format!("{a} {b}\n"),
+        _ => String::new(),
+    }).collect()
+}
+
+#[test]
+fn a_list_of_apple_music_opens_from_its_link_and_is_kept() {
+    let mut a = app();
+    let key = "apple:us/album/1440783617";
+    a.paste("https://music.apple.com/us/album/nevermind/1440783617");
+    assert!(a.is_link() && words(&a).contains("Open this Apple Music album"), "{}", words(&a));
+    a.key(Key::Enter);
+    assert!(a.cmds.contains(&Cmd::Load(ListId::Apple(key.into()))) && a.mode == Mode::List);
+    let songs: Vec<Track> = (0..3).map(|i| t(Service::Apple, i)).collect();
+    a.hear(Event::Loaded(ListId::Apple(key.into()), Ok(List { from: String::new(), name: "Nevermind".into(), tracks: songs })));
+    assert!(a.library.playlists.contains(&(key.into(), "Nevermind".into())) && a.list.tracks.len() == 3);
+    // It has a group of its own, which folds and is kept folded.
+    let at = left(&a, |r| matches!(r, Row::Fold(3))).unwrap();
+    assert!(matches!(a.rows(0)[at + 1], Row::Shelf(i) if a.shelves[i].name == "Nevermind"));
+    a.click(Act::Focus(0), 0.0);
+    a.sel[0] = at;
+    a.key(Key::Left);
+    assert!(a.set.closed_apple && a.set.closed == [false; 3] && !a.rows(0).iter().any(|r| matches!(r, Row::Shelf(i) if a.shelves[*i].name == "Nevermind")));
+    a.key(Key::Right);
+    // After a start it is there again.
+    let b = App::new(Settings::default(), a.library.clone(), 1);
+    assert!(left(&b, |r| matches!(r, Row::Fold(3))).is_some());
+    // Its songs are heard from YouTube, and the screen says so.
+    a.click(Act::Focus(1), 0.0);
+    a.key(Key::Enter);
+    answer(&mut a);
+    assert!(a.heard_from(a.now().unwrap()).is_none(), "nothing is named before the engine knows");
+    a.apple.from = Some((a.now().unwrap().id.clone(), Service::YouTube));
+    a.borrow(true);
+    assert!(a.now().unwrap().service == Service::Apple && a.msg.contains("Apple's own sound") && a.heard_from(a.now().unwrap()) == Some(Service::YouTube));
+    // A jump goes to the same song.
+    a.cmds.clear();
+    a.jump(30.0);
+    assert!(a.cmds.iter().any(|c| matches!(c, Cmd::Seek(s) if *s == 30.0)), "{:?}", a.cmds);
+    // After a restart it waits where it was, with its cover asked for, and plays from there.
+    let text = serde_json::to_string(&a.session()).unwrap();
+    let mut b = app();
+    b.restore(serde_json::from_str(&text).unwrap());
+    let now = b.now().unwrap().clone();
+    assert!(now.service == Service::Apple && now == *a.now().unwrap() && b.at == 30.0 && b.heard_from(&now).is_none());
+    assert!(b.cmds.iter().any(|c| matches!(c, Cmd::Cover(t) if *t == now)));
+    b.set_playing(true);
+    assert!(b.cmds.iter().any(|c| matches!(c, Cmd::Start(t, s) if *t == now && *s == 30.0)), "{:?}", b.cmds);
+}
+
+#[test]
+fn two_links_of_apple_music_are_not_searched_for_ever() {
+    for text in ["https://music.apple.com/us/album/x/1 https://music.apple.com/us/album/y/2", "geo.music.apple.com/us/song/x/1 please"] {
+        let mut a = app();
+        a.paste(text);
+        let cmds = asked(&mut a, 3000.0);
+        assert!(!cmds.iter().any(|c| matches!(c, Cmd::Search(..) | Cmd::Hint(..))), "{cmds:?}");
+        assert!(words(&a).contains("Paste one link at a time.") && !a.waiting(), "{}", words(&a));
+    }
+}
+
+#[test]
+fn a_kept_login_can_always_be_forgotten() {
+    let mut a = app();
+    a.apple.kept = true;
+    a.show_page(Page::Settings);
+    keys(&mut a, "i");
+    assert!(words(&a).contains("Forget the Apple Music login") && !words(&a).contains("Sign in to Apple Music"));
+    press(&mut a, Job::AppleOut);
+    assert!(a.cmds.contains(&Cmd::SignOut(Service::Apple)) && !a.msg.contains("forgot"), "not before it is done");
+    a.hear(Event::AppleForgot(Err("It couldn't be deleted.".into())));
+    assert!(a.bad && a.msg == "It couldn't be deleted." && words(&a).contains("Forget the Apple Music login"));
+    a.hear(Event::AppleForgot(Ok(())));
+    assert!(a.msg.contains("forgot") && !words(&a).contains("Forget the Apple Music login"));
+}
+
+#[test]
+fn a_song_of_apple_music_is_found_by_its_link() {
+    for premium in [false, true] {
+        let mut a = app();
+        if premium {
+            a.hear(Event::Account(Service::Spotify, Account::In("me".into())));
+        }
+        a.paste("https://music.apple.com/us/album/nevermind/1440783617?i=1440783625");
+        let cmds = asked(&mut a, 400.0);
+        let n = cmds.iter().find_map(|c| if let Cmd::Search(n, _) = c { Some(*n) } else { None }).unwrap();
+        assert!(words(&a).contains("SONG FROM YOUR LINK") && words(&a).contains("Open the album it belongs to") && a.waiting());
+        a.hear(Event::Found(n, Service::YouTube, Ok(vec![t(Service::Apple, 1)])));
+        a.key(Key::Enter);
+        assert!(a.cmds.iter().any(|c| matches!(c, Cmd::Start(s, _) if s.service == Service::Apple)), "{:?}", a.cmds);
+    }
+}
+
+#[test]
+fn without_a_token_nothing_speaks_of_signing_in_to_apple_music() {
+    let mut a = app();
+    let pages = |a: &mut App| {
+        let mut all = String::new();
+        for p in [Page::Home, Page::Playlists, Page::Settings] {
+            a.show_page(p);
+            all += &words(a);
+        }
+        keys(a, "i");
+        all + &words(a)
+    };
+    let all = pages(&mut a);
+    assert!(all.contains("Apple Music links and library files") && all.contains("Export Library"));
+    for l in all.lines().filter(|l| l.contains("Apple")) {
+        assert!(!l.contains("ign in") && !l.contains("signed") && !l.contains("login") && !l.contains("untested"), "{l}");
+    }
+    assert!(left(&a, |r| matches!(r, Row::Fold(3))).is_none());
+    // With one it is there, and called untested.
+    a.apple.can = true;
+    assert!(pages(&mut a).contains("Sign in to Apple Music (untested)") && left(&a, |r| matches!(r, Row::Do(Job::SignIn(3), ..))).is_some());
+    press(&mut a, Job::AppleIn);
+    assert!(a.cmds.contains(&Cmd::SignIn(Service::Apple, None)) && words(&a).contains("Finish in the browser"));
+    a.hear(Event::Account(Service::Apple, Account::Failed("The window was closed.".into())));
+    assert!(a.bad && a.msg == "Apple Music: The window was closed." && words(&a).contains("Sign in to Apple Music (untested)"));
+    press(&mut a, Job::AppleIn);
+    a.hear(Event::Shelves(Service::Apple, Ok(vec![(ListId::Apple("apple:me/loved".into()), "Loved songs".into())])));
+    a.hear(Event::Account(Service::Apple, Account::In(String::new())));
+    a.hear(Event::AppleKept(true));
+    assert!(a.msg == "Signed in to Apple Music." && a.group(3).count() == 1);
+    press(&mut a, Job::AppleOut);
+    assert!(a.cmds.contains(&Cmd::SignOut(Service::Apple)) && a.group(3).count() == 0);
 }

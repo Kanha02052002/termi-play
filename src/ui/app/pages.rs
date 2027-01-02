@@ -534,7 +534,7 @@ impl App {
             return;
         }
         // Spotify's own player can't play two songs at once.
-        let own = |t: &Track| t.service == Service::Spotify && self.spotify_in() && !self.borrowed;
+        let own = |t: &Track| matches!(t.service, Service::Spotify | Service::Apple) && self.spotify_in() && !self.borrowed;
         if own(&now) && next.as_ref().is_some_and(|p| own(&p.track)) {
             return;
         }
@@ -594,7 +594,7 @@ impl App {
             let under_way = self.items.iter().any(|i| i.track == t && busy(&i.state));
             if t.service == Service::Local || under_way || (self.set.saving.exists == Exists::Skip && self.downloads.iter().any(|d| d.0 == t && d.1.is_file())) {
                 here += 1;
-            } else if t.service == Service::Spotify {
+            } else if matches!(t.service, Service::Spotify | Service::Apple) {
                 ask.push(t);
             } else {
                 new += 1;
@@ -612,8 +612,9 @@ impl App {
                 return self.say("A playlist is still being worked on. Try again when it is done.");
             }
             self.work = Some("Finding the YouTube versions...".into());
+            let whose = if ask.iter().all(|t| t.service == Service::Apple) { "Apple Music's" } else { "Spotify's" };
             self.cmds.push(Cmd::Versions(ask, list.into()));
-            return self.say("Spotify's songs are protected. The YouTube versions are saved instead.");
+            return self.say(format!("{whose} songs are protected. The YouTube versions are saved instead."));
         }
         self.say(match (one, new) {
             (Some(t), 1) => format!("Saving {t}."),
@@ -799,7 +800,7 @@ impl App {
 
     /// The list a song on a page belongs to, and its place there, so the rest follows it.
     pub(super) fn page_list(&self, f: From) -> Option<(Arc<List>, usize)> {
-        let list = |key: &str, name: &str, tracks: Vec<Track>| Arc::new(List { from: key.into(), name: name.into(), tracks });
+        let list = |key: &str, name: &str, tracks: Vec<Track>| self.shared(List { from: key.into(), name: name.into(), tracks });
         match f {
             From::Recent(i) => Some((list("recent", "Recently played", self.recent.clone()), i)),
             From::Most(i) => Some((list("most", "Most played", self.most.clone()), i)),
@@ -884,7 +885,7 @@ impl App {
             }
             (Some(Target::Queue(at)), _) => {
                 let uid = self.held(0, |a| a.queue.add_at(&c.track, at));
-                self.undo.push(Step::Queue);
+                self.queue_step();
                 self.flash = Some((uid, self.t));
                 self.say(format!("Added to the queue: {}. Press u to undo.", cut(&c.track.title, 50)));
             }
@@ -915,7 +916,7 @@ impl App {
         }
         self.held(0, |a| tracks.iter().take(DROPPED).for_each(|t| {
             a.queue.add(t, false);
-            a.undo.push(Step::Queue);
+            a.queue_step();
         }));
         self.say(format!("Added to the queue: {}.", if n == 1 { cut(&first.title, 50) } else { count(n.min(DROPPED), "song") }));
     }

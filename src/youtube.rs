@@ -287,6 +287,11 @@ pub struct Cookies {
 }
 
 impl Cookies {
+    #[cfg(test)]
+    pub fn made() -> Cookies {
+        Cookies { header: "SAPISID=a".into(), key: "a".into() }
+    }
+
     fn parse(file: &str) -> Result<Cookies, String> {
         let mut jar: Vec<(&str, &str)> = Vec::new();
         for l in file.lines() {
@@ -322,7 +327,7 @@ pub fn sign_in(stop: &AtomicBool) -> Result<Login, String> {
         Kind::Chrome(exe) => {
             let l = browser::sign_in(&exe, stop)?;
             Cookies::parse(&l)?;
-            browser::keep(&l)?;
+            browser::keep(&l, stop)?;
             Ok(Login::Browser)
         }
         Kind::Other(n) => {

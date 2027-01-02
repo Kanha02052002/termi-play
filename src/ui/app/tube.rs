@@ -480,7 +480,7 @@ impl App {
         let v = self.tube.view();
         let songs = |e: &[Entry]| e.iter().filter_map(video).filter(|x| x.plays() && (self.set.tube.shorts || x.mark != Mark::Short)).map(|x| x.track.clone()).collect::<Vec<_>>();
         let at = songs(v.entries.get(..i)?).len();
-        Some((Arc::new(List { from: if v.what.mine() { MINE } else { "tube" }.into(), name: v.name.clone(), tracks: songs(&v.entries) }), at))
+        Some((self.shared(List { from: if v.what.mine() { MINE } else { "tube" }.into(), name: v.name.clone(), tracks: songs(&v.entries) }), at))
     }
 }
 
@@ -732,6 +732,27 @@ mod tests {
         assert!(a.session().work.is_some_and(|w| w.context.is_some()));
         a.job(Job::YouTubeOut);
         assert!(a.session().work.is_some_and(|w| w.context.is_none() && w.now.is_some()));
+    }
+
+    /// The page is asked for anew after signing out: an answer for the account never comes, whether it was on its way already or not.
+    #[test]
+    fn the_music_page_comes_back_after_signing_out() {
+        for under_way in [false, true] {
+            let mut a = app();
+            a.hear(Event::Account(Service::YouTube, Account::In(String::new())));
+            a.show_page(Page::YouTube);
+            assert!(a.homing[1]);
+            if !under_way {
+                a.hear(Event::Front(Service::YouTube, Ok(Vec::new())));
+            }
+            a.cmds.clear();
+            a.job(Job::YouTubeOut);
+            let at = |f: fn(&Cmd) -> bool| a.cmds.iter().position(f).unwrap();
+            assert!(at(|c| matches!(c, Cmd::SignOut(Service::YouTube))) < at(|c| matches!(c, Cmd::Front(Service::YouTube, _))), "{under_way}: {:?}", a.cmds);
+            assert!(a.homing[1]);
+            a.hear(Event::Front(Service::YouTube, Ok(Vec::new())));
+            assert!(!a.homing[1]);
+        }
     }
 
     /// At every start the program signs in again by itself.

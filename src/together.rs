@@ -625,7 +625,7 @@ mod tests {
     #[test]
     fn a_message_names_a_song_and_nothing_else() {
         let add = |at: &str, id: &str, title: &str| read_up(serde_json::json!({"Add": {"at": at, "id": id, "title": title, "artist": "A", "secs": 4_000_000_000u32}}).to_string().as_bytes());
-        for (at, id) in [("Elsewhere", "C:\\Windows\\x.mp3"), ("YouTube", "https://evil.example/"), ("YouTube", "--exec=calc"), ("YouTube", "../../../ab/c"), ("Spotify", "spotify:album:3nqQXoyQOWXiESFLlDF1hG"), ("Local", "x"), ("YouTube", "")] {
+        for (at, id) in [("Elsewhere", "C:\\Windows\\x.mp3"), ("YouTube", "https://evil.example/"), ("YouTube", "--exec=calc"), ("YouTube", "../../../ab/c"), ("Spotify", "spotify:album:3nqQXoyQOWXiESFLlDF1hG"), ("Local", "x"), ("Apple", "apple:1"), ("Elsewhere", "apple:1"), ("YouTube", "apple:1"), ("YouTube", "")] {
             assert!(add(at, id, "T").is_none(), "{at} {id}");
         }
         let Some(Up::Add(s)) = add("YouTube", "abcdefghi_-", "\x1b[2J\x07a\u{202e}b\r\nc\u{2066}") else { panic!() };
