@@ -354,6 +354,7 @@ pub fn page(t: &Track) -> String {
         Service::Spotify => format!("https://open.spotify.com/track/{}", t.id.strip_prefix(SPOTIFY).unwrap_or(&t.id)),
         Service::Local => t.id.to_string(),
         Service::Apple => crate::apple::page(t),
+        Service::Podcast => String::new(),
     }
 }
 
@@ -687,6 +688,8 @@ fn valid_id(s: Service, id: &str) -> bool {
         // Only music on this PC's own drives: a playlist from somebody else must not make Windows log in to another computer.
         Service::Local => id.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && id[1..].starts_with(":\\") && crate::local::is_music(std::path::Path::new(id)),
         Service::Apple => crate::apple::valid_id(id),
+        // Playlists are for songs.
+        Service::Podcast => false,
     }
 }
 

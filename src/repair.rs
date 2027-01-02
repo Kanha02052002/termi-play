@@ -503,7 +503,7 @@ fn copies_from(t: &Track, heard: Option<Service>, about: &dyn Fn(&str) -> Result
     let w = Wanted { title: t.title.to_string(), artist: t.artist.to_string(), secs: t.secs, track: None };
     let own = match t.service {
         Service::Local => Kind::File,
-        Service::Spotify | Service::Apple => Kind::Official,
+        Service::Spotify | Service::Apple | Service::Podcast => Kind::Official,
         Service::YouTube => {
             let r = about(&t.id);
             let word = r.as_ref().ok().and_then(|v| v["videoDetails"]["musicVideoType"].as_str()).unwrap_or("").to_string();

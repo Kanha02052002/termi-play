@@ -386,6 +386,7 @@ fn refusal(s: Service) -> Option<&'static str> {
         Service::Spotify => Some("Spotify's songs can't be saved. Save the YouTube version instead."),
         Service::Local => Some("This song is already on your PC."),
         Service::Apple => Some("Apple Music's songs can't be saved. Save the YouTube version instead."),
+        Service::Podcast => Some("Episodes can't be saved on this PC yet."),
     }
 }
 

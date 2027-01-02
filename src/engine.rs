@@ -185,6 +185,10 @@ fn on_spotify(t: &Track, search: impl FnOnce(&str) -> Result<Vec<Track>, String>
 
 fn open(t: &Track, file: Option<PathBuf>, stop: &Arc<AtomicBool>, twins: &Twins) -> Opened {
     let marks = crate::mood::mark::all();
+    if t.service == Service::Podcast {
+        let Some(_here) = marks.hears(t, crate::podcast::STAMP) else { return Err(("This episode's sound can't be read.".into(), true)) };
+        return crate::podcast::open(t, stop).map(Box::new);
+    }
     if t.service == Service::Local {
         let Some(_here) = marks.plays(t, Path::new(&*t.id)) else { return Err(("This song's audio can't be read.".into(), true)) };
         return Song::open_file(Path::new(&*t.id)).map(Box::new).map_err(|e| (e, true));
@@ -472,7 +476,8 @@ impl Engine {
         match r {
             Ok(song) => {
                 let mut j = j;
-                if j.track.secs == 0 {
+                // The feed of a podcast only says how long an episode should be.
+                if j.track.secs == 0 || (j.track.service == Service::Podcast && song.secs > 0) {
                     j.track.secs = song.secs;
                 }
                 self.ready = Some((j.track.clone(), song, j.stop));
@@ -599,8 +604,11 @@ impl Engine {
         self.copy = copy;
         self.turn = self.change(at);
         self.sound = other;
-        self.out.energy().begin(self.turn, &t, at, other);
-        self.out.moods().begin(self.turn, &t, at, other);
+        // Nobody mixes episodes or chooses them by their mood.
+        if t.service != Service::Podcast {
+            self.out.energy().begin(self.turn, &t, at, other);
+            self.out.moods().begin(self.turn, &t, at, other);
+        }
         // A song on this PC can be read to its end now. From the web nothing is fetched for this.
         if let Some(f) = crate::mood::file_of(&t, &self.files) {
             self.out.energy().read(&t, f, self.out.moods().want(&t, other));
@@ -825,8 +833,10 @@ impl Engine {
             return;
         };
         self.turn = self.out.jump(at);
-        self.out.moods().jump(self.turn, at);
-        self.out.energy().jump(self.turn, at);
+        if t.service != Service::Podcast {
+            self.out.moods().jump(self.turn, at);
+            self.out.energy().jump(self.turn, at);
+        }
         self.told = false;
         match p {
             Player::YouTube(tx, _) => {

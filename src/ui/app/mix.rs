@@ -54,6 +54,9 @@ impl App {
             return None;
         }
         let next = self.next_up()?.track;
+        if [now, &next].iter().any(|t| t.service == Service::Podcast) {
+            return None;
+        }
         // Spotify has only one player.
         let own = |t: &Track| t.service == Service::Spotify;
         (next.secs >= crate::mix::SHORTEST && next != *now && !(own(now) && own(&next))).then_some(next)

@@ -375,7 +375,7 @@ impl App {
     pub fn tint_song(&mut self, t: &Track) {
         if self.ambient.song.as_ref() != Some(&t.id) {
             self.ambient.song = None;
-            self.ambient.wait = Some(self.t + if t.cover.is_none() && t.service != Service::Local { 0.0 } else { LATE });
+            self.ambient.wait = Some(self.t + if t.cover.is_none() && !matches!(t.service, Service::Local | Service::Podcast) { 0.0 } else { LATE });
         }
     }
 

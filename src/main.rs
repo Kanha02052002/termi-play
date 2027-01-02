@@ -21,6 +21,7 @@ mod model;
 mod mood;
 mod net;
 mod playlist;
+mod podcast;
 mod practice;
 mod queue;
 mod remote;
@@ -225,6 +226,7 @@ fn run() -> Result<(), String> {
     app.music = store::load("music.json");
     app.linked = [Service::Spotify, Service::YouTube].map(link::linked);
     (app.apple.can, app.apple.kept) = (apple::ready(), apple::has_login());
+    app.pods.book = podcast::load();
     app.restore(store::load::<Session>("session.json"));
     let mut rounds = focus::Keeper::new(store::data_dir());
     if let Some(r) = rounds.last(seconds()) {
@@ -299,6 +301,9 @@ fn run() -> Result<(), String> {
     main.forever(rx);
     mood::mark::all().close();
     main.save_session(true);
+    if let Some(b) = main.app.pod_last() {
+        let _ = podcast::keep(b);
+    }
     main.engine.out.energy().save();
     mood::all().save();
     Ok(())
@@ -1005,6 +1010,12 @@ impl Main {
                             let _ = tx.send(Msg::Cover(t, b));
                         }
                     });
+                } else if t.service == Service::Podcast && (self.pics || self.app.wants_tones()) {
+                    self.aside(move |tx| {
+                        if let Some(b) = podcast::cover(&t).and_then(|b| ui::pic::read(&b)) {
+                            let _ = tx.send(Msg::Cover(t, b));
+                        }
+                    });
                 } else if let Some(url) = t.cover.clone().or_else(|| self.engine.cover_of(&t)).filter(|_| self.pics || self.app.wants_tones()) {
                     self.aside(move |tx| {
                         if let Some(b) = net::bytes(&url, 600_000).ok().and_then(|b| ui::pic::read(&b)) {
@@ -1015,7 +1026,7 @@ impl Main {
             }
             Cmd::SignIn(Service::YouTube, l) => self.youtube_in(l),
             Cmd::SignIn(Service::Spotify, _) => self.spotify_in(),
-            Cmd::SignIn(Service::Local, _) | Cmd::SignOut(Service::Local) => {}
+            Cmd::SignIn(Service::Local | Service::Podcast, _) | Cmd::SignOut(Service::Local | Service::Podcast) => {}
             Cmd::SignIn(Service::Apple, _) => self.apple_in(),
             Cmd::SignOut(Service::Apple) => {
                 self.apple_try.store(true, Relaxed);
@@ -1170,6 +1181,7 @@ impl Main {
                 self.aside(move |tx| {
                     let here = |t: &Track| match t.service {
                         Service::Local => std::path::Path::new(&*t.id).is_file(),
+                        Service::Podcast => false,
                         s => saved.get(&(s, t.id.clone())).is_some_and(|p| p.is_file()),
                     };
                     let a = mood::words::answer(&line, &songs, mood::of, here, win::online(), seed);
@@ -1177,6 +1189,7 @@ impl Main {
                 });
             }
             Cmd::Learn => self.learn(),
+            Cmd::Pod(o) => self.aside(move |tx| podcast::work(o, |n| _ = tx.send(Msg::App(Event::Pod(n))))),
         }
     }
 
@@ -1729,7 +1742,7 @@ impl Work {
                 self.tell(format!("{doing} songs: {} of {n}", i + 1));
                 match (t.service, &self.session) {
                     (Service::YouTube, _) => youtube::one(&t.id),
-                    (Service::Local, _) => Err(String::new()),
+                    (Service::Local | Service::Podcast, _) => Err(String::new()),
                     (_, Some(s)) => spotify::one(s, &t.id),
                     _ => return Err("Sign in to Spotify first. Press i.".into()),
                 }

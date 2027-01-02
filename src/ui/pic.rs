@@ -157,6 +157,16 @@ fn logo(p: Pic, x: f32, y: f32) -> Option<Rgb> {
                 Some([255, 0, 0])
             }
         }
+        // A microphone.
+        Pic::Logo(Service::Podcast) => {
+            if !inside(x, y, 0.02, 0.02, 0.98, 0.98, 0.22) {
+                return None;
+            }
+            let head = ((x - 0.5) / 0.12).hypot((y - y.clamp(0.29, 0.47)) / 0.12) < 1.0;
+            let bow = ((x - 0.5).hypot(y - 0.45) - 0.22).abs() < 0.035 && y > 0.45;
+            let foot = ((x - 0.5).abs() < 0.035 && y > 0.66 && y < 0.82) || ((y - 0.8).abs() < 0.035 && (x - 0.5).abs() < 0.14);
+            Some(if head || bow || foot { [255; 3] } else { [150, 70, 210] })
+        }
         _ => {
             if !inside(x, y, 0.02, 0.02, 0.98, 0.98, 0.22) {
                 return None;

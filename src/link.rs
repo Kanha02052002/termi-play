@@ -55,7 +55,7 @@ pub fn check(s: Service, id: &str) -> Result<(), String> {
         Service::Spotify if id.len() == 32 && id.bytes().all(|b| b.is_ascii_alphanumeric()) => Ok(()),
         Service::Spotify => Err("A Spotify Client ID is 32 letters and digits. Copy it again from the app's page.".into()),
         Service::YouTube if id.starts_with("GOCSPX-") => Err("This is the client secret. The Client ID ends in .apps.googleusercontent.com.".into()),
-        Service::YouTube | Service::Local | Service::Apple => {
+        Service::YouTube | Service::Local | Service::Apple | Service::Podcast => {
             let name = id.strip_suffix(".apps.googleusercontent.com").unwrap_or("");
             let ok = id.len() <= 200 && name.starts_with(|c: char| c.is_ascii_digit()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
             if ok { Ok(()) } else { Err("A Google Client ID starts with digits and ends in .apps.googleusercontent.com. Copy it again.".into()) }
@@ -73,7 +73,7 @@ pub fn steps(s: Service) -> &'static [&'static str] {
             "Tick \"Web API\", then save.",
             "Copy the Client ID and paste it here. The client secret isn't needed.",
         ],
-        Service::YouTube | Service::Local | Service::Apple => &[
+        Service::YouTube | Service::Local | Service::Apple | Service::Podcast => &[
             "Open console.cloud.google.com and create a project.",
             "Find \"YouTube Data API v3\" there and enable it.",
             "Open \"Google Auth platform\" and set it up with the audience \"External\".",
@@ -89,7 +89,7 @@ pub fn steps(s: Service) -> &'static [&'static str] {
 pub fn page(s: Service) -> &'static str {
     match s {
         Service::Spotify => "https://developer.spotify.com/dashboard",
-        Service::YouTube | Service::Local | Service::Apple => "https://console.cloud.google.com/",
+        Service::YouTube | Service::Local | Service::Apple | Service::Podcast => "https://console.cloud.google.com/",
     }
 }
 
@@ -176,7 +176,7 @@ impl Place {
     fn real(service: Service) -> Place {
         let (sign_in, token, api, name, port) = match service {
             Service::Spotify => ("https://accounts.spotify.com/authorize", "https://accounts.spotify.com/api/token", "https://api.spotify.com/v1", "link-spotify", PORT),
-            Service::YouTube | Service::Local | Service::Apple => ("https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", "https://youtube.googleapis.com/youtube/v3", "link-youtube", 0),
+            Service::YouTube | Service::Local | Service::Apple | Service::Podcast => ("https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", "https://youtube.googleapis.com/youtube/v3", "link-youtube", 0),
         };
         Place { service, sign_in: sign_in.into(), token: token.into(), api: api.into(), name: name.into(), port, open: Arc::new(win::open_page) }
     }
@@ -224,7 +224,7 @@ impl Place {
         let (proof, state) = (random()?, random()?);
         let (scope, more) = match self.service {
             Service::Spotify => ("playlist-modify-private", ""),
-            Service::YouTube | Service::Local | Service::Apple => ("https://www.googleapis.com/auth/youtube.force-ssl", "&access_type=offline&prompt=consent"),
+            Service::YouTube | Service::Local | Service::Apple | Service::Podcast => ("https://www.googleapis.com/auth/youtube.force-ssl", "&access_type=offline&prompt=consent"),
         };
         let challenge = base64(&Sha256::digest(&proof));
         let ask = form(&[("client_id", &id), ("response_type", "code"), ("redirect_uri", &back), ("code_challenge_method", "S256"), ("code_challenge", &challenge), ("state", &state), ("scope", scope)]);
@@ -420,7 +420,7 @@ impl Place {
         const MAYBE: &str = "An empty playlist may be left in your account.";
         let (path, body) = match self.service {
             Service::Spotify => ("/me/playlists", json!({"name": title, "public": false, "description": ABOUT})),
-            Service::YouTube | Service::Local | Service::Apple => ("/playlists?part=snippet,status", json!({"snippet": {"title": title, "description": ABOUT}, "status": {"privacyStatus": "private"}})),
+            Service::YouTube | Service::Local | Service::Apple | Service::Podcast => ("/playlists?part=snippet,status", json!({"snippet": {"title": title, "description": ABOUT}, "status": {"privacyStatus": "private"}})),
         };
         let mut access = None;
         let list = match self.call(&mut access, path, &body, false, stop) {
@@ -432,7 +432,7 @@ impl Place {
         };
         let (path, address, batch) = match self.service {
             Service::Spotify => (format!("/playlists/{list}/items"), format!("https://open.spotify.com/playlist/{list}"), 100),
-            Service::YouTube | Service::Local | Service::Apple => ("/playlistItems?part=snippet".into(), format!("https://www.youtube.com/playlist?list={list}"), 1),
+            Service::YouTube | Service::Local | Service::Apple | Service::Podcast => ("/playlistItems?part=snippet".into(), format!("https://www.youtube.com/playlist?list={list}"), 1),
         };
         let mut o = Saved { added: 0, failed: ids.len() - good.len(), address };
         let (mut refused, mut barred, mut reason) = (0, 0, None);
@@ -444,7 +444,7 @@ impl Place {
         while let Some(part) = todo.pop() {
             let body = match self.service {
                 Service::Spotify => json!({"uris": part}),
-                Service::YouTube | Service::Local | Service::Apple => json!({"snippet": {"playlistId": list, "resourceId": {"kind": "youtube#video", "videoId": part[0]}}}),
+                Service::YouTube | Service::Local | Service::Apple | Service::Podcast => json!({"snippet": {"playlistId": list, "resourceId": {"kind": "youtube#video", "videoId": part[0]}}}),
             };
             match self.call(&mut access, &path, &body, true, stop) {
                 Ok(_) => {
@@ -487,7 +487,7 @@ impl Place {
                 let i = id.strip_prefix("spotify:track:").unwrap_or(id);
                 (i.len() == 22 && i.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| format!("spotify:track:{i}"))
             }
-            Service::YouTube | Service::Local | Service::Apple => (id.len() == 11 && plain_id(id)).then(|| id.into()),
+            Service::YouTube | Service::Local | Service::Apple | Service::Podcast => (id.len() == 11 && plain_id(id)).then(|| id.into()),
         }
     }
 }

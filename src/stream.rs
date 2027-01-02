@@ -287,6 +287,9 @@ fn front(head: &[u8], place: u64) -> Option<Vec<u8>> {
 type Reader = (Box<dyn FormatReader>, u32);
 
 fn reader(s: Box<dyn MediaSource>, kind: &str) -> Result<Reader, String> {
+    if kind.starts_with("podcast-") {
+        return with_track(crate::podcast::reader(s, kind).ok_or("This episode's sound can't be read.")?);
+    }
     let mut hint = Hint::new();
     hint.with_extension(kind);
     let mss = MediaSourceStream::new(s, MediaSourceStreamOptions { buffer_len: 64 * 1024 });
@@ -306,7 +309,13 @@ fn jump((format, track): &mut Reader, secs: f64) -> Result<(), String> {
     Ok(())
 }
 
-type Source = Box<dyn Fn() -> Option<Box<dyn MediaSource>> + Send>;
+/// In a long episode on the web: near the place at once, instead of through everything before it. A server or a file that doesn't allow that is walked through.
+fn leap(r: &mut Reader, secs: f64) -> Result<(), String> {
+    let time = Time::try_from_secs_f64(secs).ok_or("That place doesn't exist.")?;
+    if r.0.seek(SeekMode::Coarse, SeekTo::Time { time, track_id: Some(r.1) }).is_ok() { Ok(()) } else { jump(r, secs) }
+}
+
+pub(crate) type Source = Box<dyn Fn() -> Option<Box<dyn MediaSource>> + Send>;
 
 /// A song that is open and ready to give sound.
 pub struct Song {
@@ -336,6 +345,8 @@ pub struct Song {
     pub stamp: u64,
     /// The YouTube song that plays in place of another service's.
     pub copy: Option<String>,
+    /// An episode of a podcast, in which jumps go near the place at once.
+    far: bool,
 }
 
 impl Song {
@@ -372,6 +383,14 @@ impl Song {
         Ok(s)
     }
 
+    /// An episode of a podcast. `again` opens it from its start, without asking for what is there already.
+    pub(crate) fn open_with(again: Source, kind: &str) -> Result<Song, String> {
+        let mut s = Song::from_source(again().ok_or("No connection.")?, kind)?;
+        s.secs = crate::podcast::secs(&*s.reader.0);
+        (s.again, s.far) = (Some((again, kind.into())), true);
+        Ok(s)
+    }
+
     fn from_source(s: Box<dyn MediaSource>, kind: &str) -> Result<Song, String> {
         Song::from_reader(reader(s, kind)?)
     }
@@ -379,7 +398,7 @@ impl Song {
     fn from_reader(reader: Reader) -> Result<Song, String> {
         let params = reader.0.default_track(TrackType::Audio).and_then(|t| t.codec_params.as_ref()?.audio()).ok_or("This song has no audio.")?;
         let decoder = symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default()).map_err(|_| "This song's audio can't be read.")?;
-        Ok(Song { reader, decoder, fit: None, enter: None, again: None, raw: Vec::new(), out: Vec::new(), secs: 0, stamp: 0, copy: None, web: None, top: Arc::default(), begins: 0.0, heard: 0.0, ended: false, renew: RENEW })
+        Ok(Song { reader, decoder, fit: None, enter: None, again: None, raw: Vec::new(), out: Vec::new(), secs: 0, stamp: 0, copy: None, web: None, top: Arc::default(), begins: 0.0, heard: 0.0, ended: false, renew: RENEW, far: false })
     }
 
     /// The next bit of sound in `out`. False at the end of the song.
@@ -471,7 +490,8 @@ impl Song {
                 let s = open().and_then(|s| Song::from_source(s, kind).ok()).ok_or("Couldn't jump there.")?;
                 (self.reader, self.decoder) = (s.reader, s.decoder);
             }
-            jump(&mut self.reader, (from - self.begins).max(0.0))?;
+            let to = (from - self.begins).max(0.0);
+            if self.far { leap(&mut self.reader, to)? } else { jump(&mut self.reader, to)? }
         }
         self.ended = false;
         self.decoder.reset();

@@ -229,6 +229,27 @@ fn protect(data: &[u8], lock: bool) -> Option<Vec<u8>> {
     }
 }
 
+/// Whether Windows knows that this connection costs by the amount, or is used up. It is asked on this PC; nothing is sent.
+#[cfg(windows)]
+pub fn metered() -> bool {
+    use windows::Win32::Networking::NetworkListManager::{INetworkCostManager, NetworkListManager};
+    use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+    // Fixed, variable, over the limit, roaming.
+    const COSTS: u32 = 0x2 | 0x4 | 0x10000 | 0x40000;
+    let mut cost = 0;
+    // SAFETY: this thread's own use of COM, given back at the end.
+    unsafe {
+        let mine = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        if let Ok(m) = CoCreateInstance::<_, INetworkCostManager>(&NetworkListManager, None, CLSCTX_ALL) {
+            let _ = m.GetCost(&mut cost, std::ptr::null());
+        }
+        if mine {
+            CoUninitialize();
+        }
+    }
+    cost & COSTS != 0
+}
+
 pub fn lock(data: &[u8]) -> Option<Vec<u8>> {
     protect(data, true)
 }

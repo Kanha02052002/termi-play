@@ -476,7 +476,7 @@ pub fn other(t: &Track, stamp: u64) -> u64 {
     match t.service {
         Service::Local => stamp,
         Service::Spotify | Service::Apple => 1,
-        Service::YouTube => 0,
+        Service::YouTube | Service::Podcast => 0,
     }
 }
 

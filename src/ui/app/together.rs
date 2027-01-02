@@ -707,6 +707,7 @@ impl App {
         if !mine.is_empty() {
             let songs: Vec<Song> = mine.iter().filter_map(Song::of).take(NEXT).collect();
             self.say(match &songs[..] {
+                [] if mine.iter().all(|t| t.service == Service::Podcast) => "Episodes aren't shared in a room.".into(),
                 [s] => format!("Sent to the room: {}.", cut(&s.title, 50)),
                 v => format!("Sent to the room: {}.{}", count(v.len(), "song"), if mine.len() > v.len() { format!(" {} more were left out.", mine.len() - v.len()) } else { String::new() }),
             });
