@@ -172,9 +172,7 @@ Everybody plays from their own accounts. A song that somebody can't play is look
 
 </details>
 
-## Coming in the next version
-
-These are in the source here, but not yet in the released version that the install line gets. To have them now, [build it yourself](#build).
+## New in version 0.3.0
 
 **Even loudness:** quiet and loud songs sound equally loud. TermiPlay measures each song while it plays, so a new one gets there slowly the first time, and is right from the start after that. Songs that Spotify itself plays are evened out by Spotify's own player. Turn it off in Settings or in the equalizer (`E`).
 
@@ -200,6 +198,36 @@ These are in the source here, but not yet in the released version that the insta
 - **Connect and disconnect:** the page under `U` lists the Bluetooth headphones and speakers that are paired with this PC. Press `enter` on one. TermiPlay asks Windows' own Bluetooth sound driver, and tells you if nothing came of it. New ones are paired in Windows' settings.
 
 None of these six has been tried with real earphones yet.
+
+<details>
+<summary><b>Which earphones work, and how well</b></summary>
+
+What works depends on the model. A switch only shows once your earphones have reported it. **Nothing here was tried by us with real ones.** It was built from what other people measured and published; [the credits](src/buds/CREDITS.md) name them and say which models they tried. If something is wrong with yours, please open an issue.
+
+| Brand | Battery | Noise control |
+| --- | --- | --- |
+| Nothing, CMF | left, right, case | most models |
+| OnePlus, OPPO, realme | left, right, case | many models; some only switch while you wear them |
+| Samsung Galaxy Buds | left, right, case | most models; the first Buds and Buds+ have ambient sound only, Buds Live none here |
+| Sony | left, right, case, or one | WH-1000XM2 to XM5, WF-1000XM5, WF-C700N, WH-CH720N, WH-ULT900N, WH-XB900N. WF-1000XM4: battery and equalizer only |
+| Apple AirPods, Beats | left, right, case, or one; in steps of 10% | AirPods only, and only with PodPC installed |
+| Bose | left, right, case, or one | QC35, 700, QuietComfort and QC Ultra. Not the QuietComfort Earbuds of 2024 |
+| Sennheiser | left, right, case, or one | MOMENTUM, ACCENTUM, HDB 630 |
+| Soundcore | 46 models | 21 of them |
+| JBL | 48 models, if Windows has paired their Bluetooth LE side too | 32 of them |
+| Huawei | 24 models | 15 of them |
+| Honor | 7 models | Earbuds 3 Pro |
+| boAt | 37 models | many of them |
+| Boult, GOBOULT | models with a Bluetrum chip | yes |
+| QCY | about 130 models | where the numbers are known |
+| SoundPEATS, EarFun, Technics, Baseus, Google Pixel Buds | yes | most models |
+| Xiaomi, Redmi | Redmi Buds 6 Lite | Redmi Buds 6 Lite |
+| Others with Google Fast Pair | left, right, case | no |
+| All other Bluetooth headphones | the one number Windows knows, if any | no |
+
+Not possible so far: Noise, Jabra, Skullcandy, 1MORE, Edifier, Moondrop, TOZO, Motorola and the other Xiaomi and Redmi models, beyond the last two lines of the table. Too little is known openly about them, or it may not be used.
+
+</details>
 
 ## From any other terminal
 
@@ -309,7 +337,7 @@ The play, pause and skip keys on your keyboard work too, also when TermiPlay is 
 - Listening together with two real PCs in a room, and the Bluetooth link.
 - The signed-in pages of All of YouTube with a real account.
 - Signing in to Apple Music. It is prepared, but hidden.
-- From the next version: sending plays to ListenBrainz and Last.fm with real accounts, and saving songs for offline while Spotify itself plays.
+- Not yet tried: earphones of any brand with real ones, sending plays to ListenBrainz and Last.fm with real accounts, and saving songs for offline while Spotify itself plays.
 
 **Good to know:**
 
