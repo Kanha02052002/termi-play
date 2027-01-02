@@ -2,11 +2,15 @@
 //! An episode is a `Track` whose id says which feed it is from and which episode it is there. Its address is never in it, nor in any file as it is: private feeds have a secret in theirs.
 mod feed;
 mod guard;
+mod mp3;
 mod sound;
+mod vet;
 
 pub use feed::{Episode, Feed};
+pub use mp3::sort;
 pub use sound::{reader, secs};
 use crate::model::{Service, Track};
+use crate::mood::mark::Marks;
 use crate::store;
 use crate::stream::Song;
 use crate::together::clean;
@@ -15,6 +19,7 @@ use guard::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -77,6 +82,8 @@ pub struct Cast {
     cover: Option<String>,
     etag: String,
     changed: String,
+    /// Where its server says it is for good now. Empty when it never moved.
+    moved: String,
     /// When it was looked at.
     pub at: u64,
     pub feed: Feed,
@@ -165,24 +172,37 @@ fn fetch(client: &Client, url: &str, cover: Option<String>) -> Result<Cast, Stri
             head.push(("if-modified-since", &o.changed));
         }
     }
-    let r = client.get(&url, &head)?;
+    // Should it no longer be at its new place, the first one still counts.
+    let new = old.as_ref().map(|o| o.moved.clone()).filter(|m| !m.is_empty());
+    let there = new.as_ref().and_then(|m| client.get(m, &head).ok()).filter(|r| matches!(r.status, 200 | 304));
+    let (r, new) = match there {
+        Some(r) => (r, new),
+        None => (client.get(&url, &head)?, None),
+    };
+    // Whoever can change what comes without encryption could otherwise take a podcast over for good.
+    let moved = r.moved.clone().filter(|m| m.starts_with("https:") || url.starts_with("http:")).or(new).unwrap_or_default();
     let mut c = match (r.status, old) {
         (304, Some(o)) => o,
         (200, old) => {
             let line = |n: &str| r.head(n).filter(|v| v.len() < 300).unwrap_or_default().to_string();
             let (etag, changed) = (line("etag"), line("last-modified"));
             let mut p = Packed { r: r.body, open: 0, came: client.came.clone(), over: false };
-            let mut feed = feed::read(&mut p, feed::OPEN, now() as i64)?;
+            let today = now() as i64;
+            let mut feed = feed::read(&mut p, feed::OPEN, today)?;
             feed.cut |= p.over;
+            // A day that is still to come counts as today, but only the first time.
+            let was: HashMap<&str, i64> = old.iter().flat_map(|o| &o.feed.episodes).map(|e| (e.id.as_str(), e.date)).collect();
+            feed.episodes.iter_mut().filter(|e| e.date == today).for_each(|e| e.date = was.get(e.id.as_str()).map_or(today, |d| *d));
+            feed.episodes.sort_by_key(|e| std::cmp::Reverse(e.date));
             let cover = cover.clone().or_else(|| old.and_then(|o| o.cover)).or_else(|| feed.cover.clone());
-            Cast { secret: hide(&url), key, url, cover, etag, changed, at: 0, feed }
+            Cast { secret: hide(&url), key, url, cover, etag, changed, moved: String::new(), at: 0, feed }
         }
         (401 | 403, _) => return Err("This podcast's server asks for a login. Use the podcast's private address instead.".into()),
         (404 | 410, _) => return Err("This podcast is no longer at its address.".into()),
         (s, _) => return Err(format!("The podcast's server answered {s}.")),
     };
     c.cover = cover.or(c.cover);
-    c.at = now();
+    (c.at, c.moved) = (now(), moved);
     put(&c);
     Ok(c)
 }
@@ -206,24 +226,33 @@ fn open_by(t: &Track, stop: &Arc<AtomicBool>, sounds: &dyn Fn() -> Client, feeds
     let c = cast(key).ok_or_else(gone)?;
     let find = |c: &Cast| c.feed.episodes.iter().find(|e| e.id == id).map(|e| e.url.clone());
     let url = find(&c);
-    let first = url.as_ref().map(|u| sound::open(sounds(), u, stop));
+    let first = url.as_ref().map(|u| sound::open(sounds(), u, stop, t.secs));
     match first {
         Some(r) if !matches!(r, Err((_, true))) => r,
         r => {
             // Podcasts move. The feed says where this episode is now.
             let new = if stop.load(Relaxed) { None } else { fetch(&feeds(), &c.url, None).ok() };
             match new.as_ref().and_then(find) {
-                Some(u) if Some(&u) != url.as_ref() => sound::open(sounds(), &u, stop),
+                Some(u) if Some(&u) != url.as_ref() => sound::open(sounds(), &u, stop, t.secs),
                 _ => r.unwrap_or_else(|| Err(gone())),
             }
         }
     }
 }
 
-/// The picture of the podcast.
-pub fn cover(t: &Track) -> Option<Vec<u8>> {
+/// The picture of the podcast, as `read` makes it.
+pub fn cover<T>(t: &Track, read: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
     let c = cast(show_of(t)?)?;
-    Client::new(COVER + (1 << 20), Some(Duration::from_secs(25))).get(c.cover.as_deref()?, &[]).ok()?.all(COVER).ok()
+    let url = c.cover.as_deref()?;
+    let get = || Client::new(COVER + (1 << 20), Some(Duration::from_secs(25))).get(url, &[]).ok()?.all(COVER).ok();
+    picture(crate::mood::mark::all(), &c.key, url, get, read)
+}
+
+/// A picture at which TermiPlay ended isn't fetched again at every start. Another one in its place gets a new chance.
+fn picture<T>(marks: &Marks, key: &str, url: &str, get: impl FnOnce() -> Option<Vec<u8>>, read: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+    let of = Track { service: Service::Podcast, id: format!("cover:{key}").into(), title: "".into(), artist: "".into(), secs: 0, cover: None };
+    let _here = marks.hears(&of, u64::from_str_radix(&short(url), 16).unwrap_or(0).max(1))?;
+    read(&get()?)
 }
 
 // ---- finding ----

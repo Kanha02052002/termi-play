@@ -1012,7 +1012,7 @@ impl Main {
                     });
                 } else if t.service == Service::Podcast && (self.pics || self.app.wants_tones()) {
                     self.aside(move |tx| {
-                        if let Some(b) = podcast::cover(&t).and_then(|b| ui::pic::read(&b)) {
+                        if let Some(b) = podcast::cover(&t, ui::pic::read) {
                             let _ = tx.send(Msg::Cover(t, b));
                         }
                     });

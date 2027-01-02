@@ -1065,6 +1065,7 @@ impl App {
         if let Some(t) = self.now().cloned() {
             // A song that was all but over starts again.
             self.at = if t.secs > 0 && s.at > t.secs as f64 - 5.0 { 0.0 } else { s.at.max(0.0) };
+            self.pod_restored(&t);
             if t.service == Service::YouTube || !crate::spotify::remembered() {
                 self.cmds.push(Cmd::Warm);
             }
@@ -3085,6 +3086,10 @@ impl App {
             self.work = Some(format!("Bringing in {}...", count(songs.len(), "song")));
             return self.cmds.push(Cmd::Links(songs, left));
         }
+        // Half an address leads nowhere.
+        if s.trim().chars().count() > 400 && !s.trim().contains(char::is_whitespace) && s.contains("://") {
+            return self.warn("This address is longer than 400 characters, so it can't be used here.");
+        }
         let s: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(400).collect();
         let s = s.trim();
         if s.is_empty() || self.small() {
@@ -3678,7 +3683,7 @@ impl App {
         match e {
             Event::Started(t) => {
                 let Some(p) = self.pending.take_if(|p| p.track == t) else { return };
-                let anew = self.pod_starts(&t);
+                let anew = self.pod_starts(&t, p.at);
                 self.room_song_is_back(p.pick.as_ref());
                 let replaces = p.pick.as_ref().is_some_and(|k| self.queue.replaces(k));
                 let skipped = self.held(0, |a| p.pick.map_or(0, |k| a.queue.commit(k)));
@@ -3726,6 +3731,7 @@ impl App {
                 let Some(p) = self.pending.take_if(|p| p.track == t) else {
                     // The song that is playing broke off.
                     if self.now() == Some(&t) && self.loaded {
+                        self.pod_mark();
                         self.loaded = false;
                         self.paused = true;
                         self.practice.part = None;

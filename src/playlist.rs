@@ -1196,7 +1196,7 @@ pub fn words(w: &Wanted) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const SP: &str = "spotify:track:3nqQXoyQOWXiESFLlDF1hG";
@@ -1596,6 +1596,15 @@ mod tests {
             count(-(l.size() as isize));
             unsafe { std::alloc::System.dealloc(p, l) }
         }
+    }
+    /// What this does, and the most bytes that this thread held for it.
+    pub fn peak<T>(f: impl FnOnce() -> T) -> (T, isize) {
+        let before = HELD.with(|h| {
+            h.set((h.get().0, h.get().0));
+            h.get().0
+        });
+        let r = f();
+        (r, HELD.with(|h| h.get().1) - before)
     }
     #[global_allocator]
     static COUNTING: Counting = Counting;

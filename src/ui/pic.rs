@@ -383,11 +383,26 @@ impl Shrink {
     }
 }
 
+/// Whether this JPEG has more than 1800 dots on a side, and is written row by row.
+fn large(b: &[u8]) -> bool {
+    let mut i = 2;
+    while let Some(&[0xff, kind, h, l, ..]) = b.get(i..).filter(|b| b.len() > 3) {
+        if matches!(kind, 0xc0..=0xc2) {
+            let side = |at: usize| b.get(i + at..i + at + 2).map_or(0, |n| u16::from_be_bytes([n[0], n[1]]));
+            return kind != 0xc2 && side(5).max(side(7)) > 1800;
+        }
+        i += 2 + u16::from_be_bytes([h, l]).max(2) as usize;
+    }
+    false
+}
+
 fn jpeg(b: &[u8]) -> Option<Small> {
     use zune_jpeg::JpegDecoder;
     use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
-    // The whole picture is in memory for a moment, so it can't be of any size.
-    let o = DecoderOptions::default().set_max_width(1800).set_max_height(1800).jpeg_set_out_colorspace(ColorSpace::RGB);
+    // The whole picture is in memory for a moment, so it can't be of any size. Large ones come one at a time, and only those that are written row by row: the woven kind takes three times as much.
+    static LARGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let (most, _one) = if large(b) { (3000, Some(LARGE.lock().unwrap_or_else(|e| e.into_inner()))) } else { (1800, None) };
+    let o = DecoderOptions::default().set_max_width(most).set_max_height(most).jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut d = JpegDecoder::new_with_options(ZCursor::new(b), o);
     let p = d.decode().ok()?;
     let (w, h) = d.dimensions()?;
@@ -583,5 +598,33 @@ mod tests {
         let mut s = Shrink::new(300, 200).unwrap();
         (0..200).for_each(|y| s.row(y, |_| [90; 3]));
         assert!(s.done().0.iter().all(|v| *v == 90));
+    }
+
+    /// A grey picture in colour: each block is two signs of one bit, "no change" and "nothing more".
+    fn plain(side: u16, woven: bool) -> Vec<u8> {
+        let [h, l] = side.to_be_bytes();
+        let mut b = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+        b.extend([1; 64]);
+        b.extend([0xff, if woven { 0xc2 } else { 0xc0 }, 0, 17, 8, h, l, h, l, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+        for table in [0x00, 0x10] {
+            b.extend([0xff, 0xc4, 0, 20, table, 1]);
+            b.extend([0; 16]);
+        }
+        b.extend([0xff, 0xda, 0, 12, 3, 1, 0, 2, 0, 3, 0, 0, if woven { 0 } else { 63 }, 0]);
+        let blocks = (side as usize).div_ceil(8).pow(2) * 3;
+        b.extend(vec![0; blocks * 2 / 8 + 16]);
+        b.extend([0xff, 0xd9]);
+        b
+    }
+
+    /// Covers of podcasts are often 3000 dots wide. Woven ones would take three times the memory.
+    #[test]
+    fn a_large_cover_is_made_small_within_bounds() {
+        for (side, woven, fine) in [(1000, false, true), (1000, true, true), (3000, false, true), (3000, true, false), (3200, false, false)] {
+            let b = plain(side, woven);
+            let (r, most) = crate::playlist::tests::peak(|| read(&b));
+            assert_eq!(r.is_some(), fine, "{side} {woven}");
+            assert!(most < 36 << 20, "{side}: {} MB", most >> 20);
+        }
     }
 }

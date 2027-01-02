@@ -239,6 +239,11 @@ fn decode(mut song: Box<Song>, feed: Feed, mut turn: u64, mut at: f64, rx: Recei
     }
 }
 
+/// What the log calls it.
+fn named(t: &Track) -> &'static str {
+    if t.service == Service::Podcast { "episode" } else { "youtube song" }
+}
+
 /// Opens and decodes a song on threads of their own, as the engine does, into speakers that aren't there.
 #[cfg(test)]
 pub fn play_aside(t: &Track) {
@@ -492,7 +497,7 @@ impl Engine {
             Err((e, gone)) => {
                 // Spotify was left while it was asked.
                 let e = if e.is_empty() { "The Spotify connection was lost.".to_string() } else { e };
-                store::log(&format!("youtube song failed: {e}"));
+                store::log(&format!("{} failed: {e}", named(&j.track)));
                 if wanted {
                     self.wanted = None;
                     self.fade = 0.0;
@@ -1009,6 +1014,12 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_knows_an_episode_from_a_song() {
+        let t = |service| Track { service, id: "x".into(), title: "".into(), artist: "".into(), secs: 0, cover: None };
+        assert_eq!((named(&t(Service::Podcast)), named(&t(Service::YouTube))), ("episode", "youtube song"));
+    }
     use crate::audio::RATE;
 
     /// Needs the network: cargo test -- --ignored

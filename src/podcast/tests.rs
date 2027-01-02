@@ -24,6 +24,12 @@ fn get(s: &Server, path: &str) -> Result<Cast, String> {
     fetch(&s.client(30 << 20, Some(PATIENCE)), &format!("http://{}{path}", name()), None)
 }
 
+/// One test cleans up where the others keep their feeds.
+fn turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Each test has feeds of its own.
 fn name() -> String {
     format!("{}-{}.test", short(&format!("{:?}", std::thread::current().id())), std::process::id())
@@ -38,6 +44,7 @@ fn packed(b: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_feed_is_kept_and_only_fetched_when_it_changed() {
+    let _turn = turn();
     let s = server(|a| {
         if a.line("if-none-match").as_deref() == Some("\"one\"") {
             return answer("304 Not Modified", "", b"");
@@ -240,6 +247,7 @@ fn what_is_kept_is_read_again() {
 
 #[test]
 fn feeds_that_nobody_needs_are_deleted() {
+    let _turn = turn();
     let made: Vec<Cast> = (0..LOOSE + 5).map(|n| a_cast(&format!("sweep{n}"), "S", 1)).collect();
     made.iter().for_each(|c| put(c).unwrap());
     let all = || made.iter().filter(|c| file(&c.key).unwrap().exists()).count();
@@ -248,4 +256,70 @@ fn feeds_that_nobody_needs_are_deleted() {
     sweep(&[made[0].key.clone()]);
     assert!(all() <= LOOSE + 1 && file(&made[0].key).unwrap().exists());
     made.iter().for_each(|c| _ = std::fs::remove_file(file(&c.key).unwrap()));
+}
+
+// ---- found in review ----
+
+#[test]
+fn a_podcast_that_moved_for_good_is_asked_for_at_its_new_place() {
+    let _turn = turn();
+    let gone = Arc::new(AtomicBool::new(false));
+    let g = gone.clone();
+    let s = server(move |a| match a.path.as_str() {
+        "/old" if g.load(Relaxed) => answer("200 OK", "", feed_of(&item(2, "https://a.test/2.mp3")).as_bytes()),
+        "/old" => answer("301 Moved", "Location: /new\r\n", b""),
+        "/away" => answer("302 Found", "Location: /new\r\n", b""),
+        "/mixed" => answer("308 Moved", "Location: /away\r\n", b""),
+        "/home" => answer("301 Moved", "Location: http://home.test/rss\r\n", b""),
+        "/new" if g.load(Relaxed) => answer("404 Not Found", "", b""),
+        _ => answer("200 OK", "", feed_of(&item(1, "https://a.test/1.mp3")).as_bytes()),
+    });
+    // What is asked for at the first time and at the second. Only what moved for good is remembered.
+    let mut keys = Vec::new();
+    for (path, first, then) in [("/old", vec!["/old", "/new"], vec!["/new"]), ("/away", vec!["/away", "/new"], vec!["/away", "/new"]), ("/mixed", vec!["/mixed", "/away", "/new"], vec!["/away", "/new"])] {
+        for want in [first, then] {
+            s.asked.lock().unwrap().clear();
+            keys.push(get(&s, path).unwrap().key);
+            assert_eq!(s.paths(), want);
+        }
+    }
+    assert_eq!(keys[0], keys[1], "it stays the same podcast");
+    // Its new place is gone: the first one is asked again, and from then on.
+    gone.store(true, Relaxed);
+    for want in [vec!["/new", "/old"], vec!["/old"]] {
+        s.asked.lock().unwrap().clear();
+        assert_eq!(get(&s, "/old").unwrap().feed.episodes[0].title, "Episode 2");
+        assert_eq!(s.paths(), want);
+    }
+    assert!(get(&s, "/home").is_err());
+    keys.iter().for_each(|k| drop(std::fs::remove_file(file(k).unwrap())));
+}
+
+#[test]
+fn an_episode_from_the_future_is_new_only_once() {
+    let _turn = turn();
+    let s = server(|_| answer("200 OK", "", feed_of("<item><guid>f</guid><title>F</title><pubDate>01 Jan 2999 00:00:00 GMT</pubDate><enclosure url='https://a.test/1.mp3' type='audio/mpeg'/></item>").as_bytes()));
+    let c = get(&s, "/future").unwrap();
+    let mut b = Book::default();
+    b.follow(&c).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    let c = get(&s, "/future").unwrap();
+    b.looked(&c.key, &c.feed, c.at, false);
+    assert_eq!(b.followed()[0].new, 0);
+    let _ = std::fs::remove_file(file(&c.key).unwrap());
+}
+
+#[test]
+fn a_picture_that_ended_the_program_is_not_fetched_again() {
+    let d = std::env::temp_dir().join(format!("tp-pod-cover-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let marks = |fell: bool| { let m = Marks::default(); m.open(&d); (m, fell) };
+    let key = short("cover");
+    let (m, _) = marks(true);
+    picture(&m, &key, "https://a.test/a.jpg", || Some(vec![1]), |_| { m.fell(); Some(()) }).unwrap();
+    let (m, _) = marks(false);
+    assert!(picture(&m, &key, "https://a.test/a.jpg", || panic!("fetched"), |_| Some(())).is_none());
+    // Another picture of the same podcast gets its chance.
+    assert!(picture(&m, &key, "https://a.test/b.jpg", || Some(vec![1]), |_| Some(())).is_some());
+    let _ = std::fs::remove_dir_all(&d);
 }

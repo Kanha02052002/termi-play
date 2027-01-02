@@ -67,6 +67,8 @@ pub struct Pods {
     failed: bool,
     kept: f64,
     marked: f64,
+    /// The place of the episode when it was noted last, or when it started. Only what this window moved is noted: another one may be further.
+    left: f64,
     sounded: bool,
     /// The user's own speed and pitch, while an episode plays at the podcast's.
     own: Option<(i32, i32)>,
@@ -438,12 +440,12 @@ impl App {
     }
 
     /// A song or an episode starts, and nothing of the one before is changed yet. True when everything about the one before is over, as when one is a song and the other an episode.
-    pub(super) fn pod_starts(&mut self, t: &Track) -> bool {
+    pub(super) fn pod_starts(&mut self, t: &Track, at: f64) -> bool {
         if !self.over {
             self.pod_mark();
         }
         let was = std::mem::replace(&mut self.pods.on, is(t));
-        self.pods.sounded = is(t);
+        (self.pods.sounded, self.pods.left) = (is(t), at);
         self.pod_pace(Some(t));
         if is(t) && !was && self.in_room() && !self.follows() {
             self.say("An episode isn't shared. The others hear you again with your next song.");
@@ -481,8 +483,11 @@ impl App {
     }
 
     /// Note where the episode is.
-    fn pod_mark(&mut self) {
+    pub(super) fn pod_mark(&mut self) {
         self.pods.marked = self.t;
+        if (self.at - self.pods.left).abs() < 1.0 {
+            return;
+        }
         let Some(t) = self.now().filter(|t| is(t)).cloned().filter(|_| self.loaded && !self.ended) else { return };
         let done = t.secs as f64 > 2.0 * END && self.at >= t.secs as f64 - END;
         let was = self.pods.book.place(&t);
@@ -490,7 +495,16 @@ impl App {
             return;
         }
         let at = self.at;
+        self.pods.left = at;
         self.pod_note(&t, at, done);
+    }
+
+    /// The program starts with this. An episode goes on where the last window stopped, which needn't be the one whose session this is.
+    pub(super) fn pod_restored(&mut self, t: &Track) {
+        if let Some(p) = self.pods.book.place(t).filter(|_| is(t)) {
+            self.at = if p.done { 0.0 } else { p.at };
+        }
+        self.pods.left = self.at;
     }
 
     fn pod_note(&mut self, t: &Track, at: f64, done: bool) {
@@ -502,8 +516,10 @@ impl App {
     /// The sound came to its end.
     pub(super) fn pod_ended(&mut self) {
         if let Some(t) = self.now().filter(|t| is(t)).cloned().filter(|_| self.loaded) {
-            let at = self.at;
-            self.pod_note(&t, at, true);
+            // Without any length it can just as well be a connection that broke. Then the place is kept.
+            let (at, done) = (self.at, t.secs > 0);
+            self.pods.left = at;
+            self.pod_note(&t, at, done);
         }
     }
 

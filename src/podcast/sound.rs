@@ -1,5 +1,7 @@
 //! The sound of an episode, read from its server like a file: in pieces where the server gives pieces, otherwise in one go from the start.
-use super::guard::{Client, Reply};
+use super::guard::{Client, Reply, SLOW};
+use super::mp3::{Mp3, agreed};
+use super::vet::Vetted;
 use crate::stream::Song;
 use std::io::{Error, ErrorKind, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -7,17 +9,24 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use symphonia::core::errors::Error as Fault;
-use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
+use symphonia::core::formats::{FormatInfo, FormatOptions, FormatReader, MediaInfo, SeekMode, SeekTo, SeekedTo, Track, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions, ReadBytes};
-use symphonia::default::formats::{AdtsReader, IsoMp4Reader, MpaReader, OggReader};
+use symphonia::core::meta::{ChapterGroup, Metadata};
+use symphonia::core::packet::Packet;
+use symphonia::default::formats::{AdtsReader, IsoMp4Reader, OggReader};
 
 /// About 16 seconds of sound.
 const PIECE: u64 = 256 * 1024;
-const RETRY: Duration = Duration::from_secs(30);
+/// For a piece and everything that is tried for it. A server without pieces has to send `LEAST` bytes in that time.
+const RETRY: Duration = Duration::from_secs(45);
+const LEAST: u64 = 64 * 1024;
+/// Bytes that are waited for at once.
+const SIP: usize = 16 * 1024;
+const BROKE: &str = "The connection broke off.";
 /// So much may be read before there is sound. An index at the end of a long episode is far smaller.
 const BEFORE: u64 = 16 << 20;
 pub const KIND: &str = "This episode's sound is of a kind that can't be played here.";
-const OTHER: &str = "The podcast's server now has another version of this episode. Press Space to try again.";
+const OTHER: &str = "The podcast's server now has another version of this episode.";
 
 /// Why there is nothing.
 #[derive(Debug)]
@@ -47,6 +56,7 @@ struct Web {
     pieces: bool,
     stop: Arc<AtomicBool>,
     step: u64,
+    wait: Duration,
     near: Mutex<Near>,
     /// Bytes read so far, while the sound hasn't begun. None afterwards.
     before: Mutex<Option<u64>>,
@@ -59,6 +69,8 @@ struct Near {
     from: u64,
     next: Option<(u64, Receiver<Result<Vec<u8>, No>>)>,
     flow: Option<(Box<dyn Read + Send>, u64)>,
+    /// How long the last bytes of it were waited for, and how many they are.
+    slow: (Duration, u64),
 }
 
 /// `bytes 0-99/1234`: where it begins and the whole length.
@@ -68,28 +80,24 @@ fn range(s: &str) -> Option<(u64, u64)> {
 }
 
 impl Web {
-    fn ask(&self, url: &str, part: Option<(u64, u64)>) -> Result<Reply, No> {
-        ask(&self.client, url, part)
-    }
-
-    fn piece(&self, url: &str, from: u64) -> Result<(Vec<u8>, String), No> {
+    fn piece(&self, url: &str, from: u64, end: Instant) -> Result<(Vec<u8>, String), No> {
         let len = self.len.unwrap_or(0);
         let to = (from + self.step - 1).min(len.saturating_sub(1));
-        let r = self.ask(url, Some((from, to)))?;
+        let r = ask(&self.client, url, Some((from, to)), &self.stop, end, true)?;
         if r.status != 206 {
             return Err(no(r.status));
         }
         if r.head("content-range").and_then(range) != Some((from, len)) {
             return Err(No::Ever(OTHER.into()));
         }
-        let (url, mut b) = (r.url, Vec::new());
-        r.body.take(to + 1 - from).read_to_end(&mut b).map_err(|_| No::Now("No connection.".into()))?;
+        let (url, mut body) = (r.url, r.body);
+        let b = sip(&mut body, to + 1 - from, &self.stop, end)?;
         if b.is_empty() { Err(No::Now("No connection.".into())) } else { Ok((b, url)) }
     }
 
     /// Goes on trying until it works, is stopped or has taken too long.
-    fn trying<T>(&self, mut f: impl FnMut() -> Result<T, No>) -> std::io::Result<T> {
-        let (end, mut wait) = (Instant::now() + RETRY, 300);
+    fn trying<T>(&self, end: Instant, mut f: impl FnMut() -> Result<T, No>) -> std::io::Result<T> {
+        let mut wait = 3;
         loop {
             if self.stop.load(Relaxed) {
                 return Err(Error::new(ErrorKind::Other, "stopped"));
@@ -100,12 +108,17 @@ impl Web {
                 Err(No::Now(e)) if Instant::now() > end => return Err(Error::new(ErrorKind::Other, e)),
                 Err(_) => {}
             }
-            std::thread::sleep(Duration::from_millis(wait));
-            wait = (wait * 2).min(4000);
+            for _ in 0..wait {
+                if !self.stop.load(Relaxed) && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            wait = (wait * 2).min(40);
         }
     }
 
     fn load(&self, n: &mut Near, from: u64) -> std::io::Result<()> {
+        let end = Instant::now() + self.wait;
         if let Some((_, rx)) = n.next.take().filter(|n| n.0 == from) {
             loop {
                 match rx.recv_timeout(Duration::from_millis(100)) {
@@ -113,16 +126,16 @@ impl Web {
                         (n.piece, n.from) = (p, from);
                         return Ok(());
                     }
-                    Err(RecvTimeoutError::Timeout) if !self.stop.load(Relaxed) => {}
+                    Err(RecvTimeoutError::Timeout) if !self.stop.load(Relaxed) && Instant::now() < end => {}
                     // Ask again below.
                     _ => break,
                 }
             }
         }
         let mut anew = false;
-        let p = self.trying(|| {
+        let p = self.trying(end, || {
             let url = if anew { self.first.clone() } else { self.last.lock().unwrap().clone() };
-            match self.piece(&url, from) {
+            match self.piece(&url, from, end) {
                 Ok((p, url)) => {
                     *self.last.lock().unwrap() = url;
                     Ok(p)
@@ -148,48 +161,62 @@ impl Web {
         let (tx, rx) = sync_channel(1);
         let w = self.clone();
         let url = self.last.lock().unwrap().clone();
-        if std::thread::Builder::new().stack_size(512 * 1024).spawn(move || drop(tx.send(w.piece(&url, from).map(|p| p.0)))).is_ok() {
+        if std::thread::Builder::new().stack_size(512 * 1024).spawn(move || drop(tx.send(w.piece(&url, from, Instant::now() + w.wait).map(|p| p.0)))).is_ok() {
             n.next = Some((from, rx));
         }
     }
 
     /// From a server without pieces: what lies before the place is read and thrown away.
     fn flow(&self, n: &mut Near, at: u64, out: &mut [u8]) -> std::io::Result<usize> {
-        self.trying(|| {
+        let end = Instant::now() + self.wait;
+        self.trying(end, || {
             if n.flow.as_ref().is_none_or(|f| f.1 > at) {
                 n.flow = None;
-                let r = self.ask(&self.first, None)?;
+                let r = ask(&self.client, &self.first, None, &self.stop, end, false)?;
                 if r.status != 200 {
                     return Err(no(r.status));
                 }
-                if length(&r) != self.len {
+                if size(&r) != self.len {
                     return Err(No::Ever(OTHER.into()));
                 }
-                n.flow = Some((r.body, 0));
+                (n.flow, n.slow) = (Some((r.body, 0)), (Duration::ZERO, 0));
             }
+            let slow = &mut n.slow;
             let Some((body, place)) = &mut n.flow else { return Ok(0) };
             let mut waste = [0; 16 * 1024];
             let got = loop {
                 let gap = at - *place;
-                if gap > 0 && self.stop.load(Relaxed) {
+                if self.stop.load(Relaxed) {
                     return Err(No::Ever("stopped".into()));
                 }
+                if slow.1 >= LEAST {
+                    *slow = (Duration::ZERO, 0);
+                }
+                if slow.0 > self.wait {
+                    return Err(No::Ever(SLOW.into()));
+                }
+                let t = Instant::now();
                 let most = (gap as usize).min(waste.len());
-                match body.read(if gap > 0 { &mut waste[..most] } else { &mut *out }) {
+                let got = body.read(if gap > 0 { &mut waste[..most] } else { &mut *out });
+                slow.0 += t.elapsed();
+                match got {
                     Ok(0) => break None,
                     Ok(k) => {
                         *place += k as u64;
+                        slow.1 += k as u64;
                         if gap == 0 {
                             break Some(k);
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    // Where the file ends isn't known, so neither is whether the next answer is the same file.
+                    Err(_) if self.len.is_none() => return Err(No::Ever(BROKE.into())),
                     Err(_) => break None,
                 }
             };
             match got {
                 Some(k) => Ok(k),
-                // Without a known length nobody can tell the end from a broken connection.
+                // The end, or a connection that broke: `Kept` tells by the length that the feed says.
                 None if self.len.is_none() => Ok(0),
                 None => {
                     n.flow = None;
@@ -200,18 +227,41 @@ impl Web {
     }
 }
 
-fn length(r: &Reply) -> Option<u64> {
+fn size(r: &Reply) -> Option<u64> {
     r.head("content-length")?.trim().parse().ok().filter(|n| *n > 0)
 }
 
-fn ask(client: &Client, url: &str, part: Option<(u64, u64)>) -> Result<Reply, No> {
+fn ask(client: &Client, url: &str, part: Option<(u64, u64)>, stop: &AtomicBool, end: Instant, whole: bool) -> Result<Reply, No> {
     // Packed, the places in the file would be others.
     let mut head = vec![("accept-encoding", "identity"), ("accept", "audio/*,*/*;q=0.5")];
     let r = part.map(|(a, b)| format!("bytes={a}-{b}"));
     if let Some(r) = &r {
         head.push(("range", r));
     }
-    client.get(url, &head).map_err(|e| if matches!(e.as_str(), super::guard::INSIDE | super::guard::ODD) { No::Ever(e) } else { No::Now(e) })
+    client.get_by(url, &head, Some(end), Some(stop), whole).map_err(|e| if matches!(e.as_str(), super::guard::INSIDE | super::guard::ODD) { No::Ever(e) } else { No::Now(e) })
+}
+
+/// So many bytes, or fewer at the end. In small steps, so that a server which sends one now and then can't hold anybody.
+fn sip(body: &mut dyn Read, most: u64, stop: &AtomicBool, end: Instant) -> Result<Vec<u8>, No> {
+    let (mut b, mut n) = (Vec::with_capacity(most.min(PIECE) as usize), 1);
+    while n > 0 && (b.len() as u64) < most {
+        if stop.load(Relaxed) {
+            return Err(No::Ever("stopped".into()));
+        }
+        let was = b.len();
+        b.resize(was + SIP.min((most - was as u64) as usize), 0);
+        let r = body.read(&mut b[was..]);
+        if Instant::now() >= end {
+            return Err(No::Now(SLOW.into()));
+        }
+        n = match r {
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => { b.truncate(was); continue }
+            Err(_) => return Err(No::Now("No connection.".into())),
+        };
+        b.truncate(was + n);
+    }
+    Ok(b)
 }
 
 /// Reads an episode like a file.
@@ -224,6 +274,9 @@ impl Read for Sound {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         let w = &self.web;
         let place = w.skip + self.at;
+        if w.stop.load(Relaxed) {
+            return Err(Error::new(ErrorKind::Other, "stopped"));
+        }
         if out.is_empty() || w.len.is_some_and(|l| place >= l) {
             return Ok(0);
         }
@@ -287,45 +340,122 @@ fn kind(b: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// A reader that tells the end of an episode from a break in the middle.
+struct Kept {
+    inner: Box<dyn FormatReader>,
+    /// Seconds, as the feed says, and as the file's own index does. 0 when it only guesses.
+    said: u32,
+    own: u32,
+    /// The length of the file is known, so its end is the end.
+    known: bool,
+    at: f64,
+}
+
+impl Kept {
+    fn early(&self, secs: u32) -> bool {
+        self.at < secs as f64 - (secs as f64 / 10.0).max(20.0)
+    }
+
+    fn broke<T>() -> Result<T, Fault> {
+        Err(Fault::IoError(Error::new(ErrorKind::Other, BROKE)))
+    }
+}
+
+impl FormatReader for Kept {
+    fn format_info(&self) -> &FormatInfo {
+        self.inner.format_info()
+    }
+    fn media_info(&self) -> &MediaInfo {
+        self.inner.media_info()
+    }
+    fn chapters(&self) -> Option<&ChapterGroup> {
+        self.inner.chapters()
+    }
+    fn metadata(&mut self) -> Metadata<'_> {
+        self.inner.metadata()
+    }
+    fn tracks(&self) -> &[Track] {
+        self.inner.tracks()
+    }
+    fn seek(&mut self, mode: SeekMode, to: SeekTo) -> Result<SeekedTo, Fault> {
+        if let SeekTo::Time { time, .. } = &to {
+            self.at = time.as_secs_f64();
+        }
+        self.inner.seek(mode, to)
+    }
+    fn next_packet(&mut self) -> Result<Option<Packet>, Fault> {
+        match self.inner.next_packet() {
+            Ok(Some(p)) => {
+                let base = self.inner.tracks().iter().find(|t| t.id == p.track_id).and_then(|t| t.time_base);
+                self.at = base.and_then(|b| b.calc_time(p.pts)).map_or(self.at, |t| t.as_secs_f64());
+                Ok(Some(p))
+            }
+            Ok(None) if !self.known && self.early(self.said) => Kept::broke(),
+            // Its index speaks of more than came.
+            Err(Fault::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => if self.early(self.own) || (!self.known && self.early(self.said)) { Kept::broke() } else { Ok(None) },
+            r => r,
+        }
+    }
+    fn into_inner<'s>(self: Box<Self>) -> MediaSourceStream<'s>
+    where
+        Self: 's,
+    {
+        self.inner.into_inner()
+    }
+}
+
+/// What the feed says about the length stands behind the kind, as `podcast-mp3 1800`.
+fn said(kind: &str) -> (&str, u32) {
+    kind.split_once(' ').map_or((kind, 0), |(k, n)| (k, n.parse().unwrap_or(0)))
+}
+
 /// The reader for a kind of `kind`. It is made directly: searching for it would also read the end of the file.
 pub fn reader(s: Box<dyn MediaSource>, kind: &str) -> Option<Box<dyn FormatReader>> {
+    let (kind, said) = said(kind);
+    let known = s.byte_len().is_some();
+    if kind == "podcast-mp3" {
+        return Some(Box::new(Kept { inner: Box::new(Mp3::open(s, said)?), said, own: 0, known, at: 0.0 }));
+    }
+    let s = if kind == "podcast-m4a" { Box::new(Vetted::new(s)) } else { s };
     let mut mss = MediaSourceStream::new(s, MediaSourceStreamOptions { buffer_len: 64 * 1024 });
     let o = FormatOptions::default();
-    Some(match kind {
+    let inner: Box<dyn FormatReader> = match kind {
         // It expects to be called after the first size.
         "podcast-m4a" => Box::new(mss.read_be_u32().map_err(Fault::from).and_then(|_| IsoMp4Reader::try_new(mss, o)).ok()?),
         "podcast-ogg" => Box::new(OggReader::try_new(mss, o).ok()?),
         "podcast-aac" => Box::new(AdtsReader::try_new(mss, o).ok()?),
-        "podcast-mp3" => Box::new(MpaReader::try_new(mss, o).ok()?),
         _ => return None,
-    })
+    };
+    let own = if kind == "podcast-aac" { 0 } else { length(&*inner) };
+    Some(Box::new(Kept { inner, said, own, known, at: 0.0 }))
 }
 
 /// Open an episode. True with an error: it is the episode's own, so the queue goes on.
-pub fn open(client: Client, url: &str, stop: &Arc<AtomicBool>) -> Result<Song, (String, bool)> {
-    open_with(client, url, stop, PIECE)
+pub fn open(client: Client, url: &str, stop: &Arc<AtomicBool>, said: u32) -> Result<Song, (String, bool)> {
+    open_with(client, url, stop, said, PIECE, RETRY)
 }
 
-fn open_with(client: Client, url: &str, stop: &Arc<AtomicBool>, step: u64) -> Result<Song, (String, bool)> {
+fn open_with(client: Client, url: &str, stop: &Arc<AtomicBool>, said: u32, step: u64, wait: Duration) -> Result<Song, (String, bool)> {
+    let end = Instant::now() + wait;
     let say = |n: No| match n { No::Ever(e) => (e, true), No::Now(e) => (e, false) };
     // The first answer tells everything: the length, whether there are pieces, and where the sound begins.
-    let mut r = ask(&client, url, Some((0, step - 1))).map_err(say)?;
+    let mut r = ask(&client, url, Some((0, step - 1)), stop, end, false).map_err(say)?;
     let part = if r.status == 206 { r.head("content-range").and_then(range) } else { None };
     if r.status == 206 && part.is_none_or(|p| p.0 != 0 || p.1 == 0) {
-        r = ask(&client, url, None).map_err(say)?;
+        r = ask(&client, url, None, stop, end, false).map_err(say)?;
     }
     if !matches!(r.status, 200 | 206) {
         return Err(say(no(r.status)));
     }
     let pieces = r.status == 206;
-    let len = if pieces { part.map(|p| p.1) } else { length(&r) };
+    let len = if pieces { part.map(|p| p.1) } else { size(&r) };
     let (last, mut near) = (r.url.clone(), Near::default());
     // Without pieces the beginning is kept too, as it is looked at more than once.
-    (&mut r.body).take(step.min(PIECE)).read_to_end(&mut near.piece).map_err(|_| ("No connection.".to_string(), false))?;
+    near.piece = sip(&mut r.body, step.min(PIECE), stop, end).map_err(say)?;
     if !pieces {
         near.flow = Some((r.body, near.piece.len() as u64));
     }
-    let mut w = Web { client, first: url.into(), last: Mutex::new(last), len, skip: 0, pieces, stop: stop.clone(), step, near: Mutex::new(near), before: Mutex::new(Some(0)) };
+    let mut w = Web { client, first: url.into(), last: Mutex::new(last), len, skip: 0, pieces, stop: stop.clone(), step, wait, near: Mutex::new(near), before: Mutex::new(Some(0)) };
     let mut first = Vec::new();
     for _ in 0..4 {
         let web = Arc::new(w);
@@ -344,7 +474,7 @@ fn open_with(client: Client, url: &str, stop: &Arc<AtomicBool>, step: u64) -> Re
     let k = kind(&first).or_else(|| loose(&first, url)).ok_or((KIND.to_string(), true))?;
     let w = Arc::new(w);
     let source = { let w = w.clone(); move || Some(Box::new(Sound { web: w.clone(), at: 0 }) as Box<dyn MediaSource>) };
-    let s = Song::open_with(Box::new(source), k).map_err(|e| (e, false))?;
+    let s = Song::open_with(Box::new(source), &format!("{k} {said}")).map_err(|e| (e, false))?;
     *w.before.lock().unwrap() = None;
     Ok(s)
 }
@@ -362,7 +492,7 @@ fn take(mut w: Arc<Web>) -> Option<Web> {
 }
 
 /// How long the tag is that begins here.
-fn tag(b: &[u8]) -> Option<u64> {
+pub(super) fn tag(b: &[u8]) -> Option<u64> {
     let [b'I', b'D', b'3', _, _, flags, a, b, c, d, ..] = b else { return None };
     let n = [a, b, c, d].iter().fold(0u64, |n, b| n << 7 | (**b & 0x7f) as u64);
     Some(n + if flags & 0x10 != 0 { 20 } else { 10 })
@@ -373,11 +503,25 @@ fn loose(b: &[u8], url: &str) -> Option<&'static str> {
     (b.first() == Some(&0) && url.split('?').next().is_some_and(|u| u.to_ascii_lowercase().ends_with(".mp3"))).then_some("podcast-mp3")
 }
 
-/// Seconds, as the file says it or as its size lets one guess.
-pub fn secs(f: &dyn FormatReader) -> u32 {
+/// Seconds, as far as they can be known. 0 when nobody says.
+pub fn secs(f: &dyn FormatReader, kind: &str) -> u32 {
+    let (kind, said) = said(kind);
+    match length(f) {
+        0 => said,
+        // This reader only guesses.
+        n if kind == "podcast-aac" => agreed(n as f64, said).round() as u32,
+        n => n,
+    }
+}
+
+fn length(f: &dyn FormatReader) -> u32 {
     let t = f.default_track(TrackType::Audio);
     t.and_then(|t| Some(t.time_base?.calc_time(symphonia::core::units::Timestamp::new(i64::try_from(t.num_frames?).ok()?))?.as_secs_f64().round() as u32)).unwrap_or(0)
 }
+
+#[cfg(test)]
+#[path = "sound_tests.rs"]
+mod more;
 
 #[cfg(test)]
 pub mod tests {
@@ -401,7 +545,7 @@ pub mod tests {
     }
 
     fn open(s: &Server, path: &str, step: u64) -> Result<Song, (String, bool)> {
-        open_with(s.client(u64::MAX, None), &format!("http://a.test{path}"), &Arc::default(), step)
+        open_with(s.client(u64::MAX, None), &format!("http://a.test{path}"), &Arc::default(), 0, step, RETRY)
     }
 
     fn all(s: &mut Song) -> Vec<f32> {
@@ -445,9 +589,11 @@ pub mod tests {
         });
         for (path, kind, b) in [("/a.mp3", "mp3", MP3), ("/moved.mp3", "mp3", MP3), ("/whole.mp3", "mp3", MP3), ("/whole.m4a", "m4a", M4A), ("/tag.mp3", "mp3", MP3), ("/a.m4a", "m4a", M4A), ("/a.ogg", "ogg", OGG)] {
             let want = file(b, kind);
+            // The filling after the last sound stays in an mp3: in a joined file nobody knows where that is.
+            let same = |o: &[f32]| if kind == "mp3" { o.starts_with(&want[..want.len() - 200]) && o.len() < want.len() + 4000 } else { o == want };
             for step in [PIECE, 5000] {
                 let mut o = open(&s, path, step).unwrap_or_else(|e| panic!("{path} {step}: {e:?}"));
-                assert!(all(&mut o) == want && !want.is_empty(), "{path} {step}");
+                assert!(same(&all(&mut o)) && !want.is_empty(), "{path} {step}");
                 // From the end back to a place in it.
                 o.seek(1.0).unwrap();
                 assert!(o.next().unwrap(), "{path} {step}");
@@ -553,14 +699,15 @@ pub mod tests {
             let fresh = a.path == format!("/file{}", n.fetch_add(1, Relaxed) / 4);
             if fresh { give(a, MP3) } else { answer("403 Forbidden", "", b"") }
         });
-        assert!(all(&mut open(&s, "/a.mp3", 4000).unwrap()) == file(MP3, "mp3"));
+        let want = file(MP3, "mp3");
+        assert!(all(&mut open(&s, "/a.mp3", 4000).unwrap()).starts_with(&want[..want.len() - 200]));
     }
 
     #[test]
     fn when_it_is_stopped_it_stops() {
         let s = server(|a| if a.range().is_some_and(|r| r.0 == 0) { give(a, MP3) } else { answer("503 Later", "", b"") });
         let stop = Arc::<AtomicBool>::default();
-        let mut o = open_with(s.client(u64::MAX, None), "http://a.test/a.mp3", &stop, 6000).unwrap();
+        let mut o = open_with(s.client(u64::MAX, None), "http://a.test/a.mp3", &stop, 0, 6000, RETRY).unwrap();
         let t = Instant::now();
         std::thread::spawn({ let stop = stop.clone(); move || { std::thread::sleep(Duration::from_millis(300)); stop.store(true, Relaxed) } });
         while o.next().is_ok_and(|m| m) {}

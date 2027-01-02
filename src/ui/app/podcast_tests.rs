@@ -382,3 +382,76 @@ fn long_titles_and_many_episodes_fit() {
     assert_eq!((day(1_709_164_800), day(1_798_869_600)), ("29 Feb 2024".into(), "2 Jan 2027".into()));
     assert_eq!((long(1.0), long(3600.0), long(3901.0)), ("1 min".into(), "1 h 0 min".into(), "1 h 6 min".into()));
 }
+
+// ---- found in review ----
+
+#[test]
+fn a_window_that_only_stands_there_keeps_its_hands_off() {
+    let mut a = app();
+    let c = open(&mut a, 1);
+    let t = c.track(&c.feed.episodes[0]);
+    play(&mut a, 0);
+    a.at = 100.0;
+    a.key(Key::Char(' '));
+    pass(&mut a, 30.0);
+    assert_eq!(a.pods.book.place(&t).unwrap().at, 100.0);
+    // Another window played on.
+    let mut b = a.pods.book.clone();
+    b.mark(&t, 500.0, false);
+    a.hear(Event::Pod(News::Kept(Ok(b.clone()))));
+    a.pod_last();
+    assert_eq!(a.pods.book.place(&t).unwrap().at, 500.0, "closing it");
+    play_song(&mut a);
+    a.hear(Event::Started(song("z")));
+    assert_eq!(a.pods.book.place(&t).unwrap().at, 500.0, "another song");
+    // Opened again, it goes on where the other one stopped, whatever the session says.
+    let mut a = app();
+    a.pods.book = b;
+    a.restore(crate::store::Session { now: Some(t.clone()), at: 100.0, ..Default::default() });
+    assert_eq!(a.at, 500.0);
+    a.pod_last();
+    assert_eq!(a.pods.book.place(&t).unwrap().at, 500.0);
+}
+
+#[test]
+fn an_end_that_nobody_can_know_keeps_the_place() {
+    let mut a = app();
+    open(&mut a, 1);
+    let mut c = a_cast("tea", "Tea", 1);
+    c.feed.episodes[0].secs = 0;
+    let t = c.track(&c.feed.episodes[0]);
+    a.hear(Event::Pod(News::Opened(a.pods.asked, Ok((Box::new(c), None)))));
+    play(&mut a, 0);
+    a.at = 400.0;
+    a.hear(Event::Ended);
+    let p = a.pods.book.place(&t).unwrap();
+    assert_eq!((p.at, p.done), (400.0, false));
+}
+
+#[test]
+fn a_break_in_the_middle_keeps_the_place() {
+    let mut a = app();
+    let c = open(&mut a, 1);
+    let t = c.track(&c.feed.episodes[0]);
+    play(&mut a, 0);
+    a.at = 400.0;
+    a.hear(Event::Failed(t.clone(), "The connection broke off.".into(), false));
+    let p = a.pods.book.place(&t).unwrap();
+    assert_eq!((p.at, p.done), (400.0, false));
+}
+
+#[test]
+fn an_address_that_is_too_long_says_so() {
+    let long = format!("https://a.test/{}", "x".repeat(500));
+    let mut a = app();
+    a.key(Key::Char('/'));
+    a.paste(&long);
+    assert!(a.msg.contains("400") && a.path.is_empty(), "{}", a.msg);
+    let mut a = app();
+    a.show_page(Page::Home);
+    a.paste(&long);
+    assert!(a.msg.contains("400") && a.text.is_empty(), "{}", a.msg);
+    // Words may be as long as they like.
+    a.paste(&"word ".repeat(200));
+    assert!(!a.text.is_empty());
+}

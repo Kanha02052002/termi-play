@@ -3,7 +3,7 @@
 use std::io::Read;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use ureq::config::Config;
 use ureq::http::Uri;
@@ -15,6 +15,7 @@ use ureq::{Agent, Error};
 /// Podcasts count their listeners on the way, so an episode's address can lead on many times.
 const HOPS: usize = 12;
 const LONGEST: usize = 4000;
+pub const SLOW: &str = "The podcast's server is too slow.";
 pub const INSIDE: &str = "This address leads into a home network or to this PC, so it isn't opened.";
 pub const ODD: &str = "This isn't an address of a podcast. It begins with https://";
 
@@ -140,6 +141,8 @@ pub struct Client {
 pub struct Reply {
     /// Where the redirects ended.
     pub url: String,
+    /// Where it is for good now, if the server said so.
+    pub moved: Option<String>,
     pub status: u16,
     head: ureq::http::HeaderMap,
     pub body: Box<dyn Read + Send>,
@@ -188,20 +191,35 @@ impl Client {
 
     /// Ask for this address and follow where it leads.
     pub fn get(&self, url: &str, more: &[(&str, &str)]) -> Result<Reply, String> {
-        let end = self.total.map(|t| Instant::now() + t);
+        self.get_by(url, more, self.total.map(|t| Instant::now() + t), None, true)
+    }
+
+    /// The same until then, and not once it is stopped. `whole`: what comes belongs to that time too.
+    pub fn get_by(&self, url: &str, more: &[(&str, &str)], end: Option<Instant>, stop: Option<&AtomicBool>, whole: bool) -> Result<Reply, String> {
         let mut at = fine(url)?;
+        let (mut moved, mut lasting) = (None, true);
         for _ in 0..HOPS {
-            let left = end.map(|e| e.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)));
+            if stop.is_some_and(|s| s.load(Relaxed)) {
+                return Err("stopped".into());
+            }
+            if end.is_some_and(|e| Instant::now() >= e) {
+                return Err(SLOW.into());
+            }
+            let left = end.filter(|_| whole).map(|e| e.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)));
             let q = more.iter().fold(self.agent.get(&at), |q, (k, v)| q.header(*k, *v));
             let r = q.config().timeout_global(left).build().call().map_err(|e| say(&e))?;
             let status = r.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 let to = r.headers().get("location").and_then(|l| l.to_str().ok()).ok_or("The server leads on to nowhere.")?;
                 at = fine(&join(&at, to))?;
+                lasting &= matches!(status, 301 | 308);
+                if lasting {
+                    moved = Some(at.clone());
+                }
                 continue;
             }
             let (head, body) = r.into_parts();
-            return Ok(Reply { url: at, status, head: head.headers, body: Box::new(body.into_reader()) });
+            return Ok(Reply { url: at, moved, status, head: head.headers, body: Box::new(body.into_reader()) });
         }
         Err("This address leads on and on.".into())
     }
