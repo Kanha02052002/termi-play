@@ -41,6 +41,13 @@ Ruling: TermiPlay never installs or downloads any of it. When the user has insta
   5. About how long the battery lasts, from its own fall, only when it is known well enough.
   6. One key goes to the next noise mode.
 
+## Widened: "all kind of models, all kind of brands everything"
+Ruling: every brand whose language is documented openly and agrees between sources or with recordings; everything else through Fast Pair (battery of each part) or Windows' own number. The README lists brands and what works, and says which were tried with real earphones (none so far). "Everything" isn't promised.
+Main source of facts: github.com/Omega-Destroyer/PairFree (GPL-3.0: facts only), `docs/devices/*.md`. Fast Pair: Google's public specification (CC BY 4.0).
+- **Task F:** `fastpair.rs`, `bose.rs`, `sennheiser.rs`
+- **Task G:** `soundcore.rs`, `jbl.rs`, `huawei.rs` (also Honor), `xiaomi.rs` (also Redmi), and `le.rs`, the connection over Bluetooth LE
+- **Task H:** `soundpeats.rs`, and in `more.rs` or `more/*.rs`: QCY, 1MORE, EarFun, Cambridge Audio, Jabra, Skullcandy, Baseus, boAt, Boult, Noise, Technics, JLab, Edifier, Moondrop, vivo, Google Pixel Buds, Motorola and others that are documented. Many share a chip maker's language (GAIA, RACE): write that once.
+
 ## Review focus
 1. Could any message sent do harm on a model it wasn't meant for?
 2. Phone connected at the same time; earphones taken away, in the case, battery empty, PC asleep.

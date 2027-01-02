@@ -4,10 +4,19 @@
 #![allow(dead_code)] // Until the connection and the page use it.
 
 pub mod apple;
+pub mod bose;
+pub mod fastpair;
+pub mod huawei;
+pub mod jbl;
+pub mod more;
 pub mod nothing;
 pub mod oppo;
 pub mod samsung;
+pub mod sennheiser;
 pub mod sony;
+pub mod soundcore;
+pub mod soundpeats;
+pub mod xiaomi;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Charge {
@@ -59,10 +68,24 @@ pub struct State {
     pub controls: Vec<Control>,
 }
 
+/// Where earphones listen that use Bluetooth LE instead of RFCOMM.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Gatt {
+    pub service: u128,
+    /// We write here.
+    pub write: u128,
+    /// They answer here.
+    pub notify: u128,
+}
+
 /// One connection's language. Made anew for each connection.
 pub trait Talk: Send {
     /// The RFCOMM service to connect to, as a UUID. More than one: tried in this order.
     fn services(&self) -> Vec<u128>;
+    /// Some: over Bluetooth LE, and `services` is not used.
+    fn gatt(&self) -> Option<Gatt> {
+        None
+    }
     /// What to send first. It only asks, and changes nothing.
     fn hello(&mut self) -> Vec<Vec<u8>>;
     /// Bytes as they came: parts of a message, several at once, or rubbish. Returns what has to be answered.
@@ -75,7 +98,9 @@ pub trait Talk: Send {
     fn ask(&mut self) -> Vec<Vec<u8>>;
 }
 
-/// The language of the earphones with this Bluetooth name and these services (UUIDs; may be empty when Windows doesn't say).
-pub fn talk(name: &str, services: &[u128]) -> Option<Box<dyn Talk>> {
-    nothing::find(name, services).or_else(|| oppo::find(name, services)).or_else(|| samsung::find(name, services)).or_else(|| sony::find(name, services))
+/// The languages these earphones may speak, by their Bluetooth name and services (UUIDs; may be empty when Windows doesn't say).
+/// The first that connects and is understood is used. Fast Pair, which many brands share, comes last: it mostly tells only the battery.
+pub fn talks(name: &str, services: &[u128]) -> Vec<Box<dyn Talk>> {
+    let all = [nothing::find, oppo::find, samsung::find, sony::find, bose::find, sennheiser::find, soundcore::find, jbl::find, huawei::find, xiaomi::find, soundpeats::find, more::find, fastpair::find];
+    all.iter().filter_map(|f| f(name, services)).collect()
 }
