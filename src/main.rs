@@ -3,6 +3,7 @@ mod apple;
 mod audio;
 mod bring;
 mod browser;
+mod buds;
 mod dsp;
 mod energy;
 mod engine;
