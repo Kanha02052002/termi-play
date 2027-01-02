@@ -3,12 +3,13 @@
 use super::{Charge, Control, State, Talk, What};
 
 pub mod gaia;
+pub mod race;
 #[cfg(test)]
 pub mod trial;
 
 /// None when they are not of this brand, or a model that is not known well enough.
 pub fn find(name: &str, services: &[u128]) -> Option<Box<dyn Talk>> {
-    let all: [fn(&str, &[u128]) -> Option<Box<dyn Talk>>; 1] = [gaia::find];
+    let all: [fn(&str, &[u128]) -> Option<Box<dyn Talk>>; 2] = [gaia::find, race::find];
     all.iter().find_map(|f| f(name, services))
 }
 
@@ -82,6 +83,10 @@ pub fn show(state: &mut State, what: What, choices: Vec<&'static str>, now: Opti
     }
 }
 
+pub fn hide(state: &mut State, what: What) {
+    state.controls.retain(|c| c.what != what);
+}
+
 /// A switch with a fixed table of words and the earphones' numbers. Only the first `sure` are always offered; the others
 /// only while the earphones say that one is on, because not every model has them.
 pub fn said(state: &mut State, what: What, table: &'static [(&'static str, u8)], sure: usize, value: u8) {
@@ -95,6 +100,13 @@ pub fn said(state: &mut State, what: What, table: &'static [(&'static str, u8)],
         at => at,
     };
     show(state, what, choices, now);
+}
+
+/// Adds something to send, once.
+pub fn once(out: &mut Vec<Vec<u8>>, message: Vec<u8>) {
+    if !out.contains(&message) {
+        out.push(message);
+    }
 }
 
 /// The earphones' number for a choice. Goes by the word, since the choices shown can be fewer than the table has.
