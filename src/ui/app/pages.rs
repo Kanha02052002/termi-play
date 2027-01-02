@@ -526,7 +526,7 @@ impl App {
             return;
         }
         // Spotify's own player can't play two songs at once.
-        let own = |t: &Track| t.service == Service::Spotify && self.spotify_in() && !self.borrowed;
+        let own = |t: &Track| matches!(t.service, Service::Spotify | Service::Apple) && self.spotify_in() && !self.borrowed;
         if own(&now) && next.as_ref().is_some_and(|p| own(&p.track)) {
             return;
         }
@@ -586,7 +586,7 @@ impl App {
             let under_way = self.items.iter().any(|i| i.track == t && busy(&i.state));
             if t.service == Service::Local || under_way || (self.set.saving.exists == Exists::Skip && self.downloads.iter().any(|d| d.0 == t && d.1.is_file())) {
                 here += 1;
-            } else if t.service == Service::Spotify {
+            } else if matches!(t.service, Service::Spotify | Service::Apple) {
                 ask.push(t);
             } else {
                 new += 1;
@@ -604,8 +604,9 @@ impl App {
                 return self.say("A playlist is still being worked on. Try again when it is done.");
             }
             self.work = Some("Finding the YouTube versions...".into());
+            let whose = if ask.iter().all(|t| t.service == Service::Apple) { "Apple Music's" } else { "Spotify's" };
             self.cmds.push(Cmd::Versions(ask, list.into()));
-            return self.say("Spotify's songs are protected. The YouTube versions are saved instead.");
+            return self.say(format!("{whose} songs are protected. The YouTube versions are saved instead."));
         }
         self.say(match (one, new) {
             (Some(t), 1) => format!("Saving {t}."),

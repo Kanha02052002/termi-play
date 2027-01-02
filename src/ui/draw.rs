@@ -67,6 +67,7 @@ impl Draw<'_> {
                 Service::Spotify => ("SP", H3),
                 Service::YouTube => ("YT", H1),
                 Service::Local => ("PC", H5),
+                Service::Apple => ("AM", H2),
             };
             self.s.text(x, y, 2, t, self.th.pen(r).on(bg).bold());
         }
@@ -552,13 +553,13 @@ impl Draw<'_> {
                 }
             }
             Row::Fold(g) => {
-                let open = !a.set.closed[*g];
+                let open = !a.is_closed(*g);
                 if self.s.pics {
                     self.s.pic(x + 1, y, 2, 1, Pic::Icon(if open { Icon::Down } else { Icon::Right }), ink(Accent));
                 } else {
                     self.s.text(x + 1, y, 1, if open { "▾" } else { "▸" }, ink(Accent));
                 }
-                let name = match [None, Some(Service::Spotify), Some(Service::YouTube)][*g] {
+                let name = match [None, Some(Service::Spotify), Some(Service::YouTube), Some(Service::Apple)][*g] {
                     Some(s) => {
                         self.logo(from, y, s, bg);
                         s.name()
@@ -957,11 +958,12 @@ impl Draw<'_> {
                 let n = self.s.text(x, top + 1, (w - x - if sings { 25 } else { 16 }).saturating_sub(more), &t.artist, th.pen(H3));
                 let gap = if n > 0 { 2 } else { 0 };
                 if self.s.pics {
-                    let from = if a.borrowed { Service::YouTube } else { t.service };
-                    self.logo(x + n + gap, top + 1, from, th.get(Bg));
-                    self.s.text(x + n + gap + 3, top + 1, 8, from.name(), th.pen(Dim));
-                } else {
-                    self.s.text(x + n + gap, top + 1, 10, &format!("on {}", if a.borrowed { Service::YouTube } else { t.service }.name()), th.pen(Dim));
+                    if let Some(from) = a.heard_from(t) {
+                        self.logo(x + n + gap, top + 1, from, th.get(Bg));
+                        self.s.text(x + n + gap + 3, top + 1, 8, from.name(), th.pen(Dim));
+                    }
+                } else if let Some(from) = a.heard_from(t) {
+                    self.s.text(x + n + gap, top + 1, 10, &format!("on {}", from.name()), th.pen(Dim));
                 }
                 let end = x + n + gap + 3 + if a.borrowed { Service::YouTube } else { t.service }.name().len();
                 if more > 0 && end + more + if sings { 9 } else { 0 } < w {

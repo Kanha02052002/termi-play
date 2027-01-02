@@ -1,4 +1,5 @@
 //! TermiPlay: Spotify and YouTube in one small terminal player.
+mod apple;
 mod audio;
 mod bring;
 mod browser;
@@ -218,6 +219,7 @@ fn run() -> Result<(), String> {
     app.downloads = store::load("downloads.json");
     app.music = store::load("music.json");
     app.linked = [Service::Spotify, Service::YouTube].map(link::linked);
+    (app.apple.can, app.apple.kept) = (apple::ready(), apple::has_login());
     app.restore(store::load::<Session>("session.json"));
     let mut rounds = focus::Keeper::new(store::data_dir());
     if let Some(r) = rounds.last(seconds()) {
@@ -269,6 +271,7 @@ fn run() -> Result<(), String> {
         login: Arc::default(),
         spotify_try: (0, Arc::default()),
         youtube_try: Arc::default(),
+        apple_try: Arc::default(),
         drag: None,
         work: Arc::default(),
         work_number: 0,
@@ -293,6 +296,9 @@ fn run() -> Result<(), String> {
     }
     if store::DAMAGED.load(std::sync::atomic::Ordering::Relaxed) {
         main.app.warn(format!("A file was damaged. It was kept as \"damaged\" in {}.", store::data_dir().display()));
+    }
+    if let Some(f) = store::strange() {
+        main.app.warn(format!("{f} has songs of a service that this TermiPlay doesn't know. They are left out, and a copy is kept before the file changes."));
     }
     std::thread::spawn(browser::sweep);
     main.app.dots = main.pictures.cell.0;
@@ -439,6 +445,8 @@ struct Main {
     spotify_try: (u64, Arc<AtomicBool>),
     /// Gives up the YouTube sign-in under way.
     youtube_try: Arc<AtomicBool>,
+    /// The same for Apple Music.
+    apple_try: Arc<AtomicBool>,
     /// Stops the work on a playlist.
     work: Arc<AtomicBool>,
     work_number: u64,
@@ -516,6 +524,10 @@ impl Main {
         if spotify::remembered() {
             self.app.hear(Event::Account(Service::Spotify, Account::Busy));
             self.spotify_in();
+        }
+        if apple::remembered() {
+            self.app.hear(Event::Account(Service::Apple, Account::Busy));
+            self.apple_in();
         }
         self.files();
         self.app.show_page(ui::app::Page::Home);
@@ -711,8 +723,10 @@ impl Main {
     }
 
     /// Also while the next song loads, the one before is still heard somewhere.
+    /// Without a player, as while a song that Spotify refused is looked for, the place on the screen stands still: then a room is told that it loads.
     fn together(&mut self) {
-        self.app.together_step(Instant::now(), self.engine.playing().then(|| self.engine.out.heard_place()));
+        let place = if self.engine.playing() { self.engine.out.heard_place() } else { self.app.at };
+        self.app.together_step(Instant::now(), Some(place));
     }
 
     /// Many different letters at once are a paste, not typing.
@@ -791,6 +805,7 @@ impl Main {
             self.app.hear(match n {
                 News::Started(t) => {
                     self.app.hear(Event::Started(t));
+                    self.app.apple.from = self.app.now().filter(|t| t.service == Service::Apple).and_then(|t| Some((t.id.clone(), self.engine.source(t)?)));
                     self.app.borrow(self.engine.borrowed());
                     self.app.room_copy(self.engine.copy.clone());
                     self.save_energy();
@@ -908,7 +923,7 @@ impl Main {
                             let _ = tx.send(Msg::Cover(t, b));
                         }
                     });
-                } else if let Some(url) = t.cover.clone().filter(|_| self.pics || self.app.wants_tones()) {
+                } else if let Some(url) = t.cover.clone().or_else(|| self.engine.cover_of(&t)).filter(|_| self.pics || self.app.wants_tones()) {
                     self.aside(move |tx| {
                         if let Some(b) = net::bytes(&url, 600_000).ok().and_then(|b| ui::pic::read(&b)) {
                             let _ = tx.send(Msg::Cover(t, b));
@@ -919,6 +934,11 @@ impl Main {
             Cmd::SignIn(Service::YouTube, l) => self.youtube_in(l),
             Cmd::SignIn(Service::Spotify, _) => self.spotify_in(),
             Cmd::SignIn(Service::Local, _) | Cmd::SignOut(Service::Local) => {}
+            Cmd::SignIn(Service::Apple, _) => self.apple_in(),
+            Cmd::SignOut(Service::Apple) => {
+                self.apple_try.store(true, Relaxed);
+                self.aside(|tx| _ = tx.send(Msg::App(Event::AppleForgot(apple::forget()))));
+            }
             Cmd::SignOut(Service::YouTube) => {
                 self.youtube_try.store(true, Relaxed);
                 *self.login.lock().unwrap() = None;
@@ -1014,8 +1034,9 @@ impl Main {
             }
             Cmd::Best(t) => {
                 let session = self.engine.spotify.as_ref().map(|s| s.session.clone());
+                let heard = self.engine.source(&t);
                 self.aside(move |tx| {
-                    let r = repair::copies(&t, &|words| session.as_ref().map(|s| spotify::search(s, words).unwrap_or_default()));
+                    let r = repair::copies(&t, heard, &|words| session.as_ref().map(|s| spotify::search(s, words).unwrap_or_default()));
                     let _ = tx.send(Msg::App(Event::Best(t, r)));
                 });
             }
@@ -1121,7 +1142,7 @@ impl Main {
 
     /// Files and folders that were dropped on the window.
     fn dropped(&mut self, paths: Vec<std::path::PathBuf>) {
-        let list = |p: &std::path::PathBuf| p.extension().is_some_and(|e| ["zip", "json", "m3u8", "m3u", "csv", "txt"].iter().any(|k| e.eq_ignore_ascii_case(k)));
+        let list = |p: &std::path::PathBuf| p.extension().is_some_and(|e| ["zip", "json", "m3u8", "m3u", "csv", "txt", "xml"].iter().any(|k| e.eq_ignore_ascii_case(k)));
         let lists: Vec<_> = paths.iter().filter(|p| list(p)).cloned().collect();
         if !lists.is_empty() {
             if self.app.work.is_some() {
@@ -1182,6 +1203,11 @@ impl Main {
                 youtube::playlist(&id, login.as_deref()).map(|l| (l.name, l.tracks))
             } else if let Some(uri) = spotify::address(&text) {
                 if uri.contains(":track:") { spotify::title(&uri).and_then(|t| youtube::search(&t)).map(first) } else { Err("Open Spotify's playlists in TermiPlay itself.".into()) }
+            } else if let Some(l) = apple::asked(&text) {
+                l.map_err(String::from).and_then(|l| match (l.song, l.list) {
+                    (Some(s), _) => apple::one(&s).map(|t| first(vec![t])),
+                    (_, l) => apple::load(&l.unwrap_or_default()).map(|(l, _)| (l.name, l.tracks)),
+                })
             } else {
                 youtube::search(&text).map(first)
             };
@@ -1241,6 +1267,7 @@ impl Main {
                 let (tracks, missing) = w.find(l.songs, None, "Importing")?;
                 return Ok(Some((l.name, tracks, missing + all.skipped)));
             }
+            apple::complete(&mut all, &w.stop, &|s| w.tell(s));
             w.bring(all, false)
         });
     }
@@ -1260,6 +1287,24 @@ impl Main {
         });
     }
 
+    /// The user's library at Apple Music: with the kept login, or through the browser. Untested.
+    fn apple_in(&mut self) {
+        self.apple_try.store(true, Relaxed);
+        self.apple_try = Arc::default();
+        let stop = self.apple_try.clone();
+        self.aside(move |tx| {
+            let r = apple::sign_in(&stop).and_then(|_| apple::shelves());
+            if stop.load(Relaxed) {
+                return;
+            }
+            let _ = match r {
+                Ok(l) => tx.send(Msg::App(Event::Shelves(Service::Apple, Ok(l)))).and_then(|_| tx.send(Msg::App(Event::Account(Service::Apple, Account::In(String::new()))))),
+                Err(e) => tx.send(Msg::App(Event::Account(Service::Apple, Account::Failed(e)))),
+            };
+            let _ = tx.send(Msg::App(Event::AppleKept(apple::has_login())));
+        });
+    }
+
     fn spotify_ready(&mut self, n: u64, s: librespot_core::Session, name: String) {
         if n != self.spotify_try.0 {
             return s.shutdown();
@@ -1274,6 +1319,13 @@ impl Main {
 
     fn search(&self, seq: u64, text: String) {
         let (video, uri) = (youtube::song_id(&text), spotify::address(&text));
+        if let Some(l) = apple::asked(&text) {
+            // Its list, if it is one, opens with a row of its own.
+            if let Ok(apple::Link { song: Some(s), .. }) = l {
+                self.aside(move |tx| _ = tx.send(Msg::App(Event::Found(seq, Service::YouTube, apple::one(&s).map(|t| vec![t])))));
+            }
+            return;
+        }
         if let (Some(s), None) = (&self.engine.spotify, &video) {
             let (s, text, uri) = (s.session.clone(), text.clone(), uri.clone());
             self.aside(move |tx| {
@@ -1305,6 +1357,7 @@ impl Main {
         let session = self.engine.spotify.as_ref().map(|s| s.session.clone());
         let shorts = if let ListId::YouTube(l) = &id { self.app.tube_shorts(l) } else { None };
         self.aside(move |tx| {
+            let mut note = None;
             let mut cut = None;
             let r: Result<List, String> = match &id {
                 ListId::YouTube(l) if shorts.is_some() => tube::playlist(l, shorts == Some(true), login.as_deref()).map(|(l, more)| {
@@ -1313,9 +1366,23 @@ impl Main {
                 }),
                 ListId::YouTube(l) => youtube::playlist(l, login.as_deref()),
                 ListId::Spotify(l) if session.is_some() => spotify::list(session.as_ref().unwrap(), l),
+                ListId::Apple(l) => apple::load(l).map(|(l, n)| {
+                    note = n;
+                    l
+                }),
                 _ => Err("Spotify only opens this with Premium. Without it: in the Spotify app, press ctrl+A and ctrl+C in the playlist, then ctrl+V here.".into()),
             };
+            // Apple ended the login: the accounts page should know.
+            if let (ListId::Apple(l), Err(e), true) = (&id, &r, apple::ready() && !apple::remembered()) {
+                if l.starts_with("apple:me/") {
+                    let _ = tx.send(Msg::App(Event::Account(Service::Apple, Account::Failed(e.clone()))));
+                    let _ = tx.send(Msg::App(Event::AppleKept(apple::has_login())));
+                }
+            }
             let _ = tx.send(Msg::App(Event::Loaded(id, r)));
+            if let Some(n) = note {
+                let _ = tx.send(Msg::App(Event::Say(n, true)));
+            }
             if let Some(n) = cut {
                 let _ = tx.send(Msg::App(Event::Say(format!("This playlist is longer. These are its first {n} songs."), false)));
             }

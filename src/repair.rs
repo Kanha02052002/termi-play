@@ -433,7 +433,8 @@ fn sound(t: &Track, premium: bool) -> (u8, String) {
 }
 
 /// The copies of this song among `found`, best first: what it is counts most, then how close its length is, then the sound. Other recordings are left out.
-pub fn rank(t: &Track, own: Kind, found: Vec<(Track, Kind)>, premium: bool) -> Vec<Copy> {
+/// `heard` is where a song of Apple Music plays from, if that is known.
+pub fn rank(t: &Track, own: Kind, found: Vec<(Track, Kind)>, premium: bool, heard: Option<Service>) -> Vec<Copy> {
     let own = found.iter().find(|f| f.0 == *t).map_or(own, |f| f.1);
     let w = Wanted { title: t.title.to_string(), artist: t.artist.to_string(), secs: t.secs, track: Some(t.clone()) };
     let any = Wanted { secs: 0, ..w.clone() };
@@ -450,6 +451,11 @@ pub fn rank(t: &Track, own: Kind, found: Vec<(Track, Kind)>, premium: bool) -> V
         let yours = c == *t;
         let borrowed = c.service == Service::Spotify && !premium;
         let (source, what) = match k {
+            _ if c.service == Service::Apple => (1, match heard {
+                Some(Service::Spotify) => "plays from Spotify",
+                Some(_) => "plays from YouTube",
+                None => "from Apple Music's list",
+            }),
             _ if borrowed => (1, "plays from YouTube"),
             Kind::Official => (3, "official audio"),
             Kind::File => (3, "your own file"),
@@ -464,8 +470,12 @@ pub fn rank(t: &Track, own: Kind, found: Vec<(Track, Kind)>, premium: bool) -> V
             0..=2 => (3, "same length, ".into()),
             _ => (if apart <= 7 { 2 } else { 0 }, format!("{apart} s {}, ", if c.secs > t.secs { "longer" } else { "shorter" })),
         };
-        let (good, name) = sound(&c, premium);
-        ((source, near, good), Copy { track: c, yours, why: format!("{what}, {length}{name}") })
+        let (good, name) = match (c.service, heard) {
+            (Service::Apple, None) => (1, String::new()),
+            (Service::Apple, Some(s)) => sound(&Track { service: s, ..c.clone() }, premium),
+            _ => sound(&c, premium),
+        };
+        ((source, near, good), Copy { track: c, yours, why: format!("{what}, {length}{name}").trim_end_matches(", ").into() })
     }).collect();
     // Equals stay as they were found, with yours before them.
     all.sort_by(|a, b| b.0.cmp(&a.0));
@@ -484,16 +494,16 @@ pub struct Copies {
 }
 
 /// Look for other copies of this song. `spotify` searches there, and gives None without Premium.
-pub fn copies(t: &Track, spotify: &dyn Fn(&str) -> Option<Vec<Track>>) -> Result<Copies, String> {
-    copies_from(t, &youtube::about, &youtube::copies, spotify)
+pub fn copies(t: &Track, heard: Option<Service>, spotify: &dyn Fn(&str) -> Option<Vec<Track>>) -> Result<Copies, String> {
+    copies_from(t, heard, &youtube::about, &youtube::copies, spotify)
 }
 
 /// `about` asks what a song is; `search` finds songs, or videos when its bool is true.
-fn copies_from(t: &Track, about: &dyn Fn(&str) -> Result<Value, String>, search: &dyn Fn(&str, bool) -> Result<Vec<(Track, String)>, String>, spotify: &dyn Fn(&str) -> Option<Vec<Track>>) -> Result<Copies, String> {
+fn copies_from(t: &Track, heard: Option<Service>, about: &dyn Fn(&str) -> Result<Value, String>, search: &dyn Fn(&str, bool) -> Result<Vec<(Track, String)>, String>, spotify: &dyn Fn(&str) -> Option<Vec<Track>>) -> Result<Copies, String> {
     let w = Wanted { title: t.title.to_string(), artist: t.artist.to_string(), secs: t.secs, track: None };
     let own = match t.service {
         Service::Local => Kind::File,
-        Service::Spotify => Kind::Official,
+        Service::Spotify | Service::Apple => Kind::Official,
         Service::YouTube => {
             let r = about(&t.id);
             let word = r.as_ref().ok().and_then(|v| v["videoDetails"]["musicVideoType"].as_str()).unwrap_or("").to_string();
@@ -519,7 +529,7 @@ fn copies_from(t: &Track, about: &dyn Fn(&str) -> Result<Value, String>, search:
     let theirs = spotify(&words);
     let premium = theirs.is_some();
     found.extend(theirs.unwrap_or_default().into_iter().map(|t| (t, Kind::Official)));
-    Ok(Copies { all: rank(t, own, found, premium), note })
+    Ok(Copies { all: rank(t, own, found, premium, heard), note })
 }
 
 #[cfg(test)]
@@ -811,17 +821,17 @@ mod tests {
         let fine = || Ok(json!({"videoDetails": {"musicVideoType": "MUSIC_VIDEO_TYPE_UGC"}, "playabilityStatus": {"status": "OK"}}));
         let never = |_: &str, _: bool| -> Result<Vec<(Track, String)>, String> { panic!("no search after a refusal") };
         for no in [Err("YouTube answered 429.".to_string()), Ok(remix("ERROR", "This content isn't available, try again later."))] {
-            assert_eq!(copies_from(&me, &|_| no.clone(), &never, &none), Err(NOT_NOW.into()));
+            assert_eq!(copies_from(&me, None, &|_| no.clone(), &never, &none), Err(NOT_NOW.into()));
         }
-        assert_eq!(copies_from(&me, &|_| fine(), &|_, _| Err("YouTube answered 403.".into()), &none), Err(NOT_NOW.into()));
-        let half = copies_from(&me, &|_| fine(), &|_, videos| if videos { Err("YouTube answered 429.".into()) } else { Ok(vec![(yt("a", "Lithium", 257), "MUSIC_VIDEO_TYPE_ATV".into())]) }, &none).unwrap();
+        assert_eq!(copies_from(&me, None, &|_| fine(), &|_, _| Err("YouTube answered 403.".into()), &none), Err(NOT_NOW.into()));
+        let half = copies_from(&me, None, &|_| fine(), &|_, videos| if videos { Err("YouTube answered 429.".into()) } else { Ok(vec![(yt("a", "Lithium", 257), "MUSIC_VIDEO_TYPE_ATV".into())]) }, &none).unwrap();
         assert!(half.all.len() == 2 && half.note.unwrap().contains("doesn't want to answer"));
-        let whole = copies_from(&me, &|_| fine(), &|_, _| Ok(Vec::new()), &none).unwrap();
+        let whole = copies_from(&me, None, &|_| fine(), &|_, _| Ok(Vec::new()), &none).unwrap();
         assert!(whole.note.is_none());
     }
 
     fn order(t: &Track, own: Kind, found: Vec<(Track, Kind)>, premium: bool) -> Vec<String> {
-        rank(t, own, found, premium).iter().map(|c| c.track.id.to_string()).collect()
+        rank(t, own, found, premium, None).iter().map(|c| c.track.id.to_string()).collect()
     }
 
     #[test]
@@ -835,12 +845,12 @@ mod tests {
     #[test]
     fn nothing_better_leaves_yours_first() {
         let me = yt("me", "Lithium", 257);
-        let r = rank(&me, Kind::Unknown, vec![(yt("twin", "Lithium", 257), Kind::Official), (me.clone(), Kind::Official), (yt("twin", "Lithium", 257), Kind::Official)], false);
+        let r = rank(&me, Kind::Unknown, vec![(yt("twin", "Lithium", 257), Kind::Official), (me.clone(), Kind::Official), (yt("twin", "Lithium", 257), Kind::Official)], false, None);
         assert_eq!(r.iter().map(|c| (&*c.track.id, c.yours)).collect::<Vec<_>>(), [("me", true), ("twin", false)]);
-        assert_eq!(rank(&me, Kind::Upload, Vec::new(), false).len(), 1);
+        assert_eq!(rank(&me, Kind::Upload, Vec::new(), false, None).len(), 1);
         // Your own stays in sight, however many are better.
         let many = (0..30).map(|i| (yt(&format!("c{i}"), "Lithium", 257), Kind::Official)).collect();
-        let r = rank(&me, Kind::Upload, many, false);
+        let r = rank(&me, Kind::Upload, many, false, None);
         assert!(r.len() == SHOWN && r.iter().any(|c| c.yours));
     }
 
@@ -856,16 +866,21 @@ mod tests {
     #[test]
     fn the_reasons_are_short_and_true() {
         let me = yt("me", "Lithium", 257);
-        let why = |t: Track, k, premium| rank(&me, Kind::Upload, vec![(t, k)], premium).into_iter().find(|c| !c.yours).unwrap().why;
+        let why = |t: Track, k, premium| rank(&me, Kind::Upload, vec![(t, k)], premium, None).into_iter().find(|c| !c.yours).unwrap().why;
         assert_eq!(why(yt("a", "Lithium", 257), Kind::Official, false), "official audio, same length, AAC 128 kbps");
         assert_eq!(why(yt("a", "Lithium", 260), Kind::Video, false), "official video, 3 s longer, AAC 128 kbps");
         assert_eq!(why(yt("a", "Lithium", 0), Kind::Upload, false), "someone's upload, length not known, AAC 128 kbps");
         assert_eq!(why(t(Service::Spotify, "s", "Lithium", 250), Kind::Official, true), "official audio, 7 s shorter, Ogg 320 kbps");
-        let own = |t: &Track, k| rank(t, k, Vec::new(), false).remove(0).why;
+        let own = |t: &Track, k| rank(t, k, Vec::new(), false, None).remove(0).why;
         assert_eq!(own(&me, Kind::Upload), "someone's upload, AAC 128 kbps");
         // Without Premium a Spotify song comes from YouTube, and nothing else may be promised.
         assert_eq!(own(&t(Service::Spotify, "s", "Lithium", 250), Kind::Official), "plays from YouTube, AAC 128 kbps");
         assert_eq!(own(&t(Service::Local, "C:\\m\\a.flac", "Lithium", 250), Kind::File), "your own file, FLAC");
+        // A song of Apple Music comes from wherever it was found, and before that nothing is named.
+        let apple = |heard, premium| rank(&t(Service::Apple, "apple:1", "Lithium", 250), Kind::Official, Vec::new(), premium, heard).remove(0).why;
+        assert_eq!(apple(None, true), "from Apple Music's list");
+        assert_eq!(apple(Some(Service::YouTube), true), "plays from YouTube, AAC 128 kbps");
+        assert_eq!(apple(Some(Service::Spotify), true), "plays from Spotify, Ogg 320 kbps");
     }
 
     /// Needs the network, and asks YouTube seven small questions: cargo test -- --ignored live_repair --nocapture
@@ -879,7 +894,7 @@ mod tests {
         }
         println!("its page elsewhere: {:?}", youtube::missing("MeJVWBSsPAY"));
         let me = Track { service: Service::YouTube, id: "H0EWR-ZZmG4".into(), title: "Rick Astley - Never Gonna Give You Up (lyrics)".into(), artist: "Wind Music".into(), secs: 212, cover: None };
-        let r = copies(&me, &|_| None).unwrap();
+        let r = copies(&me, None, &|_| None).unwrap();
         r.all.iter().for_each(|c| println!("{} {} by {}: {}", if c.yours { "*" } else { " " }, c.track.title, c.track.artist, c.why));
         assert!(!r.all[0].yours && r.all[0].why.starts_with("official audio") && r.note.is_none());
     }

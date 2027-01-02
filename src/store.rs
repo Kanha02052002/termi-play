@@ -3,6 +3,7 @@ use crate::dsp::Equalizer;
 use crate::model::Track;
 use crate::queue::{Context, Entry, Repeat};
 use crate::youtube::Login;
+use serde_json::Value;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -65,6 +66,8 @@ pub struct Settings {
     pub hearing: crate::hearing::Hearing,
     /// Lengths of work and break, and what plays in the break.
     pub focus: crate::focus::Plan,
+    /// The group of Apple Music's lists on the left is folded in.
+    pub closed_apple: bool,
     pub tube: Tube,
 }
 
@@ -82,7 +85,7 @@ pub struct Tube {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), karaoke: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), focus: Default::default(), ambient: String::new(), hearing: Default::default(), tube: Tube::default(), room_name: String::new(), room_late: 0 }
+        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), karaoke: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), focus: Default::default(), ambient: String::new(), hearing: Default::default(), tube: Tube::default(), room_name: String::new(), room_late: 0, closed_apple: false }
     }
 }
 
@@ -162,7 +165,7 @@ pub fn news<T: DeserializeOwned + Serialize>(name: &str, last: &T) -> Option<T> 
     if serde_json::to_vec(last).is_ok_and(|l| l == b) {
         return None;
     }
-    serde_json::from_slice(&b).ok()
+    read(name, &b)
 }
 
 /// Take in what another window changed. `base` is what both started from; where both changed the same thing, mine stays.
@@ -185,7 +188,7 @@ pub fn merge<T: Clone>(mine: &mut Vec<T>, base: &[T], theirs: Vec<T>, one: impl 
 /// What is in this file now; None when it isn't there or is damaged. After an error it must not be written over: another window's changes may be in it.
 pub fn current<T: DeserializeOwned>(name: &str) -> Result<Option<T>, String> {
     let b = bytes(&data_dir().join(name)).map_err(|_| format!("{name} is in use by another program. It is saved later."))?;
-    Ok(b.and_then(|b| serde_json::from_slice(&b).ok()))
+    Ok(b.and_then(|b| read(name, &b)))
 }
 
 /// A virus scanner or a backup may hold a file for a moment.
@@ -208,7 +211,8 @@ fn load_from<T: DeserializeOwned + Default>(path: &Path) -> T {
 }
 
 fn parse<T: DeserializeOwned + Default>(path: &Path, b: &[u8]) -> T {
-    serde_json::from_slice(b).unwrap_or_else(|_| {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    read(name, b).unwrap_or_else(|| {
         // Keep a file that can't be read, so nothing is lost for good.
         let to = (1..100).map(|n| path.with_extension(if n == 1 { "damaged".into() } else { format!("damaged{n}") })).find(|p| !p.exists());
         let _ = to.map(|to| std::fs::rename(path, to));
@@ -217,11 +221,131 @@ fn parse<T: DeserializeOwned + Default>(path: &Path, b: &[u8]) -> T {
     })
 }
 
+/// Files with songs of a service that only a later version knows. They are copied before they are written again.
+static STRANGE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The first file from which songs were left out.
+pub fn strange() -> Option<String> {
+    STRANGE.lock().unwrap().first().cloned()
+}
+
+/// Every file is read here. Songs of an unknown service are left out, instead of refusing everything else with them.
+fn read<T: DeserializeOwned>(name: &str, b: &[u8]) -> Option<T> {
+    const SERVICE: &[u8] = b"\"service\":\"";
+    let known = |r: &[u8]| ["Spotify\"", "YouTube\"", "Local\"", "Apple\""].iter().any(|s| r.starts_with(s.as_bytes()));
+    // Inside a title the quotes would have a sign before them, so this only finds songs.
+    if !b.windows(SERVICE.len()).enumerate().any(|(i, w)| w == SERVICE && !known(&b[i + SERVICE.len()..])) {
+        return serde_json::from_slice(b).ok();
+    }
+    let mut v: Value = serde_json::from_slice(b).ok()?;
+    leave_out(&mut v);
+    let r = serde_json::from_value(v).ok()?;
+    let mut all = STRANGE.lock().unwrap();
+    if !all.iter().any(|n| n == name) {
+        all.push(name.into());
+    }
+    Some(r)
+}
+
+/// Takes the songs of unknown services out of this. True when it can't stay itself.
+fn leave_out(v: &mut Value) -> bool {
+    match v {
+        // A song with what belongs to it, such as a download and its file: one is nothing without the other.
+        Value::Array(a) if a.iter().any(Value::is_object) && !a.iter().all(Value::is_object) => a.iter_mut().any(leave_out),
+        Value::Array(a) => {
+            a.retain_mut(|x| !leave_out(x));
+            false
+        }
+        Value::Object(o) => {
+            if o.get("service").is_some_and(|s| s.is_string() && crate::model::Service::deserialize(s).is_err()) {
+                return true;
+            }
+            // The list that is playing: its order counts the songs by their place.
+            if let (Some(Value::Array(order)), Some(tracks), Some(pos)) = (o.get("order"), o.get("list").and_then(|l| l["tracks"].as_array()), o.get("pos").and_then(Value::as_u64)) {
+                let mut n = 0;
+                let to: Vec<Option<usize>> = tracks.iter().map(|t| (!leave_out(&mut t.clone())).then(|| { n += 1; n - 1 })).collect();
+                let new = |i: &Value| to.get(i.as_u64()? as usize).copied().flatten();
+                let before = order.iter().take((pos as usize).saturating_add(1)).filter_map(new).count().saturating_sub(1);
+                let order: Vec<Value> = order.iter().filter_map(new).map(Value::from).collect();
+                o.insert("order".into(), order.into());
+                o.insert("pos".into(), before.into());
+            }
+            let mut whole = true;
+            for (k, x) in o.iter_mut() {
+                if leave_out(x) {
+                    *x = Value::Null;
+                    whole &= k != "track";
+                }
+            }
+            // An entry of the queue or the history is nothing without its song.
+            !whole
+        }
+        _ => false,
+    }
+}
+
 pub fn save<T: Serialize>(name: &str, v: &T) -> Result<(), String> {
+    save_in(&data_dir(), name, v)
+}
+
+fn save_in<T: Serialize>(dir: &Path, name: &str, v: &T) -> Result<(), String> {
     if HELD.lock().unwrap().iter().any(|h| h == name) {
         return Err(format!("{name} couldn't be read at the start, so it isn't changed. Start TermiPlay again."));
     }
-    replace(&data_dir().join(name), &serde_json::to_vec(v).map_err(|e| e.to_string())?)
+    let (path, new) = (dir.join(name), serde_json::to_vec(v).map_err(|e| e.to_string())?);
+    let failed = |_| format!("{name} isn't changed, because a copy of it couldn't be made first.");
+    if STRANGE.lock().unwrap().iter().any(|n| n == name) {
+        if let Some(old) = bytes(&path).map_err(failed)? {
+            put_by(&path, "left-out", &old).map_err(failed)?;
+        }
+        STRANGE.lock().unwrap().retain(|n| n != name);
+    }
+    // A version from before Apple Music can't read a file with one of its songs. Who goes back to it finds the playlists of before.
+    let copy = path.with_extension("before-apple.json");
+    if ["playlists.json", "library.json"].contains(&name) && !copy.exists() && apple(&new) {
+        if let Some(old) = bytes(&path).map_err(failed)?.filter(|b| !apple(b)) {
+            copy_once(&copy, &old).map_err(failed)?;
+        }
+    }
+    replace(&path, &new)
+}
+
+fn apple(b: &[u8]) -> bool {
+    const SONG: &[u8] = b"\"service\":\"Apple\"";
+    b.windows(SONG.len()).any(|w| w == SONG)
+}
+
+/// Another window may have made the copy in the same moment: then it is there, and that is enough.
+fn copy_once(path: &Path, b: &[u8]) -> std::io::Result<()> {
+    write_new(path, b).or_else(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) })
+}
+
+/// Keeps these bytes beside the file, under a name that is free. Nothing is done when they are there already.
+fn put_by(path: &Path, why: &str, b: &[u8]) -> std::io::Result<()> {
+    for n in 1..100 {
+        let to = path.with_extension(if n == 1 { format!("{why}.json") } else { format!("{why}{n}.json") });
+        match std::fs::read(&to) {
+            Ok(old) if old == b => return Ok(()),
+            Ok(_) => {}
+            Err(_) => match write_new(&to, b) {
+                // Another window was faster.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                r => return r,
+            },
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+/// Never in the place of a file that is there. Half a copy isn't left behind.
+fn write_new(path: &Path, b: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    let r = f.write_all(b).and_then(|_| f.sync_all());
+    drop(f);
+    r.inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
 }
 
 /// Write a file beside the old one, then swap them.
@@ -299,6 +423,81 @@ mod tests {
         // What was changed here stays.
         let mut mine = Settings::default();
         assert!(!mine.theirs(&with(3.0), with(5.0)) && mine.hearing == Hearing::default());
+    }
+
+    fn song(service: &str, id: &str) -> String {
+        format!(r#"{{"service":"{service}","id":"{id}","title":"\"service\":\"Zune\"","artist":"A","secs":9,"cover":null}}"#)
+    }
+
+    /// The names beside this file, in order.
+    fn names(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_copy_is_kept_before_the_first_song_of_apple_music() {
+        let d = std::env::temp_dir().join(format!("tp-store-apple-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let lib = |s: &[&str]| -> Library { serde_json::from_str(&format!("{{\"saved\":[{}]}}", s.iter().map(|s| song(s, s)).collect::<Vec<_>>().join(","))).unwrap() };
+        for n in ["library.json", "playlists.json"] {
+            save_in(&d, n, &lib(&["YouTube"])).unwrap();
+        }
+        assert_eq!(names(&d), ["library.json", "playlists.json"]);
+        let was = std::fs::read(d.join("library.json")).unwrap();
+        for n in ["library.json", "playlists.json"] {
+            save_in(&d, n, &lib(&["YouTube", "Apple"])).unwrap();
+        }
+        assert_eq!(names(&d), ["library.before-apple.json", "library.json", "playlists.before-apple.json", "playlists.json"]);
+        // Without Apple's songs and with them again: the copy stays the first one.
+        for s in [&["Spotify"][..], &["Spotify", "Apple"]] {
+            save_in(&d, "library.json", &lib(s)).unwrap();
+        }
+        // Another window made it a moment ago.
+        copy_once(&d.join("library.before-apple.json"), b"later").unwrap();
+        assert_eq!(std::fs::read(d.join("library.before-apple.json")).unwrap(), was);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn songs_of_an_unknown_service_are_left_out_and_not_lost() {
+        let d = std::env::temp_dir().join(format!("tp-store-strange-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (a, b, z) = (song("YouTube", "a"), song("Apple", "b"), song("Zune", "z"));
+        // Names of their own: other tests read files of the usual names at the same time.
+        let p = d.join("strange-lists.json");
+        let all = format!(r#"{{"all":[{{"id":1,"name":"Mixed","tracks":[{z},{a},{z},{b}]}},{{"id":2,"name":"Zune","tracks":[{z}]}}]}}"#);
+        std::fs::write(&p, &all).unwrap();
+        let l: crate::playlist::Playlists = load_from(&p);
+        assert_eq!(l.all.iter().map(|p| (p.name.as_str(), p.tracks.len())).collect::<Vec<_>>(), [("Mixed", 2), ("Zune", 0)]);
+        assert!(p.exists() && strange().is_some(), "it isn't damaged");
+        save_in(&d, "strange-lists.json", &l).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("strange-lists.left-out.json")).unwrap(), all);
+        // Once more the same, then another one: never written over.
+        for (text, n) in [(all.clone(), 2), (all.replace("Mixed", "Other"), 3)] {
+            std::fs::write(&p, &text).unwrap();
+            let l: crate::playlist::Playlists = load_from(&p);
+            save_in(&d, "strange-lists.json", &l).unwrap();
+            save_in(&d, "strange-lists.json", &l).unwrap();
+            assert_eq!(names(&d).len(), n);
+        }
+        // A download goes with its path, and the others stay.
+        let p = d.join("strange-downloads.json");
+        std::fs::write(&p, format!(r#"[[{a},"C:\\a.m4a"],[{z},"C:\\z.m4a"],[{b},"C:\\b.m4a"]]"#)).unwrap();
+        let v: Vec<(Track, PathBuf)> = load_from(&p);
+        assert_eq!(v.iter().map(|d| (&*d.0.id, d.1.to_str().unwrap())).collect::<Vec<_>>(), [("a", "C:\\a.m4a"), ("b", "C:\\b.m4a")]);
+        // The queue keeps its place among the songs that stay.
+        let p = d.join("strange-session.json");
+        for (pos, now, want) in [(3, &b, 1), (2, &z, 0), (0, &z, 0)] {
+            std::fs::write(&p, format!(r#"{{"added":[{{"uid":1,"track":{z}}},{{"uid":2,"track":{b}}}],"context":{{"list":{{"from":"","name":"L","tracks":[{z},{a},{z},{b}]}},"order":[0,1,2,3],"pos":{pos}}},"now":{now},"at":5.0}}"#)).unwrap();
+            let s: Session = load_from(&p);
+            let c = s.context.unwrap();
+            assert_eq!((s.added.len(), c.list.tracks.len(), &**c.order, c.pos, s.now.is_some()), (1, 2, &[0, 1][..], want, now != &z), "{pos}");
+        }
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
