@@ -306,13 +306,14 @@ impl App {
             SetRow::Turns => ("New visualizer", match s.visualizer_turns.as_str() { "song" => "every song", "time" => "every 30 s", _ => "never" }.into(), "changes by itself"),
             SetRow::Ambient => ("Ambient light", self.ambient_set().into(), "the cover's colours around the edges: off, soft or full"),
             SetRow::Speed | SetRow::Pitch | SetRow::Loop => self.practice_row(r),
+            SetRow::Smart(r) => self.smart_setting(r),
             SetRow::Listen => ("Listen ahead", on(s.listen == Some(true)), "listen to the music on this PC in the background, to find songs by a description"),
         }
     }
 
     /// Whether left and right change it; the others are typed.
     pub fn steps(r: SetRow) -> bool {
-        !matches!(r, SetRow::Dir | SetRow::Name)
+        !matches!(r, SetRow::Dir | SetRow::Name | SetRow::Smart(smart::SmartRow::Words(_)))
     }
 
     pub(super) fn set_change(&mut self, r: SetRow, d: i32) {
@@ -352,6 +353,7 @@ impl App {
             SetRow::Focus(l) => s.focus.change(l, d),
             SetRow::Turns => s.visualizer_turns = turn(["never", "song", "time"], match s.visualizer_turns.as_str() { "song" => "song", "time" => "time", _ => "never" }, v).into(),
             SetRow::Ambient => return self.next_ambient(d),
+            SetRow::Smart(r) => return self.smart_change(r, d),
             SetRow::Listen => {
                 s.listen = Some(s.listen != Some(true));
                 self.cmds.push(Cmd::Learn);
@@ -749,6 +751,7 @@ impl App {
             Job::ClearDone => self.items.retain(|i| busy(&i.state)),
             Job::Focus(j) => self.focus_job(j),
             Job::Described(w) => self.described_job(w),
+            Job::Smart(j) => self.smart_job(j),
             _ => {}
         }
     }

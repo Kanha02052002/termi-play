@@ -78,8 +78,12 @@ pub fn all() -> &'static Moods {
 }
 
 /// Names a song by a number, so the file holds no titles, paths or addresses. It must stay the same for ever (FNV-1a), and is the same as in the energy line.
-fn key(t: &Track) -> u64 {
-    t.service.name().bytes().chain([0]).chain(t.id.bytes()).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+pub(crate) fn key(t: &Track) -> u64 {
+    key_of(t.service, &t.id)
+}
+
+pub(crate) fn key_of(s: Service, id: &str) -> u64 {
+    s.name().bytes().chain([0]).chain(id.bytes()).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
 /// Whether the file of the song that plays next may be read before it plays. This is the only place that says so: `listen` is the switch "Listen ahead", `mixing` that of mixing on the beat.

@@ -27,6 +27,7 @@ mod remote;
 mod repair;
 mod save;
 mod skip;
+mod smart;
 mod spatial;
 mod spotify;
 mod store;
@@ -217,6 +218,7 @@ fn run() -> Result<(), String> {
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
     let mut app = App::new(set, store::load::<Library>("library.json"), seed);
     app.own = store::load("playlists.json");
+    app.smart_load();
     app.show_own();
     app.clock = seconds();
     app.history = store::load("history.json");
@@ -301,6 +303,7 @@ fn run() -> Result<(), String> {
     main.save_session(true);
     main.engine.out.energy().save();
     mood::all().save();
+    main.app.smart_keep(true);
     Ok(())
 }
 
@@ -645,6 +648,7 @@ impl Main {
             self.commands();
             self.news();
             self.app.mix_check();
+            self.app.smart_keep(false);
             // A pause, a jump or a song that is ready is told, and followed, at once and not with the next picture.
             self.together();
             self.commands();
@@ -907,6 +911,7 @@ impl Main {
     }
 
     fn command(&mut self, c: Cmd) {
+        self.app.smart_heed(&c);
         match c {
             Cmd::Start(t, at) => self.engine.start(t, at),
             Cmd::Cancel => {

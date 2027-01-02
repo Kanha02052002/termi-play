@@ -1,0 +1,751 @@
+//! Smart playlists on the screen: making one, its rules, and when its songs are looked up again. What fits is worked out in `crate::smart`.
+use super::*;
+use crate::smart::{Added, DAY, Facts, KINDS, Lists, Order, READY, RULES, Rule, Smart, date, local, ready, sort_out};
+use std::cell::Cell;
+
+/// Milliseconds without a change before the rules are written, and between two looks at what is new.
+const REST: f64 = 800.0;
+const LOOK: f64 = 1000.0;
+/// The same before a file that couldn't be written is tried again.
+const LATER: f64 = 10_000.0;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum View {
+    /// What to start from.
+    New,
+    Rules,
+    /// Which kind of rule to add.
+    Add,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SmartRow {
+    Any,
+    Order,
+    Limit,
+    Rule(u8),
+    /// A rule that is typed.
+    Words(u8),
+}
+
+impl SmartRow {
+    pub fn rule(self) -> Option<usize> {
+        if let SmartRow::Rule(i) | SmartRow::Words(i) = self { Some(i as usize) } else { None }
+    }
+}
+
+/// What is typed: for a new rule, or for the one at this place.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Words {
+    Name,
+    Artist(Option<u8>),
+    Title(Option<u8>),
+}
+
+impl Words {
+    pub fn hint(self) -> &'static str {
+        match self {
+            Words::Name => "New name of this playlist, then enter",
+            Words::Artist(_) => "An artist of your songs, then enter",
+            Words::Title(_) => "Words of the title, then enter",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SmartJob {
+    New,
+    /// Make one of the ready ones, or one without rules.
+    Make(usize),
+    Change,
+    Name,
+    Delete,
+    Add,
+    Kind(usize),
+    Done,
+}
+
+/// What came out when a list was last worked out.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    id: u64,
+    fit: usize,
+    taken: usize,
+    unheard: usize,
+    no_length: usize,
+}
+
+pub struct Smarts {
+    pub lists: Lists,
+    /// The same as in the file.
+    base: Lists,
+    added: Added,
+    /// Something changed that can change which songs fit.
+    stale: bool,
+    looked: f64,
+    /// The day on the wall.
+    day: u64,
+    /// When the rules were changed, until they are in the file.
+    unsaved: Option<f64>,
+    /// It was said that they couldn't be written.
+    told: bool,
+    noted: f64,
+    seen: Cell<Seen>,
+    /// How often songs were sorted out.
+    #[cfg(test)]
+    sorted: Cell<u32>,
+}
+
+impl Default for Smarts {
+    fn default() -> Self {
+        Smarts {
+            lists: Lists::default(),
+            base: Lists::default(),
+            added: Added::default(),
+            stale: true,
+            looked: f64::MIN,
+            day: 0,
+            unsaved: None,
+            told: false,
+            noted: f64::MIN,
+            seen: Cell::default(),
+            #[cfg(test)]
+            sorted: Cell::default(),
+        }
+    }
+}
+
+impl App {
+    // ---- the files ----
+
+    pub fn smart_load(&mut self) {
+        let s = &mut self.smart;
+        s.lists = Lists::load();
+        s.base = s.lists.clone();
+        s.added.load();
+    }
+
+    /// Write what changed, once nobody has changed anything for a moment. At the end nothing may be left.
+    pub fn smart_keep(&mut self, last: bool) {
+        if self.smart.unsaved.is_some_and(|t| last || self.t - t > REST) {
+            let s = &mut self.smart;
+            s.unsaved = None;
+            let was = s.lists.all.clone();
+            match s.lists.save(&mut s.base) {
+                Ok(()) => {
+                    s.told = false;
+                    if was != s.lists.all {
+                        s.stale = true;
+                        self.show_own();
+                    }
+                }
+                Err(e) => {
+                    s.unsaved = Some(self.t + LATER);
+                    if !std::mem::replace(&mut s.told, true) {
+                        self.warn(e);
+                    }
+                }
+            }
+        }
+        if (last || self.t - self.smart.noted > LATER) && self.smart.added.dirty() {
+            self.smart.noted = self.t;
+            let a = self.smart.added.clone();
+            // With many songs this is a megabyte, so it is written beside the drawing.
+            if last { a.save() } else { _ = std::thread::spawn(move || a.save()) }
+        }
+    }
+
+    /// This is about to be done, and can change which songs fit.
+    pub fn smart_heed(&mut self, c: &Cmd) {
+        self.smart.stale |= matches!(c, Cmd::Save | Cmd::SaveLists | Cmd::SaveHistory | Cmd::SaveDownloads | Cmd::Learn);
+    }
+
+    /// Once a second: when something changed, note which songs are new, and look up the songs of the list on screen again.
+    pub(super) fn smart_tick(&mut self) {
+        if self.t - self.smart.looked < LOOK {
+            return;
+        }
+        self.smart.looked = self.t;
+        let day = local(self.clock) / DAY;
+        self.smart.stale |= std::mem::replace(&mut self.smart.day, day) != day;
+        // With a list that couldn't be read all its songs would count as new the next time.
+        if !std::mem::take(&mut self.smart.stale) || crate::store::held().is_some() {
+            return;
+        }
+        let files = self.music.iter().map(|s| crate::mood::key_of(Service::Local, &s.path.to_string_lossy()));
+        self.smart.added.note(self.kept_songs().map(crate::mood::key).chain(files), (self.clock / DAY) as u32);
+        if matches!(self.mode, Mode::List | Mode::Smart(_)) {
+            self.smart_again();
+        }
+    }
+
+    /// Look up the songs of the open list again.
+    fn smart_again(&mut self) {
+        if let Some(id) = self.smart_open().map(|s| s.id) {
+            self.refresh(ListId::Smart(id));
+        }
+    }
+
+    // ---- the lists ----
+
+    /// The smart playlist that is open.
+    pub fn smart_open(&self) -> Option<&Smart> {
+        match self.shelves.get(self.open)?.id {
+            ListId::Smart(id) => self.smart.lists.get(id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn smart_shelves(&self) -> Vec<Shelf> {
+        self.smart.lists.all.iter().map(|s| Shelf { id: ListId::Smart(s.id), name: s.name.clone(), service: None, guest: false }).collect()
+    }
+
+    /// The songs that fit now.
+    pub(super) fn smart_songs(&self, id: u64) -> Vec<Track> {
+        let Some(l) = self.smart.lists.get(id) else { return Vec::new() };
+        #[cfg(test)]
+        self.smart.sorted.set(self.smart.sorted.get() + 1);
+        let here: HashSet<u64> = self.downloads.iter().map(|d| crate::mood::key(&d.0)).collect();
+        let plays = self.history.plays();
+        let s = self.smart.added.with(|added| sort_out(l, self.every_song(), &Facts {
+            plays: &plays,
+            added,
+            here: &|t| here.contains(&crate::mood::key(t)),
+            mood: &|t| self.tastes.of(t),
+            today: (self.clock / DAY) as u32,
+            seed: local(self.clock) / DAY ^ id,
+        }));
+        self.smart.seen.set(Seen { id, fit: s.fit, taken: s.tracks.len(), unheard: s.unheard, no_length: s.no_length });
+        s.tracks
+    }
+
+    fn smart_name(&self, name: &str, except: u64) -> String {
+        let used = |n: &str| self.own.all.iter().map(|p| &p.name).chain(self.smart.lists.all.iter().filter(|s| s.id != except).map(|s| &s.name)).any(|x| x.to_lowercase() == n.to_lowercase());
+        crate::playlist::numbered(name, used)
+    }
+
+    /// The name of a copy. That of a smart playlist says from when its songs are.
+    pub(super) fn copy_name(&self, name: &str) -> String {
+        if self.smart_open().is_some() { format!("{}, {}", cut(name, 40), date((local(self.clock) / DAY) as u32)) } else { name.into() }
+    }
+
+    /// Change the open list. Its songs follow at once, and the file a moment later.
+    fn smart_edit(&mut self, f: impl FnOnce(&mut Smart)) -> Option<(usize, Smart)> {
+        let id = self.smart_open()?.id;
+        let at = self.smart.lists.all.iter().position(|s| s.id == id)?;
+        let was = self.smart.lists.all[at].clone();
+        f(&mut self.smart.lists.all[at]);
+        if self.smart.lists.all[at] != was {
+            self.smart.unsaved = Some(self.t);
+            self.smart_again();
+        }
+        Some((at, was))
+    }
+
+    /// Undo: the list as it was.
+    pub(super) fn smart_back(&mut self, at: usize, s: Smart) {
+        self.smart.lists.put(at, s);
+        self.smart.unsaved = Some(self.t);
+        self.show_own();
+        self.smart_again();
+        self.say("The smart playlist is back as it was.");
+    }
+
+    // ---- rows ----
+
+    pub(super) fn smart_rows(&self, v: View) -> Vec<Row<'_>> {
+        let (head, note) = (|t: &str| Row::Head(t.into(), String::new()), |t: &str| Row::Note(t.into()));
+        let go = |j: SmartJob, t: String| Row::Do(Job::Smart(j), t, None);
+        match v {
+            View::New => {
+                let mut o = vec![note("A smart playlist fills itself: you give the rules, and it always holds the songs that fit."), Row::Blank, head("READY TO USE")];
+                o.extend(READY.iter().enumerate().map(|(i, (name, about))| go(SmartJob::Make(i), format!("{name}: {about}"))));
+                o.extend([Row::Blank, head("OR"), go(SmartJob::Make(READY.len()), "Choose the rules yourself".into()), Row::Blank]);
+                o.push(note("The songs come from Saved songs, your playlists on this PC, Downloads, your own music and what you played. Rules can be changed at any time."));
+                if !self.smart.lists.others.is_empty() {
+                    o.push(Row::Note(format!("{} made by a newer TermiPlay can't be shown here. Nothing of it is lost.", count(self.smart.lists.others.len(), "smart playlist"))));
+                }
+                o
+            }
+            View::Add => {
+                let mut o = vec![head("ADD A RULE")];
+                o.extend(KINDS.iter().enumerate().map(|(i, k)| go(SmartJob::Kind(i), k.1.into())));
+                o
+            }
+            View::Rules => {
+                let Some(l) = self.smart_open() else { return vec![Row::Blank, note("This playlist is gone.")] };
+                let s = self.smart.seen.get();
+                let fit = if s.id != l.id { String::new() } else if s.taken < s.fit { format!("takes {} of {} that fit", s.taken, count(s.fit, "song")) } else { format!("{} now", count(s.fit, "song")) };
+                let mut o = vec![Row::Head(cut(&l.name, self.width_of(1).saturating_sub(40)).to_uppercase(), fit), go(SmartJob::Name, "Rename it".into()), Row::Blank];
+                o.extend([Row::Head("RULES".into(), format!("{} of {RULES}", l.rules.len())), Row::Set(SetRow::Smart(SmartRow::Any))]);
+                o.extend(l.rules.iter().zip(0..).map(|(r, i)| Row::Set(SetRow::Smart(if r.typed() { SmartRow::Words(i) } else { SmartRow::Rule(i) }))));
+                o.push(if l.rules.len() < RULES { go(SmartJob::Add, "Add a rule".into()) } else { note("There can be no more rules than these.") });
+                o.extend([Row::Blank, head("SONGS"), Row::Set(SetRow::Smart(SmartRow::Order)), Row::Set(SetRow::Smart(SmartRow::Limit)), Row::Blank, go(SmartJob::Done, "Show its songs".into()), Row::Blank]);
+                o.extend(self.smart_notes(l));
+                o
+            }
+        }
+    }
+
+    /// What isn't known, and since when it is.
+    fn smart_notes(&self, l: &Smart) -> Vec<Row<'_>> {
+        let (s, mut o) = (self.smart.seen.get(), Vec::new());
+        let mut note = |t: String| o.push(Row::Note(t));
+        if l.rules.is_empty() {
+            note("Without a rule every song of yours fits.".into());
+        }
+        if l.rules.iter().any(|r| matches!(r, Rule::Added(_))) || l.order == Order::Newest {
+            if let Some(d) = self.smart.added.with(|a| a.since) {
+                note(format!("When a song was added is known since {}. Songs from before count as older.", date(d)));
+            }
+        }
+        if let Some(d) = self.history.since().filter(|_| matches!(l.order, Order::Most | Order::Longest) || l.rules.iter().any(|r| matches!(r, Rule::AtLeast(_) | Rule::AtMost(_) | Rule::Rest(_)))) {
+            note(format!("TermiPlay used to remember only the last 2000 songs you played. For all others, plays count since {}.", date(d)));
+        }
+        if s.id == l.id && s.unheard > 0 {
+            note(format!("{} left out, because TermiPlay hasn't listened to {} yet. It learns from every song you play.", if s.unheard == 1 { "1 song is".into() } else { format!("{} songs are", s.unheard) }, if s.unheard == 1 { "it" } else { "them" }));
+        }
+        if l.rules.iter().any(Rule::by_ear) {
+            self.listening().into_iter().for_each(&mut note);
+        }
+        if s.id == l.id && s.no_length > 0 {
+            note(format!("{} left out, because the length isn't known.", if s.no_length == 1 { "1 song is".into() } else { format!("{} songs are", s.no_length) }));
+        }
+        o
+    }
+
+    /// The open list when no song fits.
+    pub(super) fn smart_empty(&self) -> Vec<Row<'_>> {
+        let mut o = vec![Row::Blank, Row::Note("No song fits these rules now. As soon as one does, it is here.".into())];
+        o.extend(self.smart_open().into_iter().flat_map(|l| self.smart_notes(l)));
+        o.extend([Row::Blank, Row::Do(Job::Smart(SmartJob::Change), "Change the rules".into(), None)]);
+        o
+    }
+
+    /// What can be done with the open list; nothing when it is no smart one.
+    pub(super) fn smart_manage(&self) -> Vec<Row<'_>> {
+        if self.smart_open().is_none() {
+            return Vec::new();
+        }
+        let go = |j: SmartJob, t: &str| Row::Do(Job::Smart(j), t.into(), None);
+        vec![Row::Blank, Row::Head("SMART PLAYLIST".into(), String::new()), go(SmartJob::Change, "Change its rules"), go(SmartJob::Name, "Rename it"), go(SmartJob::Delete, "Delete it")]
+    }
+
+    /// Name, value and explanation of a row.
+    pub(super) fn smart_setting(&self, r: SmartRow) -> (&'static str, String, &'static str) {
+        let none = ("", String::new(), "");
+        let Some(l) = self.smart_open() else { return none };
+        match r {
+            SmartRow::Any => ("A song fits", if l.any { "any rule" } else { "all rules" }.into(), if l.any { "one of the rules is enough" } else { "when it keeps every rule" }),
+            SmartRow::Order => ("Order", l.order.told().0.into(), l.order.told().1),
+            SmartRow::Limit => ("At most", l.limit.told(), "the first ones in this order"),
+            SmartRow::Rule(i) | SmartRow::Words(i) => l.rules.get(i as usize).map_or(none, Rule::told),
+        }
+    }
+
+    pub fn smart_hints(&self, r: Option<&Row>) -> Vec<(&'static str, &'static str, Option<Key>, bool)> {
+        let esc = ("esc", "close", Some(Key::Esc), true);
+        let change = ("left/right", "change", None, true);
+        let out = ("x", "take this rule out", Some(Key::Char('x')), true);
+        match r {
+            Some(Row::Set(SetRow::Smart(SmartRow::Words(_)))) => vec![("enter", "type it anew", Some(Key::Enter), true), out, esc],
+            Some(Row::Set(SetRow::Smart(SmartRow::Rule(_)))) => vec![change, out, esc],
+            Some(Row::Set(_)) => vec![change, ("up/down", "move", None, true), esc],
+            _ => vec![("enter", "choose", Some(Key::Enter), true), ("up/down", "move", None, true), esc],
+        }
+    }
+
+    // ---- what keys and clicks do ----
+
+    pub(super) fn smart_change(&mut self, r: SmartRow, d: i32) {
+        if let SmartRow::Words(i) = r {
+            let (w, was) = match self.smart_open().and_then(|l| l.rules.get(i as usize)) {
+                Some(Rule::Artist(a)) => (Words::Artist(Some(i)), a.clone()),
+                Some(Rule::Title(t)) => (Words::Title(Some(i)), t.clone()),
+                _ => return,
+            };
+            self.ask(Ask::Smart(w));
+            self.path = was;
+            return;
+        }
+        self.smart_edit(|l| match r {
+            SmartRow::Any => l.any = !l.any,
+            SmartRow::Order => l.order.change(d),
+            SmartRow::Limit => l.limit.change(d),
+            SmartRow::Rule(i) | SmartRow::Words(i) => if let Some(r) = l.rules.get_mut(i as usize) { r.change(d) },
+        });
+    }
+
+    pub(super) fn smart_job(&mut self, j: SmartJob) {
+        match j {
+            SmartJob::New => self.overlay(Mode::Smart(View::New)),
+            SmartJob::Make(i) => {
+                let s = ready(i);
+                let (id, name) = (self.own.new_id(), self.smart_name(&s.name, 0));
+                self.smart.lists.all.push(Smart { id, name: name.clone(), ..s });
+                self.smart.unsaved = Some(self.t);
+                self.show_own();
+                if let Some(n) = self.shelves.iter().position(|f| f.id == ListId::Smart(id)) {
+                    self.open_list(n);
+                    self.go(1);
+                }
+                if i < READY.len() {
+                    self.say(format!("{name} is ready. Press O to change its rules."));
+                } else {
+                    self.overlay(Mode::Smart(View::Rules));
+                    self.smart_select(|r| matches!(r, Row::Do(Job::Smart(SmartJob::Add), ..)));
+                }
+            }
+            SmartJob::Change => {
+                self.close_all();
+                self.overlay(Mode::Smart(View::Rules));
+                self.smart_again();
+                self.smart_select(|r| matches!(r, Row::Set(SetRow::Smart(SmartRow::Rule(0) | SmartRow::Words(0)))));
+            }
+            SmartJob::Name => {
+                let name = self.smart_open().map(|l| l.name.clone()).unwrap_or_default();
+                self.ask(Ask::Smart(Words::Name));
+                self.path = name;
+            }
+            SmartJob::Delete => {
+                let Some(at) = self.smart_open().map(|l| l.id).and_then(|id| self.smart.lists.all.iter().position(|s| s.id == id)) else { return };
+                self.close_all();
+                let s = self.smart.lists.all.remove(at);
+                self.smart.unsaved = Some(self.t);
+                self.show_own();
+                self.say(format!("Deleted {}. Press u to undo.", cut(&s.name, 40)));
+                self.undo.push(Step::Smart(at, s));
+            }
+            SmartJob::Add => self.overlay(Mode::Smart(View::Add)),
+            SmartJob::Kind(i) => match KINDS.get(i).map(|k| k.0.clone()) {
+                Some(Rule::Artist(_)) => self.ask(Ask::Smart(Words::Artist(None))),
+                Some(Rule::Title(_)) => self.ask(Ask::Smart(Words::Title(None))),
+                Some(r) => self.smart_add(r),
+                None => {}
+            },
+            SmartJob::Done => self.close_all(),
+        }
+    }
+
+    /// Put the cursor on this row.
+    fn smart_select(&mut self, f: impl Fn(&Row) -> bool) {
+        if let Some(i) = self.rows(1).iter().position(f) {
+            self.sel[1] = i;
+            self.fix(1);
+        }
+    }
+
+    /// A rule was chosen: back to the rules, with the cursor on it.
+    fn smart_add(&mut self, r: Rule) {
+        let by_ear = r.by_ear();
+        if self.mode == Mode::Smart(View::Add) {
+            self.close_overlay();
+        }
+        let mut at = None;
+        self.smart_edit(|l| if l.rules.len() < RULES {
+            at = Some(l.rules.len());
+            l.rules.push(r);
+        });
+        if by_ear {
+            // The same as on the page where songs are described: now it is worth listening to them.
+            self.opened();
+        }
+        self.smart_select(|r| matches!(r, Row::Set(SetRow::Smart(s)) if s.rule().is_some() && s.rule() == at));
+    }
+
+    pub(super) fn smart_answer(&mut self, w: Words, text: String) {
+        let text = crate::playlist::tidy_name(&text);
+        if text.is_empty() {
+            return;
+        }
+        let (r, at) = match w {
+            Words::Name => {
+                let Some(id) = self.smart_open().map(|l| l.id) else { return };
+                let name = self.smart_name(&text, id);
+                self.smart_edit(|l| l.name = name.clone());
+                self.show_own();
+                let list = self.shared(List { from: self.list.from.clone(), name, tracks: self.list.tracks.clone() });
+                self.list = list;
+                return;
+            }
+            Words::Artist(at) => (Rule::Artist(text), at),
+            Words::Title(at) => (Rule::Title(text), at),
+        };
+        match at {
+            None => self.smart_add(r),
+            Some(i) => _ = self.smart_edit(|l| if let Some(old) = l.rules.get_mut(i as usize) { *old = r }),
+        }
+    }
+
+    /// Take the selected rule out. False when none is selected.
+    pub(super) fn smart_cut(&mut self) -> bool {
+        let at = match self.rows(1).get(self.sel[1]) {
+            Some(Row::Set(SetRow::Smart(r))) if self.focus == 1 => r.rule(),
+            _ => None,
+        };
+        let Some(i) = at else { return false };
+        if let Some((n, was)) = self.smart_edit(|l| if i < l.rules.len() { l.rules.remove(i); }) {
+            self.undo.push(Step::Smart(n, was));
+            self.say("The rule is out. Press u to undo.");
+        }
+        self.fix(1);
+        true
+    }
+
+    /// The key for taking something out, where smart playlists have a say in it.
+    pub(super) fn smart_drop(&mut self) -> bool {
+        if self.smart_cut() {
+            return true;
+        }
+        let song = self.focus == 1 && self.mode == Mode::List && self.smart_open().is_some();
+        if song {
+            self.say("This playlist fills itself, so no song can be taken out. Press O to change its rules.");
+        }
+        song
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::smart::Limit;
+    use crate::ui::draw::draw;
+
+    const NOW: u64 = 20_000 * DAY + 50_000;
+
+    fn song(i: usize) -> Track {
+        Track { service: [Service::Spotify, Service::YouTube][i % 2], id: format!("s{i}").into(), title: format!("Song {i}").into(), artist: if i < 10 { "Nirvana" } else { "Somebody" }.into(), secs: 200, cover: None }
+    }
+
+    fn app(n: usize) -> App {
+        let mut a = App::new(Settings::default(), Library { saved: (0..n).map(song).collect(), playlists: Vec::new(), ..Library::default() }, 7);
+        a.clock = NOW;
+        a.resize(160, 46);
+        pass(&mut a, 1.0);
+        a
+    }
+
+    /// The same as the main loop does.
+    fn pass(a: &mut App, ms: f64) {
+        for c in std::mem::take(&mut a.cmds) {
+            a.smart_heed(&c);
+            if let Cmd::Start(t, _) = c {
+                a.hear(Event::Started(t));
+            }
+        }
+        a.advance(ms, &[0.0; BANDS]);
+    }
+
+    fn seen(a: &App) -> String {
+        let s = draw(a, false);
+        (0..s.h).map(|y| s.row(y) + "\n").collect()
+    }
+
+    fn at(a: &App, f: impl Fn(&Row) -> bool) -> usize {
+        a.rows(1).iter().position(f).unwrap()
+    }
+
+    fn choose(a: &mut App, j: SmartJob) {
+        a.sel[1] = at(a, |r| matches!(r, Row::Do(Job::Smart(x), ..) if *x == j));
+        a.key(Key::Enter);
+    }
+
+    fn typed(a: &mut App, s: &str) {
+        s.chars().for_each(|c| a.key(Key::Char(c)));
+        a.key(Key::Enter);
+    }
+
+    /// From the page of playlists to the rules of a new one.
+    fn fresh(n: usize) -> App {
+        let mut a = app(n);
+        a.show_page(Page::Playlists);
+        choose(&mut a, SmartJob::New);
+        assert!(seen(&a).contains("Long not heard: songs you played"), "{}", seen(&a));
+        choose(&mut a, SmartJob::Make(3));
+        assert_eq!(a.mode, Mode::Smart(View::Rules));
+        a
+    }
+
+    fn rule(a: &mut App, f: impl Fn(&Rule) -> bool) {
+        choose(a, SmartJob::Add);
+        choose(a, SmartJob::Kind(KINDS.iter().position(|k| f(&k.0)).unwrap()));
+    }
+
+    #[test]
+    fn a_list_is_built_by_rules_and_plays() {
+        let mut a = fresh(30);
+        assert!(seen(&a).contains("30 songs now") && seen(&a).contains("Without a rule"), "{}", seen(&a));
+        rule(&mut a, |r| matches!(r, Rule::Artist(_)));
+        typed(&mut a, "nirvana");
+        assert!(a.mode == Mode::Smart(View::Rules) && seen(&a).contains("10 songs now"), "{}", seen(&a));
+        rule(&mut a, |r| matches!(r, Rule::From(_)));
+        assert!(seen(&a).contains("5 songs now") && seen(&a).contains("2 of 6"));
+        // The cursor is on the new rule, so the arrows change it at once.
+        a.key(Key::Right);
+        a.key(Key::Right);
+        assert!(seen(&a).contains("0 songs now") && seen(&a).contains("Apple Music"), "{}", seen(&a));
+        a.key(Key::Left);
+        a.sel[1] = at(&a, |r| matches!(r, Row::Set(SetRow::Smart(SmartRow::Any))));
+        a.key(Key::Right);
+        assert!(seen(&a).contains("any rule") && seen(&a).contains("20 songs now"), "{}", seen(&a));
+        // A typed rule is typed again.
+        a.sel[1] = at(&a, |r| matches!(r, Row::Set(SetRow::Smart(SmartRow::Words(0)))));
+        a.key(Key::Enter);
+        assert_eq!(a.path, "nirvana");
+        a.key(Key::Ctrl('u'));
+        typed(&mut a, "somebody");
+        assert!(seen(&a).contains("25 songs now"), "{}", seen(&a));
+        // Out with it, and back.
+        a.key(Key::Char('x'));
+        assert!(a.smart_open().unwrap().rules.len() == 1 && seen(&a).contains("15 songs now"));
+        a.key(Key::Char('u'));
+        assert!(a.smart_open().unwrap().rules.len() == 2 && seen(&a).contains("25 songs now"));
+        choose(&mut a, SmartJob::Name);
+        a.key(Key::Ctrl('u'));
+        typed(&mut a, "Mine");
+        choose(&mut a, SmartJob::Done);
+        assert!(a.mode == Mode::List && a.list.name == "Mine" && a.list.tracks.len() == 25);
+        // It plays like any other list, also from the left.
+        a.key(Key::Char('P'));
+        pass(&mut a, 20.0);
+        assert!(a.now() == a.list.tracks.first() && a.queue.upcoming().count() == 24);
+        assert_eq!(a.queue.context.as_ref().unwrap().list.from, a.shelves[a.open].id.key());
+        // No song can be taken out, and that is said.
+        a.key(Key::Char('x'));
+        assert!(a.list.tracks.len() == 25 && a.msg.contains("fills itself"));
+    }
+
+    #[test]
+    fn no_more_than_six_rules() {
+        let mut a = fresh(3);
+        (0..RULES).for_each(|_| rule(&mut a, |r| matches!(r, Rule::AtMost(_))));
+        assert!(!a.rows(1).iter().any(|r| matches!(r, Row::Do(Job::Smart(SmartJob::Add), ..))));
+        a.smart_add(Rule::Here(true));
+        assert_eq!(a.smart_open().unwrap().rules.len(), RULES);
+    }
+
+    #[test]
+    fn plays_and_new_songs_change_the_ready_ones() {
+        let mut a = app(20);
+        for i in 0..3 {
+            a.smart_job(SmartJob::Make(i));
+        }
+        let names: Vec<_> = a.smart.lists.all.iter().map(|s| s.name.clone()).collect();
+        assert_eq!(names, ["Most played", "Long not heard", "Added lately"]);
+        let id = |a: &App, i: usize| a.smart.lists.all[i].id;
+        let songs = |a: &App, i: usize| a.smart_songs(id(a, i)).iter().map(|t| t.id.to_string()).collect::<Vec<_>>();
+        assert!((0..3).all(|i| songs(&a, i).is_empty()));
+        assert!(a.mode == Mode::List && seen(&a).contains("No song fits these rules now") && seen(&a).contains("known since 4 October 2024"), "{}", seen(&a));
+        a.history.heard(&song(3), NOW - 70 * DAY);
+        a.history.heard(&song(4), NOW - DAY);
+        a.history.heard(&song(4), NOW);
+        assert_eq!((songs(&a, 0), songs(&a, 1)), (vec!["s4".to_string(), "s3".into()], vec!["s3".to_string()]));
+        // A song that is kept from now on is new, and the open list shows it by itself.
+        a.keep(&song(77));
+        pass(&mut a, 1500.0);
+        assert_eq!(a.list.tracks, [song(77)]);
+        a.clock += 29 * DAY;
+        pass(&mut a, 1500.0);
+        assert_eq!(a.list.tracks.len(), 1);
+        a.clock += DAY;
+        pass(&mut a, 1500.0);
+        assert!(a.list.tracks.is_empty());
+        // The same name again gets a number.
+        a.smart_job(SmartJob::Make(0));
+        assert_eq!(a.smart.lists.all[3].name, "Most played 2");
+    }
+
+    #[test]
+    fn songs_are_sorted_out_only_when_something_changed() {
+        let mut a = app(50);
+        a.smart_job(SmartJob::Make(0));
+        pass(&mut a, 1500.0);
+        let n = a.smart.sorted.get();
+        for _ in 0..300 {
+            pass(&mut a, 33.0);
+            draw(&a, true);
+        }
+        assert_eq!(a.smart.sorted.get(), n);
+        a.cmds.push(Cmd::SaveHistory);
+        (0..90).for_each(|_| pass(&mut a, 33.0));
+        assert_eq!(a.smart.sorted.get(), n + 1);
+        // Not on screen, it costs nothing.
+        a.show_page(Page::Home);
+        a.cmds.push(Cmd::SaveHistory);
+        (0..90).for_each(|_| pass(&mut a, 33.0));
+        assert_eq!(a.smart.sorted.get(), n + 1);
+    }
+
+    #[test]
+    fn a_list_is_frozen_exported_and_deleted() {
+        let mut a = app(12);
+        a.smart_job(SmartJob::Make(3));
+        a.smart_edit(|l| l.limit = Limit::Songs(10));
+        a.close_all();
+        a.key(Key::Char('O'));
+        assert!(seen(&a).contains("Change its rules") && seen(&a).contains("Freeze it"), "{}", seen(&a));
+        a.sel[1] = at(&a, |r| matches!(r, Row::Do(Job::Export(Format::Json), ..)));
+        a.key(Key::Enter);
+        assert!(matches!(a.cmds.last(), Some(Cmd::Export(p, _)) if p.tracks.len() == 10 && p.name == "Smart playlist"));
+        a.sel[1] = at(&a, |r| matches!(r, Row::Do(Job::CopyList, ..)));
+        a.key(Key::Enter);
+        assert!(a.own.all.len() == 1 && a.own.all[0].tracks.len() == 10 && a.own.all[0].name == "Smart playlist, 4 October 2024", "{}", a.own.all[0].name);
+        // The ordinary one is open now, and stays as it is.
+        assert!(a.smart_open().is_none() && a.own_open().is_some());
+        let n = a.shelves.iter().position(|f| matches!(f.id, ListId::Smart(_))).unwrap();
+        a.open_list(n);
+        a.key(Key::Char('O'));
+        choose(&mut a, SmartJob::Delete);
+        assert!(a.smart.lists.all.is_empty() && !a.shelves.iter().any(|f| matches!(f.id, ListId::Smart(_))));
+        a.key(Key::Char('u'));
+        assert_eq!(a.smart.lists.all.len(), 1);
+        assert!(a.shelves.iter().any(|f| matches!(f.id, ListId::Smart(_))) && a.own.all.len() == 1);
+    }
+
+    #[test]
+    fn songs_nobody_heard_are_counted_and_listening_begins() {
+        let mut a = fresh(8);
+        assert_eq!(a.set.listen, None);
+        rule(&mut a, |r| matches!(r, Rule::Mood(_)));
+        let s = seen(&a);
+        assert!(s.contains("0 songs now") && s.contains("8 songs are left out") && s.contains("soft, little going on"), "{s}");
+        assert_eq!(a.set.listen, Some(true));
+    }
+
+    #[test]
+    fn every_size_shows_the_rules_and_the_mouse_takes_one_out() {
+        for (w, h) in [(64, 18), (84, 24), (120, 30), (209, 52)] {
+            for pics in [false, true] {
+                let mut a = fresh(5);
+                a.resize(w, h);
+                rule(&mut a, |r| matches!(r, Rule::Rest(_)));
+                let s = draw(&a, pics);
+                assert!((0..h).any(|y| s.row(y).contains("Not played for") && s.row(y).contains("30 days")), "{w}x{h}");
+                let (row, has) = (a.sel[1], |act: Act| s.hits.iter().any(|h| h.act == act));
+                assert!(has(Act::Step(row, 1)) && has(Act::Button(1, row)), "{w}x{h}");
+                a.click(Act::Step(row, 1), 0.0);
+                assert_eq!(a.smart_open().unwrap().rules, [Rule::Rest(60)], "{w}x{h}");
+                a.click(Act::Button(1, row), 0.0);
+                assert!(a.smart_open().unwrap().rules.is_empty(), "{w}x{h}");
+            }
+        }
+    }
+
+    /// The whole way with 5,000 songs of every kind: cargo test --release, or with -- --nocapture to see it.
+    #[test]
+    fn five_thousand_songs_of_the_app_are_quick() {
+        let mut a = app(4000);
+        a.music = (0..1000).map(|i| local::Song { path: format!("D:\\Music\\Artist\\Album\\{i:04} Song.mp3").into(), title: format!("File {i}"), artist: "Me".into(), album: String::new(), number: 0, secs: 200, size: 1, changed: 1 }).collect();
+        (0..2000).for_each(|i| a.history.heard(&song(i), NOW - DAY));
+        a.smart_job(SmartJob::Make(3));
+        a.smart_edit(|l| (l.any, l.limit, l.rules) = (true, Limit::All, vec![Rule::Artist("me".into()), Rule::Title("song 1".into()), Rule::Mood(crate::smart::Feel::Calm), Rule::Longer(900), Rule::AtLeast(1), Rule::Here(true)]));
+        let id = a.smart_open().unwrap().id;
+        let best = (0..8).map(|_| {
+            let at = std::time::Instant::now();
+            assert!(a.smart_songs(id).len() == 3000);
+            at.elapsed()
+        }).min().unwrap();
+        println!("the app, 5000 songs, 6 rules: {best:?}");
+        assert!(best.as_millis() < 20, "{best:?}");
+    }
+}

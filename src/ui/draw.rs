@@ -245,6 +245,7 @@ impl Draw<'_> {
             Mode::Lyrics => "Lyrics",
             Mode::Focus => "Focus",
             Mode::Describe => "Describe it",
+            Mode::Smart(_) => "Smart playlist",
             _ => "",
         };
         // The pages side by side, where there is room for their names.
@@ -548,9 +549,11 @@ impl Draw<'_> {
                 let f = &a.shelves[*n];
                 let playing = a.queue.context.as_ref().is_some_and(|c| c.list.from == f.id.key());
                 let open = a.carry.as_ref().is_some_and(|c| matches!((c.over, &f.id), (Some(Target::Own(id)), super::app::ListId::Own(own)) if id == *own)) || playing;
-                self.s.text(from, y, room.saturating_sub(3), &f.name, if open && !sel { ink(Fg).bold() } else { ink(if open { Fg } else { Dim }) });
+                self.s.text(from, y, room.saturating_sub(if p == 1 && matches!(f.id, super::app::ListId::Smart(_)) { 7 } else { 3 }), &f.name, if open && !sel { ink(Fg).bold() } else { ink(if open { Fg } else { Dim }) });
                 if playing {
                     self.icon(end - 2, y, Icon::Note, "on", ink(H3));
+                } else if p == 1 && matches!(f.id, super::app::ListId::Smart(_)) {
+                    self.s.right(end, y, "smart", ink(Dim));
                 }
             }
             Row::Fold(g) => {
@@ -632,6 +635,13 @@ impl Draw<'_> {
             Row::Set(e) => {
                 let (name, value, about) = a.setting(*e);
                 self.s.text(from, y, 14, name, ink(Fg));
+                // A rule can be taken out with the mouse.
+                let room = if matches!(e, SetRow::Smart(r) if r.rule().is_some()) {
+                    let n = if self.s.pics { 2 } else { 3 };
+                    self.icon(end - n, y, Icon::Cross, "cut", ink(Dim));
+                    self.s.hit(end - n - 1, y, n + 1, Act::Button(p, i));
+                    room.saturating_sub(5)
+                } else { room };
                 let at = from + 16;
                 if App::steps(*e) {
                     let n = if self.s.pics { 2 } else { 4 };
@@ -1278,8 +1288,9 @@ impl Draw<'_> {
                     vec![("enter", what, Some(Enter), true), ("up/down", "move", None, true), esc]
                 }
                 (_, Mode::Practice) => vec![("left/right", "change", None, true), ("enter", "back to normal", Some(Enter), true), ("X", "repeat a part", Some(Char('X')), true), esc],
+                (_, Mode::Smart(_)) => a.smart_hints(r),
                 (_, Mode::Describe) if !song => vec![("enter", "choose", Some(Enter), true), ("W", "describe anew", Some(Char('W')), true), esc],
-                (_, m) => vec![("enter", "play", Some(Enter), song), ("a", "add", Some(Char('a')), song), ("A", "play next", Some(Char('A')), song), ("f", "keep", Some(Char('f')), song), ("d", "save", Some(Char('d')), song), ("o", "to playlist", Some(Char('o')), song), ("O", "copy, export", Some(Char('O')), m == Mode::List), if matches!(m, Mode::Search | Mode::Describe) { esc } else { tab }],
+                (_, m) => vec![("enter", "play", Some(Enter), song), ("a", "add", Some(Char('a')), song), ("A", "play next", Some(Char('A')), song), ("f", "keep", Some(Char('f')), song), ("d", "save", Some(Char('d')), song), ("o", "to playlist", Some(Char('o')), song), ("O", if m == Mode::List && a.smart_open().is_some() { "change rules" } else { "copy, export" }, Some(Char('O')), m == Mode::List), if matches!(m, Mode::Search | Mode::Describe) { esc } else { tab }],
             }
         };
         let end = if a.typing == Typing::No {
