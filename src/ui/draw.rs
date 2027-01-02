@@ -13,6 +13,7 @@ use crate::energy;
 use crate::model::{Service, Track, clock};
 use crate::queue::Repeat;
 
+mod buds;
 mod focus;
 mod podcast;
 mod tube;
@@ -254,6 +255,7 @@ impl Draw<'_> {
             Mode::OfflineTitles => "Titles",
             Mode::Scrobble => "Send what you play",
             Mode::Smart(_) => "Smart playlist",
+            Mode::Buds => "Headphones and speakers",
             _ => "",
         };
         // The pages side by side, where there is room for their names.
@@ -1320,7 +1322,7 @@ impl Draw<'_> {
                 (_, Mode::Focus) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("up/down", "move", None, true), esc],
                 (_, Mode::OfflineTitles) => vec![("up/down", "move", None, true), esc],
                 (_, Mode::Offline) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, matches!(r, Some(Row::Set(_)))), ("up/down", "move", None, true), esc],
-                (_, Mode::Accounts | Mode::Scrobble) => vec![("enter", "choose", Some(Enter), true), esc],
+                (_, Mode::Accounts | Mode::Scrobble | Mode::Buds) => vec![("enter", "choose", Some(Enter), true), esc],
                 (_, Mode::Practice) if matches!(r, Some(Row::Set(SetRow::Loop))) => {
                     let what = match a.practice.part {
                         None => "mark the start",
@@ -1335,12 +1337,14 @@ impl Draw<'_> {
                 (_, m) => vec![("enter", "play", Some(Enter), song), ("a", "add", Some(Char('a')), song), ("A", "play next", Some(Char('A')), song), ("f", "keep", Some(Char('f')), song), ("d", "save", Some(Char('d')), song), ("o", "to playlist", Some(Char('o')), song), ("O", if m == Mode::List && a.smart_open().is_some() { "change rules" } else { "copy, export" }, Some(Char('O')), m == Mode::List), if matches!(m, Mode::Search | Mode::Describe) { esc } else { tab }],
             }
         };
+        // It stays while somebody types, at the same place.
+        let output = self.output(a.w - 14, y);
         let end = if a.typing == Typing::No {
             let s = self.s.right(a.w - 2, y, "all keys", th.pen(Dim));
             self.s.text(s - 2, y, 1, "?", th.pen(Accent).bold());
             self.s.hit(s - 3, y, 12, Act::Key(Char('?')));
             // What came while Home is open waits. This stays for as long as it does.
-            let mut end = s - 4;
+            let mut end = output;
             if a.mode == Mode::Page(Page::Home) && a.artists.held() {
                 let s = self.s.right(end, y, "new music", th.pen(Dim));
                 self.s.text(s - 2, y, 1, "H", th.pen(Accent).bold());
@@ -1348,6 +1352,8 @@ impl Draw<'_> {
                 end = s - 4;
             }
             end
+        } else if output < a.w - 14 {
+            output
         } else {
             a.w - 1
         };

@@ -4,6 +4,7 @@ use super::paint::{cut, width};
 use super::theme::{self, THEMES};
 use super::vis::{self, BANDS};
 mod apple;
+pub mod buds;
 mod hearing;
 mod mend;
 mod pages;
@@ -214,6 +215,8 @@ pub enum Cmd {
     Scrobble(crate::scrobble::Order),
     /// Something about podcasts.
     Pod(crate::podcast::Order),
+    /// Something about the headphones.
+    Buds(crate::buds::link::Order),
 }
 
 #[derive(Clone, Debug)]
@@ -280,6 +283,8 @@ pub enum Event {
     Offline(Box<crate::keep::News>),
     Scrobble(crate::scrobble::News),
     Pod(crate::podcast::News),
+    /// The output, its batteries and its switches.
+    Buds(crate::buds::link::News),
 }
 
 /// The pages of the middle pane.
@@ -407,6 +412,8 @@ pub enum Mode {
     Scrobble,
     /// The rules of a smart playlist.
     Smart(smart::View),
+    /// The headphones or speakers that play now.
+    Buds,
 }
 
 /// What the line at the top asks for when it isn't a search.
@@ -574,6 +581,7 @@ pub enum Job {
     Scrobble(scrobble::ScrobbleJob),
     Smart(smart::SmartJob),
     Pod(podcast::PodJob),
+    Buds(buds::BudsJob),
 }
 
 /// What to do with a description.
@@ -935,6 +943,7 @@ pub struct App {
     pub scrobble: scrobble::Scrobble,
     smart: smart::Smarts,
     pub pods: podcast::Pods,
+    buds: buds::Buds,
 }
 
 fn count(n: usize, one: &str) -> String {
@@ -1106,6 +1115,7 @@ impl App {
             scrobble: Default::default(),
             smart: Default::default(),
             pods: Default::default(),
+            buds: Default::default(),
             set,
             library,
             apple: Default::default(),
@@ -1335,6 +1345,7 @@ impl App {
                 Mode::OfflineTitles => self.offline_titles(),
                 Mode::Scrobble => self.scrobble_rows(),
                 Mode::Smart(v) => self.smart_rows(v),
+                Mode::Buds => self.buds_rows(),
             }),
         }
     }
@@ -3482,6 +3493,12 @@ impl App {
             Key::Char('Y') if self.as_it_is() => {}
             Key::Char('Y') => self.overlay(Mode::Practice),
             Key::Char('N') => self.overlay(Mode::Focus),
+            Key::Char('U') => {
+                self.overlay(Mode::Buds);
+                if self.mode == Mode::Buds {
+                    self.cmds.push(Cmd::Buds(crate::buds::link::Order::Again));
+                }
+            }
             Key::Char('o') => match self.song() {
                 Some((t, _)) => {
                     self.adding = vec![t];
@@ -3888,6 +3905,7 @@ impl App {
             Event::Mixed(t) => self.mixed(t),
             Event::Scrobble(n) => self.scrobble_news(n),
             Event::Pod(n) => self.pod_news(n),
+            Event::Buds(n) => self.buds_news(n),
             Event::Prepared(t) => {
                 if self.prep.as_ref().is_some_and(|p| p.0 == t) {
                     self.prep = Some((t, Ready::Yes));
@@ -4261,6 +4279,7 @@ impl App {
         self.follow_tick();
         self.offline_step();
         self.smart_tick();
+        self.buds_tick();
         if let Some(a) = self.asked {
             let (text, link) = (self.text.trim().to_string(), self.is_link());
             let ask = !text.is_empty() && (!link || self.link_song().is_some());
@@ -4381,6 +4400,7 @@ const HELP_A: &[(&str, &str)] = &[
     ("Y", "speed and pitch"),
     ("s  r", "shuffle, repeat"),
     ("in E", "hearing profile, for each ear"),
+    ("U", "headphones: battery, noise cancelling"),
     ("N", "focus: work and breaks in turns"),
 ];
 const HELP_B: &[(&str, &str)] = &[

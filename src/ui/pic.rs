@@ -25,6 +25,13 @@ pub enum Icon {
     Muted,
     Search,
     Note,
+    /// The kinds of output.
+    Speakers,
+    Wired,
+    Usb,
+    Screen,
+    Wireless,
+    Buds,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -85,6 +92,26 @@ fn icon(i: Icon, x: f32, y: f32) -> bool {
             let body = inside(x, y, 0.08, 0.37, 0.3, 0.63, 0.03) || (x > 0.2 && x < 0.46 && (y - 0.5).abs() < 0.1 + (x - 0.2) * 0.9);
             let side = if i == Icon::Muted { stroke(x, y, (0.6, 0.38), (0.86, 0.62), 0.05) || stroke(x, y, (0.86, 0.38), (0.6, 0.62), 0.05) } else { x > 0.5 && (y - 0.5).abs() < (x - 0.36) * 1.1 && (ring(0.42, 0.5, 0.2, 0.045) || ring(0.42, 0.5, 0.38, 0.045)) };
             body || side
+        }
+        Icon::Speakers => inside(x, y, 0.24, 0.08, 0.76, 0.92, 0.08) && (x - 0.5).hypot(y - 0.27) > 0.09 && !ring(0.5, 0.63, 0.155, 0.045),
+        // Cups and a bow over the head. The cable hangs on one of them; without one, the sound comes through the air.
+        Icon::Wired | Icon::Wireless => {
+            let y = if i == Icon::Wired { y + 0.06 } else { y };
+            let bow = ring(0.5, 0.5, 0.36, 0.05) && y < 0.52;
+            let cups = inside(x, y, 0.1, 0.5, 0.3, 0.82, 0.07) || inside(x, y, 0.7, 0.5, 0.9, 0.82, 0.07);
+            let more = if i == Icon::Wired { stroke(x, y, (0.2, 0.8), (0.2, 0.96), 0.04) || stroke(x, y, (0.2, 0.96), (0.6, 0.96), 0.04) } else { y < 0.66 && (y - 0.7).abs() > (x - 0.5).abs() * 0.9 && (ring(0.5, 0.7, 0.14, 0.035) || ring(0.5, 0.7, 0.26, 0.035)) };
+            bow || cups || more
+        }
+        Icon::Usb => {
+            let stem = stroke(x, y, (0.5, 0.2), (0.5, 0.8), 0.045) || (y > 0.06 && y < 0.24 && (x - 0.5).abs() < (y - 0.06) * 0.62);
+            let arms = stroke(x, y, (0.5, 0.66), (0.26, 0.52), 0.04) || stroke(x, y, (0.26, 0.52), (0.26, 0.4), 0.04) || stroke(x, y, (0.5, 0.56), (0.74, 0.42), 0.04) || stroke(x, y, (0.74, 0.42), (0.74, 0.34), 0.04);
+            stem || arms || (x - 0.5).hypot(y - 0.84) < 0.1 || (x - 0.26).hypot(y - 0.37) < 0.085 || inside(x, y, 0.66, 0.24, 0.82, 0.4, 0.01)
+        }
+        Icon::Screen => (inside(x, y, 0.06, 0.16, 0.94, 0.74, 0.06) && !inside(x, y, 0.15, 0.25, 0.85, 0.65, 0.02)) || stroke(x, y, (0.32, 0.86), (0.68, 0.86), 0.045),
+        // Two earbuds with their stems, one the mirror of the other.
+        Icon::Buds => {
+            let x = (x - 0.5).abs();
+            (x - 0.24).hypot(y - 0.32) < 0.16 || inside(x, y, 0.26, 0.3, 0.4, 0.86, 0.07) || inside(x, y, 0.05, 0.25, 0.2, 0.39, 0.05)
         }
         Icon::Search => ring(0.43, 0.43, 0.26, 0.06) || stroke(x, y, (0.63, 0.63), (0.84, 0.84), 0.07),
         Icon::Note => ((x - 0.34) / 0.15).hypot((y - 0.76) / 0.11) < 1.0 || stroke(x, y, (0.45, 0.74), (0.45, 0.16), 0.045) || stroke(x, y, (0.45, 0.18), (0.74, 0.34), 0.06),

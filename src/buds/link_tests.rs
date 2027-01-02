@@ -1,0 +1,401 @@
+use super::*;
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::sync::Mutex;
+
+/// What the made-up PC and its earphones do. No sound, no Bluetooth, and time only passes when a test says so.
+#[derive(Default)]
+struct Made {
+    now: Duration,
+    output: Option<Output>,
+    /// Which services are refused, and why. The others work.
+    no: HashMap<u128, No>,
+    opened: Vec<u128>,
+    /// What the earphones say next, and what was sent to them.
+    says: VecDeque<Vec<u8>>,
+    sent: Vec<Vec<u8>>,
+    /// They hang up.
+    ends: bool,
+    full: usize,
+    noise: Option<Control>,
+    refuses: bool,
+}
+
+#[derive(Clone, Default)]
+struct Fake(Arc<Mutex<Made>>);
+
+struct Cable(Arc<Mutex<Made>>);
+
+impl Read for Cable {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let mut m = self.0.lock().unwrap();
+        match m.says.pop_front() {
+            Some(s) => {
+                b[..s.len()].copy_from_slice(&s);
+                Ok(s.len())
+            }
+            None if m.ends => Ok(0),
+            None => Err(ErrorKind::WouldBlock.into()),
+        }
+    }
+}
+
+impl Write for Cable {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().sent.push(b.into());
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A language of letters: `l80` and so on are batteries, `n1` the noise control.
+struct Letters;
+
+impl Talk for Letters {
+    fn services(&self) -> Vec<u128> {
+        vec![1, 2]
+    }
+    fn hello(&mut self) -> Vec<Vec<u8>> {
+        vec![b"hello".to_vec()]
+    }
+    fn read(&mut self, bytes: &[u8], s: &mut State) -> Vec<Vec<u8>> {
+        let n = bytes[1..].iter().fold(0u8, |n, b| n.wrapping_mul(10).wrapping_add(b.wrapping_sub(b'0')));
+        let c = Some(Charge { percent: n, charging: false });
+        match bytes[0] {
+            b'l' => s.left = c,
+            b'r' => s.right = c,
+            b'c' => s.case = c,
+            b'n' => s.controls = vec![Control { what: What::Noise, choices: vec!["Off", "On"], now: Some(n as usize) }],
+            b'f' => return vec![vec![0; 10]; 500],
+            b'w' => s.worn = Some([true, false]),
+            _ => {}
+        }
+        vec![]
+    }
+    fn set(&mut self, _: What, choice: usize, _: &State) -> Vec<Vec<u8>> {
+        vec![format!("set{choice}").into_bytes()]
+    }
+    fn ask(&mut self) -> Vec<Vec<u8>> {
+        vec![b"ask".to_vec()]
+    }
+}
+
+impl World for Fake {
+    fn id(&self) -> Option<String> {
+        self.0.lock().unwrap().output.as_ref().map(|o| o.id.clone())
+    }
+    fn look(&self) -> Option<Output> {
+        let mut m = self.0.lock().unwrap();
+        m.full += 1;
+        m.output.clone()
+    }
+    fn talk(&self, o: &Output) -> Option<Box<dyn Talk>> {
+        o.name.starts_with("Letters").then(|| Box::new(Letters) as _)
+    }
+    fn open(&self, _: u64, service: u128) -> Result<Box<dyn Wire>, No> {
+        let mut m = self.0.lock().unwrap();
+        m.opened.push(service);
+        m.no.get(&service).map_or(Ok(Box::new(Cable(self.0.clone())) as _), |no| Err(*no))
+    }
+    fn now(&self) -> Duration {
+        self.0.lock().unwrap().now
+    }
+    fn listen(&self, _: &Output, _: &AtomicBool, say: &dyn Fn(State)) {
+        say(State { case: Some(Charge { percent: 50, charging: true }), ..State::default() });
+    }
+    fn noise(&self) -> Option<Control> {
+        self.0.lock().unwrap().noise.clone()
+    }
+    fn set_noise(&self, choice: usize) -> Result<(), String> {
+        let mut m = self.0.lock().unwrap();
+        if m.refuses {
+            return Err("No.".into());
+        }
+        m.noise.as_mut().unwrap().now = Some(choice);
+        Ok(())
+    }
+}
+
+fn bt(name: &str, address: u64) -> Option<Output> {
+    Some(Output { id: format!("{{{address}}}"), kind: Kind::Wireless, name: name.into(), address: Some(address), services: vec![], product: None, battery: Some(70) })
+}
+
+/// The thread that looks, stepped by hand. Connections run on their own threads, as in the program.
+struct Bench {
+    f: Fake,
+    w: Watch,
+    rx: Receiver<In>,
+    news: Vec<News>,
+}
+
+impl Bench {
+    fn new(o: Option<Output>) -> Bench {
+        let f = Fake::default();
+        f.0.lock().unwrap().now = Duration::from_secs(1000);
+        f.0.lock().unwrap().output = o;
+        let (tx, rx) = channel();
+        Bench { w: Watch::new(Arc::new(f.clone()), tx, true), f, rx, news: vec![] }
+    }
+    fn step(&mut self, m: Option<In>) {
+        let all = Mutex::new(vec![]);
+        self.w.step(m, &|n| all.lock().unwrap().push(n));
+        self.news.extend(all.into_inner().unwrap());
+    }
+    fn order(&mut self, o: Order) {
+        self.step(Some(In::Order(o)));
+    }
+    fn with<T>(&self, f: impl FnOnce(&mut Made) -> T) -> T {
+        f(&mut self.f.0.lock().unwrap())
+    }
+    fn later(&mut self, secs: u64) {
+        self.with(|m| m.now += Duration::from_secs(secs));
+    }
+    /// Go on until this is so.
+    fn until(&mut self, what: &str, ok: impl Fn(&Bench) -> bool) {
+        for _ in 0..250 {
+            if ok(self) {
+                return;
+            }
+            let m = self.rx.recv_timeout(Duration::from_millis(20)).ok();
+            self.step(m);
+        }
+        panic!("never: {what}; {:?}", self.w.view);
+    }
+    fn says(&mut self, t: &str) {
+        self.with(|m| m.says.push_back(t.into()));
+    }
+    fn on(o: &str) -> Bench {
+        let mut b = Bench::new(bt(o, 1));
+        b.says("l80");
+        b.until("connected", |b| b.w.view.line == Line::On);
+        b
+    }
+    fn sent(&self, t: &str) -> usize {
+        self.with(|m| m.sent.iter().filter(|s| &s[..] == t.as_bytes()).count())
+    }
+}
+
+#[test]
+fn speakers_are_told_and_nothing_is_opened() {
+    let mut b = Bench::new(Some(Output { kind: Kind::Speakers, address: None, ..bt("Speakers", 1).unwrap() }));
+    b.step(None);
+    assert!(b.with(|m| m.opened.is_empty()));
+    assert!(matches!(&b.news[..], [News::Moved { was: None, now: Some(d) }, News::View(v)] if d.key == "{1}" && v.kind() == Some(Kind::Speakers) && v.line == Line::None));
+    // Nothing new, nothing told.
+    b.later(2);
+    b.step(None);
+    assert_eq!(b.news.len(), 2);
+}
+
+#[test]
+fn an_unknown_brand_gets_nothing_sent() {
+    let mut b = Bench::new(bt("Other", 1));
+    b.step(None);
+    assert!(b.w.view.line == Line::None && b.w.call.is_none() && b.with(|m| m.opened.is_empty() && m.sent.is_empty()));
+    assert_eq!(b.w.view.output.as_ref().unwrap().battery, Some(70));
+}
+
+#[test]
+fn batteries_keep_the_time_they_were_heard() {
+    let mut b = Bench::on("Letters");
+    b.says("c60");
+    b.until("case", |b| b.w.view.parts[2].is_some());
+    let case = b.w.view.parts[2];
+    assert_eq!(case, Some(Heard { charge: Charge { percent: 60, charging: false }, at: 1000 }));
+    assert_eq!(b.w.view.kind(), Some(Kind::Buds));
+    (0..5).for_each(|_| { b.later(10); b.step(None); std::thread::sleep(Duration::from_millis(200)) });
+    b.says("l79");
+    b.until("left", |b| b.w.view.parts[0].is_some_and(|h| h.charge.percent == 79));
+    assert_eq!((b.w.view.parts[2], b.w.view.parts[0].unwrap().at), (case, 1050), "the case said nothing new");
+    // 255 and the like mean unknown.
+    b.says("l255");
+    b.says("w");
+    b.until("worn", |b| b.w.view.worn == Some([true, false]));
+    assert_eq!(b.w.view.parts[0].unwrap().charge.percent, 79);
+}
+
+#[test]
+fn a_switch_counts_when_the_earphones_confirm_it() {
+    let mut b = Bench::on("Letters");
+    b.order(Order::Set(What::Noise, 1));
+    b.until("no such switch", |b| b.news.iter().any(|n| matches!(n, News::Unheeded(_))));
+    assert_eq!(b.sent("set1"), 0);
+    b.says("n0");
+    b.until("noise", |b| !b.w.view.controls.is_empty());
+    b.news.clear();
+    b.order(Order::Set(What::Noise, 7));
+    b.until("no such choice", |b| b.news.iter().any(|n| matches!(n, News::Unheeded(_))));
+    b.order(Order::Set(What::Noise, 1));
+    b.until("wish", |b| b.w.view.wish == Some((What::Noise, 1)));
+    assert_eq!(b.w.view.controls[0].now, Some(0), "not before they say so");
+    b.says("n1");
+    b.until("done", |b| b.w.view.wish.is_none() && b.w.view.controls[0].now == Some(1));
+    assert_eq!((b.sent("set1"), b.sent("set7")), (1, 0));
+    // No word about it: it is read back once, and then told.
+    b.news.clear();
+    b.order(Order::Set(What::Noise, 0));
+    b.until("wish", |b| b.w.view.wish.is_some());
+    let asks = b.sent("ask");
+    b.later(2);
+    b.until("read back", |b| b.sent("ask") == asks + 1);
+    b.later(4);
+    b.until("told", |b| b.news.iter().any(|n| matches!(n, News::Unheeded(What::Noise))));
+    assert!(b.w.view.wish.is_none() && b.w.view.controls[0].now == Some(1));
+}
+
+#[test]
+fn a_held_line_is_tried_again_slowly() {
+    let mut b = Bench::new(bt("Letters", 1));
+    b.with(|m| m.no = HashMap::from([(1, No::Unknown), (2, No::Refused)]));
+    b.until("refused", |b| b.w.view.line == Line::Waiting(No::Refused));
+    assert_eq!(b.with(|m| m.opened.clone()), [1, 2], "each service once, in order");
+    let tries = |b: &Bench| b.with(|m| m.opened.len()) / 2;
+    let wait = |b: &mut Bench, secs: u64| (0..secs / 10).for_each(|_| { b.later(10); b.step(None) });
+    wait(&mut b, 20);
+    assert_eq!(tries(&b), 1);
+    wait(&mut b, 10);
+    b.until("second try", |b| tries(b) == 2 && b.w.call.is_none());
+    wait(&mut b, 290);
+    assert_eq!(tries(&b), 2);
+    wait(&mut b, 10);
+    b.until("third try", |b| tries(b) == 3 && b.w.call.is_none());
+    // By hand it is tried at once.
+    b.with(|m| m.no.clear());
+    b.says("l80");
+    b.order(Order::Again);
+    b.until("connected", |b| b.w.view.line == Line::On);
+}
+
+#[test]
+fn the_line_goes_when_the_output_changes() {
+    let mut b = Bench::on("Letters");
+    let stop = b.w.call.as_ref().unwrap().stop.clone();
+    // For calls Windows has a second output on the same earphones.
+    b.with(|m| m.output.as_mut().unwrap().id = "calls".into());
+    b.later(2);
+    b.step(None);
+    assert!(!stop.load(Relaxed) && b.w.view.parts[0].is_some());
+    b.news.clear();
+    b.with(|m| m.output = Some(Output { kind: Kind::Speakers, address: None, ..bt("Speakers", 1).unwrap() }));
+    b.later(2);
+    b.step(None);
+    assert!(stop.load(Relaxed) && b.w.view.parts == [None; 4] && b.w.view.controls.is_empty());
+    assert!(matches!(&b.news[0], News::Moved { was: Some(a), now: Some(n) } if a.key == "bluetooth:000000000001" && n.kind == Kind::Speakers));
+    // What the old line still says is about other earphones.
+    let n = b.w.number;
+    b.step(Some(In::Said(n, Said::State(Box::new(State::default()), [Some(Heard { charge: Charge { percent: 1, charging: false }, at: 1 }); 4], None))));
+    assert_eq!(b.w.view.parts, [None; 4]);
+    b.until("the thread ends", |b| b.w.hanging.load(Relaxed) == 0);
+}
+
+#[test]
+fn a_sleep_of_the_pc_ends_the_line() {
+    let mut b = Bench::on("Letters");
+    let first = b.w.number;
+    b.with(|m| m.now += Duration::from_secs(3600));
+    b.step(None);
+    assert!(b.w.call.is_none());
+    b.says("l50");
+    b.later(2);
+    b.until("connected anew", |b| b.w.number > first && b.w.view.line == Line::On);
+}
+
+#[test]
+fn earphones_that_hang_up_or_say_nothing_are_left_alone() {
+    let mut b = Bench::on("Letters");
+    b.with(|m| m.ends = true);
+    b.until("lost", |b| b.w.view.line == Line::Waiting(No::Lost));
+    assert!(b.w.view.parts[0].is_some(), "the last number stays, with its time");
+    let mut b = Bench::new(bt("Letters", 1));
+    b.says("x");
+    b.until("hello", |b| b.sent("hello") == 1);
+    assert_eq!(b.w.view.line, Line::Connecting);
+    (0..2).for_each(|_| { std::thread::sleep(Duration::from_millis(200)); b.later(9); b.step(None) });
+    b.until("silent", |b| b.w.view.line == Line::Waiting(No::Silent));
+}
+
+#[test]
+fn a_flood_of_answers_is_cut_off() {
+    let mut b = Bench::on("Letters");
+    b.says("f");
+    b.says("r70");
+    b.until("right", |b| b.w.view.parts[1].is_some());
+    assert_eq!(b.with(|m| m.sent.iter().filter(|s| s.len() == 10).count()), MESSAGES);
+}
+
+#[test]
+fn it_can_be_switched_off() {
+    let mut b = Bench::on("Letters");
+    b.order(Order::Talk(false));
+    assert!(b.w.call.is_none() && b.w.view.line == Line::Off);
+    b.news.clear();
+    b.order(Order::Set(What::Noise, 1));
+    assert!(matches!(b.news[..], [News::Unheeded(What::Noise)]));
+    let n = b.with(|m| m.opened.len());
+    (0..40).for_each(|_| { b.later(10); b.step(None) });
+    assert_eq!(b.with(|m| m.opened.len()), n);
+    b.says("l80");
+    b.order(Order::Talk(true));
+    b.until("connected", |b| b.w.view.line == Line::On);
+}
+
+#[test]
+fn airpods_are_listened_to_and_switched_by_the_other_program() {
+    let mut b = Bench::new(bt("Somebody's AirPods", 1));
+    b.until("case", |b| b.w.view.parts[2].is_some());
+    assert!(b.w.view.line == Line::Listening && b.w.view.controls.is_empty() && b.with(|m| m.opened.is_empty()));
+    b.with(|m| m.noise = Some(Control { what: What::Noise, choices: vec!["Off", "On"], now: None }));
+    b.order(Order::Again);
+    b.until("offered", |b| !b.w.view.controls.is_empty());
+    b.order(Order::Set(What::Noise, 1));
+    b.until("switched", |b| b.w.view.controls.first().is_some_and(|c| c.now == Some(1)) && b.w.view.wish.is_none());
+    b.with(|m| m.refuses = true);
+    b.order(Order::Set(What::Noise, 0));
+    b.until("told", |b| b.news.iter().any(|n| matches!(n, News::Trouble(e) if e == "No.")));
+    b.until("as it was", |b| b.w.view.controls.first().is_some_and(|c| c.now == Some(1)) && b.w.view.wish.is_none());
+}
+
+#[test]
+fn everything_is_read_only_now_and_then() {
+    let mut b = Bench::new(bt("Other", 1));
+    (0..30).for_each(|_| { b.step(None); b.later(2) });
+    assert_eq!(b.with(|m| m.full), 2);
+}
+
+#[test]
+fn a_hanging_connection_holds_nothing_up() {
+    /// Connecting never comes back while the test runs.
+    struct Hangs(Fake, Mutex<Receiver<()>>);
+    impl World for Hangs {
+        fn id(&self) -> Option<String> { self.0.id() }
+        fn look(&self) -> Option<Output> { self.0.look() }
+        fn talk(&self, o: &Output) -> Option<Box<dyn Talk>> { self.0.talk(o) }
+        fn open(&self, _: u64, _: u128) -> Result<Box<dyn Wire>, No> {
+            let _ = self.1.lock().unwrap().recv();
+            Err(No::Refused)
+        }
+        fn now(&self) -> Duration { self.0.now() }
+        fn listen(&self, _: &Output, _: &AtomicBool, _: &dyn Fn(State)) {}
+        fn noise(&self) -> Option<Control> { None }
+        fn set_noise(&self, _: usize) -> Result<(), String> { Ok(()) }
+    }
+    let f = Fake::default();
+    f.0.lock().unwrap().now = Duration::from_secs(1000);
+    f.0.lock().unwrap().output = bt("Letters", 1);
+    let (let_go, rx) = channel();
+    let (tx, _in) = channel();
+    let mut w = Watch::new(Arc::new(Hangs(f.clone(), Mutex::new(rx))), tx, true);
+    let from = std::time::Instant::now();
+    for i in 0..20 {
+        // Another pair each time: no more than a few threads may hang.
+        f.0.lock().unwrap().output = bt("Letters", i + 1);
+        f.0.lock().unwrap().now += Duration::from_secs(3);
+        w.step(None, &|_| {});
+    }
+    assert_eq!(w.hanging.load(Relaxed), HANGING);
+    drop(w);
+    assert!(from.elapsed() < Duration::from_secs(2));
+    drop(let_go);
+}

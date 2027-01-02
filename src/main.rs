@@ -489,6 +489,8 @@ struct Main {
     rounds: focus::Keeper,
     /// Sends what was played.
     scrobble: scrobble::Desk,
+    /// Looks after the headphones.
+    buds: Option<buds::link::Desk>,
 }
 
 fn seconds() -> u64 {
@@ -555,6 +557,7 @@ impl Main {
             flood: None,
             written: None,
             scrobble: Default::default(),
+            buds: None,
         }
     }
 
@@ -580,6 +583,8 @@ impl Main {
             self.apple_in();
         }
         self.command(Cmd::Scrobble(scrobble::Order::Look));
+        let tx = self.tx.clone();
+        self.buds = Some(buds::link::Desk::new(Arc::new(buds::link::Windows), self.app.set.earphones, move |n| _ = tx.send(Msg::App(Event::Buds(n)))));
         self.files();
         self.learn();
         self.app.show_page(ui::app::Page::Home);
@@ -1250,6 +1255,11 @@ impl Main {
             Cmd::Scrobble(o) => {
                 let tx = Mutex::new(self.tx.clone());
                 self.scrobble.order(o, move |n| _ = tx.lock().unwrap().send(Msg::App(Event::Scrobble(n))));
+            }
+            Cmd::Buds(o) => {
+                if let Some(b) = &self.buds {
+                    b.order(o);
+                }
             }
             Cmd::Pod(o) => self.aside(move |tx| podcast::work(o, |n| _ = tx.send(Msg::App(Event::Pod(n))))),
         }
