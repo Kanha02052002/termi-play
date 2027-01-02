@@ -24,6 +24,7 @@ mod net;
 mod playlist;
 mod practice;
 mod queue;
+mod recycle;
 mod remote;
 mod repair;
 mod save;
@@ -1108,6 +1109,7 @@ impl Main {
                     self.engine.files.insert(id.to_string(), file.to_path_buf());
                 }
             }
+            Cmd::Offline(keep::Order::Slow(on)) => save::SLOW.store(on, Relaxed),
             Cmd::Offline(o) => {
                 let folder = save::folder(&self.app.set.saving);
                 self.aside(move |tx| {
@@ -1227,7 +1229,12 @@ impl Main {
         let tx = Mutex::new(self.tx.clone());
         let saver = self.saver.get_or_insert_with(|| {
             Arc::new(save::Saver::new(move |n, s| {
-                let _ = tx.lock().unwrap().send(Msg::App(Event::Download(n, s)));
+                let tx = tx.lock().unwrap();
+                if let save::State::Done(p) = &s {
+                    // What the file is like is noted before anything else can change it.
+                    let _ = tx.send(Msg::App(Event::Offline(Box::new(keep::News::Saved(n, keep::Saved::of(p))))));
+                }
+                let _ = tx.send(Msg::App(Event::Download(n, s)));
             }))
         }).clone();
         if !how.lyrics {
@@ -1239,13 +1246,7 @@ impl Main {
             let (tx, rx) = channel::<(u64, Track, String, save::Saving)>();
             std::thread::spawn(move || {
                 for (n, t, list, how) in rx {
-                    if stopped.lock().unwrap().contains(&n) {
-                        continue;
-                    }
-                    let words = lyrics::find(&t.title, &t.artist, t.secs).ok().and_then(|l| lyrics::lrc(&l));
-                    if !stopped.lock().unwrap().contains(&n) {
-                        saver.add(n, t, list, how, words);
-                    }
+                    saver.add_with(n, t, list, how, || stopped.lock().unwrap().contains(&n), |t| lyrics::find(&t.title, &t.artist, t.secs).ok().and_then(|l| lyrics::lrc(&l)));
                 }
             });
             tx

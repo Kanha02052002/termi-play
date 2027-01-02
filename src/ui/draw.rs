@@ -246,6 +246,7 @@ impl Draw<'_> {
             Mode::Focus => "Focus",
             Mode::Describe => "Describe it",
             Mode::Offline => "Offline",
+            Mode::OfflineTitles => "Titles",
             _ => "",
         };
         // The pages side by side, where there is room for their names.
@@ -1277,6 +1278,7 @@ impl Draw<'_> {
                 (_, Mode::Hearing) if a.testing() => vec![("space", "I hear it", Some(Char(' ')), true), ("any other key", "stop", Some(Esc), true)],
                 (_, Mode::Hearing) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
                 (_, Mode::Focus) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("up/down", "move", None, true), esc],
+                (_, Mode::OfflineTitles) => vec![("up/down", "move", None, true), esc],
                 (_, Mode::Offline) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, matches!(r, Some(Row::Set(_)))), ("up/down", "move", None, true), esc],
                 (_, Mode::Accounts) => vec![("enter", "choose", Some(Enter), true), esc],
                 (_, Mode::Practice) if matches!(r, Some(Row::Set(SetRow::Loop))) => {

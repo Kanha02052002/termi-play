@@ -1,8 +1,8 @@
 //! Playlists that are kept offline: which of their songs are on this PC, which one is saved next, and when saving may go on. The saving itself is done by `save`.
 use crate::model::{Service, Track};
-use crate::{energy, store, win};
+use crate::{energy, recycle, save, store, win};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -31,11 +31,42 @@ pub struct One {
     pub tracks: Arc<Vec<Track>>,
     /// When YouTube was asked for it last, in seconds since 1970.
     pub looked: u64,
+    /// YouTube may have more songs in it than came. What is in it is known, but not what isn't.
+    pub cut: bool,
+    /// The user deleted the playlist. Only then does a missing one have no songs; otherwise its songs aren't known.
+    pub gone: bool,
+}
+
+/// A file that was saved, and what it was like then. Another file in its place isn't it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Saved {
+    pub path: Arc<Path>,
+    pub len: u64,
+    /// When it was written, in nanoseconds since 1970.
+    pub time: u64,
+}
+
+impl Saved {
+    /// None when it can't be said.
+    pub fn of(p: &Path) -> Option<Saved> {
+        let m = fs::symlink_metadata(p).ok().filter(|m| m.is_file())?;
+        let time = m.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos() as u64;
+        Some(Saved { path: p.into(), len: m.len(), time })
+    }
+
+    fn same(&self) -> bool {
+        self.path.extension().is_some_and(|e| e == "m4a") && Saved::of(&self.path).as_ref() == Some(self)
+    }
+}
+
+/// Windows takes names that differ only in capitals for the same.
+pub fn path_key(p: &Path) -> Arc<str> {
+    p.to_string_lossy().replace('/', "\\").to_lowercase().into()
 }
 
 impl PartialEq for One {
     fn eq(&self, o: &One) -> bool {
-        self.key == o.key && self.name == o.name && self.looked == o.looked && (Arc::ptr_eq(&self.tracks, &o.tracks) || self.tracks == o.tracks)
+        self.key == o.key && self.name == o.name && self.looked == o.looked && self.cut == o.cut && self.gone == o.gone && (Arc::ptr_eq(&self.tracks, &o.tracks) || self.tracks == o.tracks)
     }
 }
 
@@ -53,7 +84,11 @@ pub struct Try {
 pub struct Book {
     pub lists: Vec<One>,
     /// Files that were saved for these lists and not by the user's own order, by the song's id. Only such a file is ever offered for deletion.
-    pub got: BTreeMap<Arc<str>, Arc<Path>>,
+    pub got: BTreeMap<Arc<str>, Saved>,
+    /// What the user saved by an order: songs by their id, files by their path. They are never offered, and no window takes this back.
+    pub yours: BTreeSet<Arc<str>>,
+    /// Songs whose saving began, and the folder. Something unfinished of them may lie there.
+    pub began: BTreeMap<Arc<str>, Arc<Path>>,
     pub tries: BTreeMap<Arc<str>, Try>,
 }
 
@@ -73,6 +108,21 @@ impl Book {
         store::merge(&mut self.lists, &base.lists, theirs.lists.clone(), |a, b| a.key == b.key, |a, b| a == b);
         join(&mut self.got, &base.got, &theirs.got);
         join(&mut self.tries, &base.tries, &theirs.tries);
+        join(&mut self.began, &base.began, &theirs.began);
+        self.yours.extend(theirs.yours.iter().cloned());
+        self.leave_yours();
+    }
+
+    /// True when this is the user's, by the song or by the file.
+    pub fn is_yours(&self, id: &str, p: &Path) -> bool {
+        self.yours.contains(id) || self.yours.contains(&path_key(p))
+    }
+
+    pub fn leave_yours(&mut self) {
+        let mut got = std::mem::take(&mut self.got);
+        got.retain(|id, s| !self.is_yours(id, &s.path));
+        self.began.retain(|id, _| !self.yours.contains(id));
+        self.got = got;
     }
 }
 
@@ -105,7 +155,17 @@ pub struct Rules {
 /// A list and the songs that are in it now.
 pub struct Songs {
     pub name: String,
-    pub tracks: Vec<Track>,
+    /// None when they can't be read now.
+    pub tracks: Option<Vec<Track>>,
+}
+
+/// Where a song of YouTube's is.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Place {
+    Here,
+    /// On a drive that isn't connected.
+    Away,
+    Missing,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -120,6 +180,10 @@ pub struct Count {
     pub given_up: usize,
     /// About so many bytes for what is left.
     pub bytes: u64,
+    /// On a drive that isn't connected.
+    pub away: usize,
+    /// The songs can't be read now.
+    pub unknown: bool,
 }
 
 #[derive(Default)]
@@ -143,18 +207,26 @@ fn may_try(t: Option<&Try>, now: u64) -> bool {
     t.is_none_or(|t| t.n < TRIES && (t.at > now || now - t.at >= DAY))
 }
 
-pub fn plan(lists: &[Songs], here: impl Fn(&str) -> bool, tries: &BTreeMap<Arc<str>, Try>, now: u64) -> Plan {
+/// `ready` says whether a song may have its turn, after trouble that wasn't its fault.
+pub fn plan(lists: &[Songs], place: impl Fn(&str) -> Place, ready: impl Fn(&str) -> bool, tries: &BTreeMap<Arc<str>, Try>, now: u64) -> Plan {
     let mut p = Plan::default();
     for l in lists {
-        let (mut c, mut seen) = (Count { all: l.tracks.len(), ..Count::default() }, HashSet::new());
-        for t in &l.tracks {
+        let Some(tracks) = &l.tracks else {
+            p.counts.push(Count { unknown: true, ..Count::default() });
+            continue;
+        };
+        let (mut c, mut seen) = (Count { all: tracks.len(), ..Count::default() }, HashSet::new());
+        for t in tracks {
             match t.service {
                 Service::Local => c.here += 1,
                 Service::Spotify | Service::Apple => c.online += 1,
                 Service::YouTube => {
                     p.wanted.insert(t.id.clone());
-                    if here(&t.id) {
+                    let at = place(&t.id);
+                    if at == Place::Here {
                         c.here += 1;
+                    } else if at == Place::Away {
+                        c.away += 1;
                     } else if seen.insert(&*t.id) {
                         c.left += 1;
                         let tried = tries.get(&t.id);
@@ -163,7 +235,7 @@ pub fn plan(lists: &[Songs], here: impl Fn(&str) -> bool, tries: &BTreeMap<Arc<s
                         } else {
                             c.bytes += size(t);
                         }
-                        if p.next.is_none() && may_try(tried, now) {
+                        if p.next.is_none() && may_try(tried, now) && ready(&t.id) {
                             p.next = Some((t.clone(), l.name.clone()));
                         }
                     }
@@ -175,9 +247,28 @@ pub fn plan(lists: &[Songs], here: impl Fn(&str) -> bool, tries: &BTreeMap<Arc<s
     p
 }
 
-/// Whether the song is at fault. Otherwise another one wouldn't work now either, and it doesn't count as a try.
-pub fn song_fault(why: &str) -> bool {
-    !(why == crate::youtube::MISSING || ["onnection", "timed out", "too long to answer", "server answered", "busy right now", "this network", "Windows", "disk", "folder", "another program"].iter().any(|s| why.contains(s)))
+/// What is at fault when a song couldn't be saved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fault {
+    /// The song. That counts as a try.
+    Song,
+    /// Nobody knows: the next song may work. It counts after a few times.
+    Slow,
+    /// yt-dlp, the connection or the drive: another song wouldn't work now either.
+    Else,
+}
+
+pub fn fault(why: &str) -> Fault {
+    let has = |signs: &[&str]| signs.iter().any(|s| why.contains(s));
+    if has(&["termi-play update", "this network"]) {
+        Fault::Else
+    } else if has(&["timed out", "too long to answer", " answered ", "busy right now", "refused the audio", "only gave the start", "something unexpected"]) {
+        Fault::Slow
+    } else if has(&["onnection", "Windows", "disk", "folder", "another program"]) {
+        Fault::Else
+    } else {
+        Fault::Song
+    }
 }
 
 // ---- when it may be done ----
@@ -195,6 +286,11 @@ pub struct Facts {
     pub free: Option<u64>,
     /// Files that were asked for and are gone, by the song's id. None when none were asked for.
     pub gone: Option<HashSet<Arc<str>>>,
+    /// Of those, the ones on a drive that isn't connected, and the ones that aren't the file any more that was saved.
+    pub away: HashSet<Arc<str>>,
+    pub other: HashSet<Arc<str>>,
+    /// A file with playlists was damaged, so nobody knows what they had.
+    pub damaged: bool,
     /// What another window wrote, and which state of the file that is.
     pub book: Option<Book>,
     pub stamp: Option<Stamp>,
@@ -255,22 +351,38 @@ pub fn against(f: &Facts, r: &Rules, size: u64) -> Option<Wait> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Order {
     /// Ask the PC. With files: which of them are gone.
-    Look { turn: bool, files: Option<Vec<(Arc<str>, Arc<Path>)>>, stamp: Option<Stamp> },
+    Look { turn: bool, files: Option<Vec<(Arc<str>, Arc<Path>, Option<Saved>)>>, stamp: Option<Stamp> },
     /// Save this song for a list.
     Save(u64, Track, String),
     /// The player finds this song on this PC from now on.
     Here(Arc<str>, Arc<Path>),
     /// The book, and what the file held when it was read or written last.
     Write(Book, Book),
-    Delete(Vec<(Arc<str>, Arc<Path>)>),
+    /// Move these to the Recycle Bin, if they still are what was saved and nothing needs them.
+    Delete(Ask),
+    /// Delete what is unfinished of these songs in these folders.
+    Clean(Vec<(Arc<str>, Arc<Path>)>),
+    /// Spotify's own player plays, so only a little is asked for.
+    Slow(bool),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ask {
+    pub files: Vec<(Arc<str>, Saved)>,
+    /// Songs that this window needs, and the lists whose songs it knows.
+    pub needed: HashSet<Arc<str>>,
+    pub known: HashSet<String>,
 }
 
 #[derive(Debug)]
 pub enum News {
     Facts(Facts),
     Written(Result<(Book, Option<Stamp>), String>),
-    /// Songs whose files are gone now, and how many couldn't be deleted.
-    Deleted(Vec<Arc<str>>, usize),
+    /// Songs whose files are gone now, how many stayed, and why.
+    Deleted(Vec<Arc<str>>, usize, String),
+    Cleaned(Vec<Arc<str>>),
+    /// The song with this number was saved, and the file is like this.
+    Saved(u64, Option<Saved>),
 }
 
 /// Held by the one window that saves songs by itself.
@@ -302,19 +414,104 @@ pub fn work(o: Order, folder: &Path) -> Option<News> {
         Order::Look { turn, files, stamp: was } => {
             let now = stamp();
             let book = if now.is_some() && now != was { store::current(FILE).ok().flatten() } else { None };
-            News::Facts(Facts { turn: take_turn(turn), mains: win::mains(), online: win::online(), metered: metered(), free: free(folder), gone: files.map(gone), book, stamp: now })
+            News::Facts(Facts { turn: take_turn(turn), mains: win::mains(), online: win::online(), metered: metered(), free: free(folder), book, stamp: now, damaged: damaged(&store::data_dir()), ..files.map(found).unwrap_or_default() })
         }
         Order::Write(mut mine, base) => News::Written(write(&mut mine, &base).map(|_| (mine, stamp()))),
-        Order::Delete(files) => {
-            let all = files.len();
-            // A file that is gone already is what was wanted.
-            let ok = |p: &Path| p.extension().is_some_and(|e| e == "m4a") && fs::remove_file(p).map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |_| true);
-            let done: Vec<_> = files.into_iter().filter(|f| ok(&f.1)).map(|f| f.0).collect();
-            let left = all - done.len();
-            News::Deleted(done, left)
+        Order::Delete(ask) => to_the_bin(&store::data_dir(), ask, &recycle::recycle),
+        Order::Clean(songs) => {
+            // What the user started in another window goes on there.
+            let yours = store::look::<Book>(&store::data_dir().join(FILE)).ok().flatten().unwrap_or_default().yours;
+            let mut done = Vec::new();
+            for f in songs.iter().map(|s| &s.1).collect::<HashSet<_>>() {
+                let here = || songs.iter().filter(|s| s.1 == *f && !yours.contains(&s.0)).map(|s| &*s.0);
+                if save::clean(f, &here().collect()) {
+                    done.extend(songs.iter().filter(|s| s.1 == *f).map(|s| s.0.clone()));
+                }
+            }
+            News::Cleaned(done)
         }
-        Order::Save(..) | Order::Here(..) => return None,
+        Order::Save(..) | Order::Here(..) | Order::Slow(_) => return None,
     })
+}
+
+const UNREAD: &str = "A playlist can't be read now, so nobody knows whether it needs the files.";
+
+fn damaged(dir: &Path) -> bool {
+    store::held().is_some() || ["playlists.damaged", "library.damaged"].iter().any(|n| dir.join(n).exists())
+}
+
+/// What needs a file, read afresh: another window may have changed it a moment ago.
+struct Needs {
+    book: Book,
+    songs: HashSet<Arc<str>>,
+    /// Files of other downloads, each with its song, and files that are in a playlist as songs of this PC.
+    downloads: Vec<(Arc<str>, Arc<str>)>,
+    local: HashSet<Arc<str>>,
+}
+
+fn needs(dir: &Path, ask: &Ask) -> Option<Needs> {
+    fn get<T: serde::de::DeserializeOwned + Default>(dir: &Path, n: &str) -> Option<T> {
+        store::look(&dir.join(n)).ok().map(Option::unwrap_or_default)
+    }
+    if damaged(dir) {
+        return None;
+    }
+    let book: Book = get(dir, FILE)?;
+    let (own, library) = (get::<crate::playlist::Playlists>(dir, "playlists.json")?, get::<store::Library>(dir, "library.json")?);
+    let downloads: Vec<(Track, PathBuf)> = get(dir, "downloads.json")?;
+    let mut session = Some(Box::new(get::<store::Session>(dir, "session.json")?));
+    for l in &book.lists {
+        let own = l.key.strip_prefix("own:").map(|n| l.gone || own.all.iter().any(|p| p.id.to_string() == n));
+        if l.cut || l.tracks.is_empty() && !own.unwrap_or_else(|| ask.known.contains(&l.key)) {
+            return None;
+        }
+    }
+    let mut n = Needs { songs: ask.needed.clone(), downloads: downloads.iter().map(|d| (d.0.id.clone(), path_key(&d.1))).collect(), local: HashSet::new(), book };
+    let mut add = |t: &Track| match t.service {
+        Service::Local => _ = n.local.insert(path_key(Path::new(&*t.id))),
+        Service::YouTube => _ = n.songs.insert(t.id.clone()),
+        _ => {}
+    };
+    n.book.lists.iter().flat_map(|l| l.tracks.iter()).chain(own.all.iter().flat_map(|p| &p.tracks)).chain(&library.saved).for_each(&mut add);
+    while let Some(s) = session {
+        s.tracks().for_each(&mut add);
+        session = s.work;
+    }
+    Some(n)
+}
+
+/// `bin` moves one file to the Recycle Bin; tests put their own in its place.
+fn to_the_bin(dir: &Path, ask: Ask, bin: &dyn Fn(&Path) -> Result<(), String>) -> News {
+    let all = ask.files.len();
+    let (mut done, mut why) = (Vec::new(), String::new());
+    for (id, s) in &ask.files {
+        // Before each file, as many of them take a while. No window changes offline.json meanwhile.
+        let one = energy::turn(&dir.join("offline-write.lock"));
+        let Some(n) = needs(dir, &ask).filter(|_| one.is_some()) else {
+            why = UNREAD.into();
+            break;
+        };
+        let k = path_key(&s.path);
+        let used = n.songs.contains(id) || n.book.is_yours(id, &s.path) || n.local.contains(&k) || n.downloads.iter().any(|d| d.1 == k && d.0 != *id);
+        let r = if used {
+            Err("Something needs a file again.".into())
+        } else if !s.path.exists() && !away(&s.path) {
+            // That is what was wanted.
+            Ok(())
+        } else if away(&s.path) {
+            Err("The drive isn't connected.".into())
+        } else if !s.same() {
+            Err("A file isn't the one any more that was saved.".into())
+        } else {
+            bin(&s.path)
+        };
+        match r {
+            Ok(()) => done.push(id.clone()),
+            Err(e) => why = e,
+        }
+    }
+    let left = all - done.len();
+    News::Deleted(done, left, why)
 }
 
 fn write(mine: &mut Book, base: &Book) -> Result<(), String> {
@@ -326,14 +523,29 @@ fn write(mine: &mut Book, base: &Book) -> Result<(), String> {
     store::save(FILE, mine)
 }
 
+/// On a drive that isn't connected. With another stick in the same place, the folder isn't there.
+fn away(p: &Path) -> bool {
+    let root = p.ancestors().last().unwrap_or(p);
+    !root.exists() || !win::fixed(root) && p.parent().is_some_and(|d| !d.is_dir())
+}
+
 /// Files that are no longer there. One on a drive that isn't connected only waits for its drive.
-fn gone(files: Vec<(Arc<str>, Arc<Path>)>) -> HashSet<Arc<str>> {
-    let mut drives: HashMap<PathBuf, bool> = HashMap::new();
-    let mut away = |p: &Path| {
-        let root = p.ancestors().last().unwrap_or(p).to_path_buf();
-        !*drives.entry(root).or_insert_with_key(|r| r.exists())
-    };
-    files.into_iter().filter(|(_, p)| !p.is_file() && !away(p)).map(|f| f.0).collect()
+fn found(files: Vec<(Arc<str>, Arc<Path>, Option<Saved>)>) -> Facts {
+    let (mut drives, mut f, mut all) = (HashMap::new(), Facts::default(), HashSet::new());
+    for (id, p, saved) in files {
+        if !p.is_file() {
+            // A whole folder is asked about once.
+            if *drives.entry(p.parent().map(Path::to_path_buf)).or_insert_with(|| away(&p)) {
+                f.away.insert(id);
+            } else {
+                all.insert(id);
+            }
+        } else if saved.is_some_and(|s| !s.same()) {
+            f.other.insert(id);
+        }
+    }
+    f.gone = Some(all);
+    f
 }
 
 /// Bytes free for this user in this folder, or where it will be.
@@ -391,21 +603,21 @@ mod tests {
 
     #[test]
     fn each_service_is_counted_as_what_it_is() {
-        let l = Songs { name: "L".into(), tracks: vec![t(Service::Local, "C:/a.mp3"), t(Service::Spotify, "s"), t(Service::Apple, "p"), yt("here"), yt("new"), yt("new"), yt("dead")] };
+        let l = Songs { name: "L".into(), tracks: Some(vec![t(Service::Local, "C:/a.mp3"), t(Service::Spotify, "s"), t(Service::Apple, "p"), yt("here"), yt("new"), yt("new"), yt("dead")]) };
         let mut b = Book::default();
         (0..5).for_each(|_| b.missed(&"dead".into(), "This song is private.", 0));
-        let p = plan(&[l], |id| id == "here", &b.tries, 10 * DAY);
-        assert_eq!(p.counts, [Count { all: 7, here: 2, online: 2, left: 2, given_up: 1, bytes: size(&yt("new")) }]);
+        let p = plan(&[l], |id| if id == "here" { Place::Here } else { Place::Missing }, |_| true, &b.tries, 10 * DAY);
+        assert_eq!(p.counts, [Count { all: 7, here: 2, online: 2, left: 2, given_up: 1, bytes: size(&yt("new")), ..Count::default() }]);
         assert_eq!(p.next, Some((yt("new"), "L".into())), "a song that is there twice is saved once");
         assert_eq!(p.wanted.len(), 3);
     }
 
     #[test]
     fn a_song_is_tried_once_a_day_and_three_times() {
-        let l = || [Songs { name: "L".into(), tracks: vec![yt("x")] }];
+        let l = || [Songs { name: "L".into(), tracks: Some(vec![yt("x")]) }];
         let (mut b, mut tried, mut now) = (Book::default(), Vec::new(), 1000 * DAY);
         for hour in 0..24 * 9 {
-            if plan(&l(), |_| false, &b.tries, now).next.is_some() {
+            if plan(&l(), |_| Place::Missing, |_| true, &b.tries, now).next.is_some() {
                 tried.push(hour);
                 b.missed(&"x".into(), "no", now);
             }
@@ -415,7 +627,7 @@ mod tests {
         // A clock that was set back doesn't lock it for years.
         b = Book::default();
         b.missed(&"x".into(), "no", now);
-        assert!(plan(&l(), |_| false, &b.tries, 5).next.is_some());
+        assert!(plan(&l(), |_| Place::Missing, |_| true, &b.tries, 5).next.is_some());
     }
 
     #[test]
@@ -443,20 +655,24 @@ mod tests {
     #[test]
     fn a_lost_connection_is_not_the_songs_fault() {
         for e in ["ERROR: private video", "this video is unavailable", "has been removed", "confirm your age", "not available in your country", "requested format is not available", "premieres in 3 days"] {
-            assert!(song_fault(&crate::youtube::explain(e)), "{e}");
+            assert_eq!(fault(&crate::youtube::explain(e)), Fault::Song, "{e}");
         }
         for e in ["getaddrinfo failed", "read timed out", "HTTP Error 503", "confirm you're not a bot"] {
-            assert!(!song_fault(&crate::youtube::explain(e)), "{e}");
+            assert_ne!(fault(&crate::youtube::explain(e)), Fault::Song, "{e}");
         }
         for e in [crate::youtube::MISSING, "No connection.", "The connection timed out.", "The disk is full. Make room, then save the song again.", "The folder for saved songs is gone. Choose another one, or connect its drive.", "The file can't be written. Another program may be using it, or the folder is protected.", "The song couldn't be written to the disk.", "The path of the folder for saved songs is too long. Choose a folder with a shorter one.", "Windows couldn't start saving the song."] {
-            assert!(!song_fault(e), "{e}");
+            assert_ne!(fault(e), Fault::Song, "{e}");
+        }
+        assert_eq!(fault(&crate::youtube::explain("something new")), Fault::Else, "an old yt-dlp");
+        for e in ["YouTube took too long to answer.", "YouTube answered 500.", "YouTube refused the audio (403).", "The connection timed out."] {
+            assert_eq!(fault(e), Fault::Slow, "{e}");
         }
     }
 
     #[test]
     fn two_windows_keep_each_others_lists_and_songs() {
-        let one = |k: &str, n: usize| One { key: k.into(), name: k.into(), tracks: Arc::new((0..n).map(|i| yt(&i.to_string())).collect()), looked: 0 };
-        let file = |p: &str| -> Arc<Path> { Path::new(p).into() };
+        let one = |k: &str, n: usize| One { key: k.into(), name: k.into(), tracks: Arc::new((0..n).map(|i| yt(&i.to_string())).collect()), ..One::default() };
+        let file = |p: &str| Saved { path: Path::new(p).into(), len: 1, time: 1 };
         let base = Book { lists: vec![one("a", 3), one("b", 0)], got: [("1".into(), file("1")), ("2".into(), file("2"))].into(), ..Book::default() };
         let (mut mine, mut theirs) = (base.clone(), base.clone());
         mine.lists.push(one("c", 1));
@@ -471,6 +687,15 @@ mod tests {
         assert_eq!(mine.lists.iter().map(|l| (&*l.key, l.tracks.len())).collect::<Vec<_>>(), [("a", 5), ("c", 1)]);
         assert_eq!(mine.got.keys().map(|k| &**k).collect::<Vec<_>>(), ["3", "4"]);
         assert_eq!(mine.tries["9"].n, 1);
+        // What is the user's stays the user's, although the other window still has the old book.
+        let old = mine.clone();
+        mine.yours.extend(["3".into(), path_key(Path::new("4"))]);
+        mine.leave_yours();
+        mine.join(&old, &old);
+        assert!(mine.got.is_empty() && mine.yours.len() == 2);
+        let mut other = old.clone();
+        other.join(&old, &mine);
+        assert!(other.got.is_empty() && other.yours.len() == 2);
     }
 
     /// The file, the turn and the questions to Windows, in the folder for tests.
@@ -504,23 +729,129 @@ mod tests {
         fs::write(&there, "x").unwrap();
         let of = |p: &Path| -> Arc<Path> { p.into() };
         let free = (b'D'..=b'Z').rev().map(|c| PathBuf::from(format!("{}:\\", c as char))).find(|p| !p.exists()).unwrap();
-        let f = look(false, Some(vec![("there".into(), of(&there)), ("gone".into(), of(&dir.join("no.m4a"))), ("away".into(), of(&free.join("a.m4a")))]), None);
-        assert_eq!(f.gone, Some(HashSet::from(["gone".into()])));
-        // Only songs are deleted.
-        let text = dir.join("offline-there.txt");
-        fs::write(&text, "x").unwrap();
-        let Some(News::Deleted(done, left)) = work(Order::Delete(vec![("there".into(), of(&there)), ("gone".into(), of(&dir.join("no.m4a"))), ("text".into(), of(&text))]), &dir) else { panic!() };
-        assert!(done == ["there".into(), "gone".into()] && left == 1 && !there.exists() && text.exists());
-        let _ = (fs::remove_file(text), fs::remove_file(dir.join(FILE)));
+        let f = look(false, Some(vec![("there".into(), of(&there), Saved::of(&there)), ("gone".into(), of(&dir.join("no.m4a")), None), ("away".into(), of(&free.join("a.m4a")), None), ("other".into(), of(&there), Some(Saved { len: 9, ..Saved::of(&there).unwrap() }))]), None);
+        assert_eq!((f.gone, f.away, f.other), (Some(HashSet::from(["gone".into()])), HashSet::from(["away".into()]), HashSet::from(["other".into()])));
+        let _ = fs::remove_file(there);
+        let _ = fs::remove_file(dir.join(FILE));
+    }
+
+    // ---- deleting ----
+
+    type Asked = (Arc<str>, Saved);
+
+    fn asked(id: &str, p: &Path) -> Asked {
+        (id.into(), Saved::of(p).unwrap())
+    }
+
+    fn bin(dir: &Path, files: Vec<Asked>) -> Vec<Arc<str>> {
+        // A folder stands in for the Recycle Bin.
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        match to_the_bin(dir, Ask { files, ..Ask::default() }, &|p| fs::rename(p, bin.join(p.file_name().unwrap())).map_err(|e| e.to_string())) { News::Deleted(done, ..) => done, n => panic!("{n:?}") }
+    }
+
+    struct Folder(PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn place(name: &str) -> Folder {
+        let d = std::env::temp_dir().join(format!("tp-keep-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        Folder(d)
+    }
+    fn write_json(dir: &Path, name: &str, v: &impl Serialize) {
+        fs::write(dir.join(name), serde_json::to_vec(v).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn only_the_very_file_that_was_saved_is_deleted() {
+        let d = place("same");
+        let p = d.0.join("Who - Title.m4a");
+        fs::write(&p, "the saved song").unwrap();
+        let a = asked("a", &p);
+        // The user's own file is put in the same place.
+        fs::write(&p, "something else of the user").unwrap();
+        assert!(bin(&d.0, vec![a]).is_empty() && p.is_file(), "another file");
+    }
+
+    #[test]
+    fn a_file_goes_to_the_bin_or_stays() {
+        let d = place("bin");
+        let (p, text) = (d.0.join("a.m4a"), d.0.join("b.txt"));
+        fs::write(&p, "a").unwrap();
+        fs::write(&text, "b").unwrap();
+        let ask = Ask { files: vec![asked("a", &p), asked("b", &text)], ..Ask::default() };
+        let News::Deleted(done, left, why) = to_the_bin(&d.0, ask.clone(), &|_| Err(recycle::NO_BIN.into())) else { panic!() };
+        assert!(done.is_empty() && left == 2 && !why.is_empty() && p.is_file(), "without a bin it stays");
+        // A list whose songs nobody knows: a playlist that isn't there, one that came cut short, one of another kind.
+        for (l, ok) in [(One { key: "own:5".into(), ..One::default() }, false), (One { key: "own:5".into(), gone: true, ..One::default() }, true), (One { key: "PLx".into(), tracks: Arc::new(vec![yt("x")]), cut: true, ..One::default() }, false), (One { key: "PLx".into(), tracks: Arc::new(vec![yt("x")]), ..One::default() }, true), (One { key: "smart:1".into(), ..One::default() }, false)] {
+            write_json(&d.0, FILE, &Book { lists: vec![l.clone()], ..Book::default() });
+            assert_eq!(needs(&d.0, &ask).is_some(), ok, "{l:?}");
+        }
+        assert!(needs(&d.0, &Ask { known: ["smart:1".into()].into(), ..ask.clone() }).is_some());
+        // Another window made it the user's, or keeps a list with it.
+        for b in [Book { yours: ["a".into()].into(), ..Book::default() }, Book { yours: [path_key(&p)].into(), ..Book::default() }, Book { lists: vec![One { key: "PLx".into(), tracks: Arc::new(vec![yt("a")]), ..One::default() }], ..Book::default() }] {
+            write_json(&d.0, FILE, &b);
+            assert!(bin(&d.0, ask.files.clone()).is_empty() && p.is_file());
+        }
+        write_json(&d.0, FILE, &Book::default());
+        fs::write(d.0.join("library.damaged"), "x").unwrap();
+        assert!(bin(&d.0, ask.files.clone()).is_empty());
+        fs::remove_file(d.0.join("library.damaged")).unwrap();
+        assert!(bin(&d.0, ask.files.clone()) == ["a".into()] && !p.exists() && d.0.join("bin/a.m4a").is_file() && text.is_file(), "only the song");
+    }
+
+    #[test]
+    fn what_another_window_wants_meanwhile_stays() {
+        let d = place("meanwhile");
+        let files: Vec<PathBuf> = ["a", "b"].iter().map(|n| d.0.join(format!("{n}.m4a"))).collect();
+        files.iter().for_each(|p| fs::write(p, "x").unwrap());
+        let ask = Ask { files: vec![asked("a", &files[0]), asked("b", &files[1])], ..Ask::default() };
+        // While the first one is moved, the second one comes into a playlist.
+        let News::Deleted(done, left, _) = to_the_bin(&d.0, ask, &|p| {
+            write_json(&d.0, "library.json", &store::Library { saved: vec![yt("b")], ..Default::default() });
+            fs::rename(p, d.0.join("gone")).map_err(|e| e.to_string())
+        }) else { panic!() };
+        assert!(done == ["a".into()] && left == 1 && files[1].is_file());
+    }
+
+    #[test]
+    fn a_file_that_something_else_uses_stays() {
+        let d = place("used");
+        let p = d.0.join("Who - Title.m4a");
+        fs::write(&p, "the saved song").unwrap();
+        // Two uploads with the same artist and title share the file.
+        write_json(&d.0, "downloads.json", &[(yt("a"), &p), (yt("b"), &p)]);
+        assert!(bin(&d.0, vec![asked("a", &p)]).is_empty() && p.is_file(), "another download");
+        write_json(&d.0, "downloads.json", &[(yt("a"), &p)]);
+        // The file itself is in a playlist, as a song from this PC; another window did that.
+        let mut own = crate::playlist::Playlists::default();
+        let id = own.create("L");
+        own.add_all(id, &[t(Service::Local, &p.to_string_lossy())]);
+        write_json(&d.0, "playlists.json", &own);
+        assert!(bin(&d.0, vec![asked("a", &p)]).is_empty() && p.is_file(), "a song from this PC");
+        let mut own = crate::playlist::Playlists::default();
+        let id = own.create("L");
+        own.add_all(id, &[yt("a")]);
+        write_json(&d.0, "playlists.json", &own);
+        assert!(bin(&d.0, vec![asked("a", &p)]).is_empty() && p.is_file(), "the song is in a playlist");
+        write_json(&d.0, "playlists.json", &crate::playlist::Playlists::default());
+        write_json(&d.0, "library.json", &store::Library { saved: vec![yt("a")], ..Default::default() });
+        assert!(bin(&d.0, vec![asked("a", &p)]).is_empty() && p.is_file(), "a saved song");
+        fs::write(d.0.join("library.json"), "{damaged").unwrap();
+        assert!(bin(&d.0, vec![asked("a", &p)]).is_empty() && p.is_file(), "nobody knows what is in it");
     }
 
     #[test]
     fn five_thousand_songs_are_planned_in_an_instant() {
         let songs: Vec<Track> = (0..5000).map(|i| yt(&format!("song{i:07}"))).collect();
         let here: HashSet<Arc<str>> = songs.iter().step_by(2).map(|t| t.id.clone()).collect();
-        let l = [Songs { name: "L".into(), tracks: songs }];
+        let l = [Songs { name: "L".into(), tracks: Some(songs) }];
         let at = std::time::Instant::now();
-        let p = plan(&l, |id| here.contains(id), &BTreeMap::new(), 0);
+        let p = plan(&l, |id| if here.contains(id) { Place::Here } else { Place::Missing }, |_| true, &BTreeMap::new(), 0);
         println!("plan of 5,000 songs: {:?}", at.elapsed());
         assert!(p.counts[0].left == 2500 && at.elapsed().as_millis() < 100);
         assert_eq!((amount(105_000_000), amount(3 << 30)), ("101 MB".into(), "3.0 GB".into()));

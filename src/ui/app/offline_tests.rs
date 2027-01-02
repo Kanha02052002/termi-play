@@ -1,4 +1,6 @@
 use super::*;
+#[path = "offline_mend_tests.rs"]
+mod mend;
 use crate::ui::draw::draw;
 use crate::ui::pic::Pic;
 
@@ -82,7 +84,13 @@ fn kept(songs: &[Track]) -> (App, u64) {
     (a, id)
 }
 
+/// As the file was when it was saved.
+fn file(path: &str) -> Saved {
+    Saved { path: Path::new(path).into(), len: 3 << 20, time: 1 }
+}
+
 fn done(a: &mut App, n: u64, id: &str) {
+    a.hear(Event::Offline(Box::new(News::Saved(n, Some(file(&format!("D:\\Music\\{id}.m4a")))))));
     a.hear(Event::Download(n, State::Done(format!("D:\\Music\\{id}.m4a").into())));
 }
 
@@ -118,7 +126,7 @@ fn it_says_how_much_and_starts_only_after_a_yes() {
     assert!(matches!(&v[..], [(_, t, _)] if *t == songs[1]));
     done(&mut a, v[0].0, "b");
     assert!(pass(&mut a, 20, &good()).is_empty());
-    assert_eq!(a.offline_mark(&a.shelves[a.open].id).unwrap(), "3/5");
+    assert_eq!(a.offline_mark(&a.shelves[a.open].id).unwrap(), "3/3");
     assert_eq!(a.cmds.iter().filter(|c| matches!(c, Cmd::SaveDownloads)).count(), 1, "the whole list isn't written after every song");
     assert!(said(&a).contains("Nothing is left to save."));
 }
@@ -199,19 +207,19 @@ fn songs_that_come_are_saved_and_those_that_go_are_only_offered() {
     assert!(!a.cmds.iter().any(|c| matches!(c, Cmd::Offline(Order::Delete(_)))) && a.downloads.len() == 1);
     page(&mut a);
     let t = said(&a);
-    assert!(t.contains("NO LONGER NEEDED") && t.contains("Title a") && t.contains("Delete 1 file"), "{t}");
+    assert!(t.contains("NO LONGER NEEDED") && t.contains("Title a") && t.contains("Move 1 file to the Recycle Bin"), "{t}");
     choose(&mut a, OfflineJob::Delete);
     assert!(a.cmds.iter().all(|c| !matches!(c, Cmd::Offline(Order::Delete(_)))));
     // The second of two enters changes nothing.
     a.key(Key::Enter);
-    assert!(a.offline.sure);
+    assert!(a.offline.sure.is_some());
     choose(&mut a, OfflineJob::Leave);
-    assert!(!a.offline.sure);
+    assert!(a.offline.sure.is_none());
     choose(&mut a, OfflineJob::Delete);
     choose(&mut a, OfflineJob::Sure);
-    assert!(a.cmds.contains(&Cmd::Offline(Order::Delete(vec![("a".into(), Path::new("D:\\Music\\a.m4a").into())]))));
-    a.hear(Event::Offline(Box::new(News::Deleted(vec!["a".into()], 0))));
-    assert!(a.downloads.is_empty() && a.offline.book.got.is_empty() && !said(&a).contains("NO LONGER") && a.msg == "Deleted 1 file.", "{}", a.msg);
+    assert!(a.cmds.iter().any(|c| matches!(c, Cmd::Offline(Order::Delete(k)) if k.files == [("a".into(), file("D:\\Music\\a.m4a"))])));
+    a.hear(Event::Offline(Box::new(News::Deleted(vec!["a".into()], 0, String::new()))));
+    assert!(a.downloads.is_empty() && a.offline.book.got.is_empty() && !said(&a).contains("NO LONGER") && a.msg == "Moved 1 file to the Recycle Bin.", "{}", a.msg);
 }
 
 #[test]
@@ -271,10 +279,10 @@ fn songs_that_do_not_work_are_left_alone_for_a_day() {
     assert!(pass(&mut a, 3500, &good()).is_empty() && said(&a).contains("Three songs in a row didn't work.") && said(&a).contains("Title 1: This song is private."), "{}", said(&a));
     let v = pass(&mut a, 200, &good());
     assert_eq!(v[0].1, songs[3]);
-    // Without a connection it isn't the song's fault, so the same one is tried again a little later.
+    // Without a connection it isn't the song's fault. A little later the next one has its turn.
     fail(&mut a, v[0].0, "No connection.");
     assert!(pass(&mut a, 500, &good()).is_empty() && !a.offline.book.tries.contains_key("3"));
-    assert_eq!(pass(&mut a, 200, &good())[0].1, songs[3]);
+    assert_eq!(pass(&mut a, 200, &good())[0].1, songs[4]);
 }
 
 #[test]
@@ -330,7 +338,7 @@ fn it_goes_on_after_a_restart_and_with_another_window() {
     let Some(Order::Write(book, _)) = a.offline_last() else { panic!("the last song is written when the program closes") };
     // The list of downloads wasn't written any more, and the file of one is gone.
     let (own, mut book) = (a.own.clone(), book);
-    book.got.insert("b".into(), Path::new("D:\\b.m4a").into());
+    book.got.insert("b".into(), file("D:\\b.m4a"));
     let mut a = App::new(Settings::default(), Library::default(), 7);
     (a.clock, a.own) = (NOW, own);
     a.show_own();
@@ -340,8 +348,8 @@ fn it_goes_on_after_a_restart_and_with_another_window() {
     assert!(a.cmds.contains(&Cmd::Offline(Order::Here("a".into(), Path::new("D:\\Music\\a.m4a").into()))));
     // Another window saved a song and keeps one more list.
     let mut theirs = a.offline.base.clone();
-    theirs.got.insert("c".into(), Path::new("D:\\c.m4a").into());
-    theirs.lists.push(One { key: "PLy".into(), name: "Theirs".into(), tracks: Arc::new(vec![yt("y")]), looked: NOW });
+    theirs.got.insert("c".into(), file("D:\\c.m4a"));
+    theirs.lists.push(One { key: "PLy".into(), name: "Theirs".into(), tracks: Arc::new(vec![yt("y")]), looked: NOW, ..One::default() });
     a.hear(Event::Offline(Box::new(News::Facts(Facts { book: Some(theirs), ..good() }))));
     pass(&mut a, 15, &good());
     assert!(a.downloads.iter().any(|d| d.0 == yt("c")) && a.shelves.iter().any(|f| f.name == "Theirs") && a.offline.book.lists.len() == 2);

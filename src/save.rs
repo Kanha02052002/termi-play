@@ -266,9 +266,14 @@ struct Web {
     cover: Box<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>,
     /// The playing song needs the connection now.
     needed: Box<dyn Fn() -> bool + Send + Sync>,
+    /// How long a song that is saved by itself rests after each piece.
+    rest: Box<dyn Fn() -> Duration + Send + Sync>,
     /// How long to wait after the first answer that went wrong.
     wait: Duration,
 }
+
+/// Spotify's own player has the connection, so songs that are saved by themselves only take a little of it.
+pub static SLOW: AtomicBool = AtomicBool::new(false);
 
 struct Job {
     n: u64,
@@ -333,6 +338,7 @@ impl Saver {
             piece: Box::new(|url, (from, to)| youtube::piece(url, from, to)),
             cover: Box::new(|url| net::bytes(url, 4 << 20)),
             needed: Box::new(|| crate::stream::ASKED.load(Relaxed) > 0),
+            rest: Box::new(|| if SLOW.load(Relaxed) { Duration::from_secs(3) } else { Duration::ZERO }),
             wait: Duration::from_secs(1),
         };
         Saver::with(web, f)
@@ -358,6 +364,19 @@ impl Saver {
             d.waiting.push_back(Job { n, track: t, list, how: s, lyrics, path });
         }
         start(&self.0);
+    }
+
+    /// The same with lyrics that are looked up first, which takes a while.
+    pub fn add_with(&self, n: u64, t: Track, list: String, s: Saving, stopped: impl Fn() -> bool, words: impl FnOnce(&Track) -> Option<String>) {
+        let w = if stopped() { None } else { words(&t) };
+        if stopped() {
+            return self.0.tell(n, State::Stopped);
+        }
+        self.add(n, t, list, s, w);
+        // It may have been stopped just before the saver knew it.
+        if stopped() {
+            self.stop(n);
+        }
     }
 
     pub fn stop(&self, n: u64) {
@@ -435,6 +454,24 @@ fn start(shared: &Arc<Shared>) {
 fn leave(shared: &Shared, stop: &Arc<AtomicBool>) {
     shared.desk().busy.retain(|b| !Arc::ptr_eq(&b.stop, stop));
     shared.ended.notify_all();
+}
+
+/// Delete the unfinished files of these songs in this folder and the folders in it. The note beside such a file names its song; one without a note isn't ours. False when one is in use.
+pub fn clean(folder: &Path, songs: &std::collections::HashSet<&str>) -> bool {
+    let list = |d: &Path| fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path());
+    let notes = list(folder).flat_map(|p| if p.is_dir() && !p.is_symlink() { list(&p).collect() } else { vec![p] }).take(20_000);
+    let mut all = true;
+    for note in notes.filter(|p| p.to_string_lossy().ends_with(".tp.part.len")) {
+        if fs::metadata(&note).map_or(true, |m| !m.is_file() || m.len() > 200) {
+            continue;
+        }
+        let about = fs::read_to_string(&note).unwrap_or_default();
+        if about.split_once(' ').is_some_and(|(len, id)| len.parse::<u64>().is_ok() && songs.contains(id)) {
+            let gone = |p: &Path| fs::remove_file(p).map_or_else(|e| e.kind() == ErrorKind::NotFound, |_| true);
+            all &= gone(&note.with_extension("")) && gone(&note);
+        }
+    }
+    all
 }
 
 // ---- one song ----
@@ -616,6 +653,10 @@ fn pieces(shared: &Shared, job: &Job, link: &Link, part: &mut File, mut at: u64,
                 part.write_all(&b).and_then(|_| part.sync_data()).map_err(|e| disk(&e))?;
                 at += b.len() as u64;
                 wrong = 0;
+                let from = Instant::now();
+                while job.how.behind && at < link.len && from.elapsed() < (shared.web.rest)() && !stop.load(Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 if told.elapsed() >= Duration::from_millis(200) {
                     told = Instant::now();
                     shared.tell(job.n, State::Running { done: at, all: link.len });
@@ -936,6 +977,7 @@ mod tests {
             piece: Box::new(move |url, (from, to)| Ok(sound(url, len)[from as usize..=to as usize].to_vec())),
             cover: Box::new(|_| Err("No connection.".into())),
             needed: Box::new(|| false),
+            rest: Box::new(|| Duration::ZERO),
             wait: Duration::from_millis(5),
         }
     }
@@ -985,6 +1027,53 @@ mod tests {
         assert!(matches!(end(&rx, 3), State::Done(_)));
         assert_eq!(*asked.lock().unwrap(), [SMALL, SMALL, SMALL, 5], "small pieces, so that the player never waits long");
         assert_eq!(place.read("one.m4a"), sound("abc", SMALL * 3 + 5));
+    }
+
+    #[test]
+    fn a_song_stopped_while_its_lyrics_are_looked_up_says_so() {
+        let place = Place::new("words-stopped");
+        let (s, rx) = saver(web(10));
+        let stop = AtomicBool::new(true);
+        s.add_with(1, track("abc", "", "one"), String::new(), place.saving(Exists::Both), || stop.load(Relaxed), |_| panic!("not looked up"));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).ok(), Some((1, State::Stopped)));
+        stop.store(false, Relaxed);
+        s.add_with(2, track("abc", "", "one"), String::new(), place.saving(Exists::Both), || stop.load(Relaxed), |_| {
+            stop.store(true, Relaxed);
+            None
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).ok(), Some((2, State::Stopped)));
+    }
+
+    #[test]
+    fn it_rests_after_each_piece_while_spotify_plays() {
+        let place = Place::new("slow");
+        let rest = Duration::from_millis(120);
+        let (s, rx) = saver(Web { rest: Box::new(move || rest), ..web(SMALL * 3) });
+        let (how, at) = (Saving { behind: true, ..place.saving(Exists::Both) }, Instant::now());
+        s.add(1, track("abc", "", "one"), String::new(), how.clone(), None);
+        assert!(matches!(end(&rx, 1), State::Done(_)) && at.elapsed() >= rest * 2);
+        let (s, rx) = saver(Web { rest: Box::new(|| Duration::from_secs(60)), ..web(SMALL * 3) });
+        s.add(2, track("def", "", "two"), String::new(), how, None);
+        std::thread::sleep(Duration::from_millis(300));
+        s.stop(2);
+        assert_eq!(end(&rx, 2), State::Stopped, "a resting one can be stopped");
+    }
+
+    #[test]
+    fn unfinished_files_go_only_when_they_are_ours() {
+        let place = Place::new("clean");
+        let sub = place.0.join("Road trip");
+        fs::create_dir_all(&sub).unwrap();
+        let put = |p: PathBuf, t: &str| fs::write(&p, t).map(|_| p).unwrap();
+        let ours = [put(place.0.join("A.tp.part"), "x"), put(place.0.join("A.tp.part.len"), "12 aaaaaaaaaaa"), put(sub.join("B (2).tp.part"), "x"), put(sub.join("B (2).tp.part.len"), "9 bbbbbbbbbbb")];
+        let others = [put(place.0.join("C.tp.part"), "x"), put(place.0.join("C.tp.part.len"), "12 ccccccccccc"), put(place.0.join("D.tp.part"), "without a note"), put(place.0.join("A.m4a"), "a song"), put(place.0.join("E.tp.part.len"), "aaaaaaaaaaa"), put(place.0.join("F.len"), "12 aaaaaaaaaaa")];
+        let songs = ["aaaaaaaaaaa", "bbbbbbbbbbb"].into();
+        // While it is being written it stays, with its note.
+        let held = OpenOptions::new().write(true).share_mode(1).open(&ours[0]).unwrap();
+        assert!(!clean(&place.0, &songs) && ours[0].exists() && ours[1].exists());
+        drop(held);
+        assert!(clean(&place.0, &songs));
+        assert!(ours.iter().all(|p| !p.exists()) && others.iter().all(|p| p.exists()));
     }
 
     // ---- settings ----

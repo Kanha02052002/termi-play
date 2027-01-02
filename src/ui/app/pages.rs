@@ -600,9 +600,9 @@ impl App {
         let one = (tracks.len() == 1).then(|| cut(&tracks[0].title, 40));
         let (mut new, mut ask, mut here) = (0, Vec::new(), 0);
         for t in tracks {
+            self.offline_mine(&t);
             let under_way = self.items.iter().any(|i| i.track == t && busy(&i.state));
             if t.service == Service::Local || under_way || (self.set.saving.exists == Exists::Skip && self.downloads.iter().any(|d| d.0 == t && d.1.is_file())) {
-                self.offline_mine(&t);
                 here += 1;
             } else if matches!(t.service, Service::Spotify | Service::Apple) {
                 ask.push(t);
@@ -647,6 +647,10 @@ impl App {
         let t = self.items[i].track.clone();
         let title = cut(&t.title, 40);
         self.held(1, |a| a.items[i].state = s.clone());
+        if let State::Done(path) | State::Here(path) = &s {
+            self.offline_mine(&t);
+            self.offline_my_file(path);
+        }
         match s {
             State::Done(path) => {
                 self.downloads.retain(|d| d.0 != t);

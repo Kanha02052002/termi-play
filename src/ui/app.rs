@@ -374,6 +374,7 @@ pub enum Mode {
     Focus,
     /// Keep a list offline.
     Offline,
+    OfflineTitles,
 }
 
 /// What the line at the top asks for when it isn't a search.
@@ -1258,6 +1259,7 @@ impl App {
                 Mode::Practice => self.practice_rows(),
                 Mode::Focus => self.focus_rows(),
                 Mode::Offline => self.offline_rows(),
+                Mode::OfflineTitles => self.offline_titles(),
             }),
         }
     }
@@ -2167,6 +2169,7 @@ impl App {
             Some(Step::Swap(h, done)) => self.swap_back(h, done),
             Some(Step::Brought(made, added)) => {
                 made.iter().for_each(|id| drop(self.own.remove(*id)));
+                made.iter().for_each(|id| self.offline_removed(*id));
                 added.iter().for_each(|(id, songs)| self.own.take_out(*id, songs));
                 self.own_changed();
                 self.say("What you brought in is out again.");
@@ -2883,6 +2886,7 @@ impl App {
             }
             Job::DeleteList => {
                 if let Some((at, p)) = self.own_open().map(|p| p.id).and_then(|id| self.own.remove(id)) {
+                    self.offline_removed(p.id);
                     self.close_all();
                     self.say(format!("Deleted {}. Press u to undo.", cut(&p.name, 40)));
                     self.undo.push(Step::List(at, p));

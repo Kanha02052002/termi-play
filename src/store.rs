@@ -164,6 +164,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// Every song in it, without those of the work.
+    pub fn tracks(&self) -> impl Iterator<Item = &Track> {
+        self.added.iter().map(|e| &e.track).chain(self.context.iter().flat_map(|c| &c.list.tracks)).chain(&self.now).chain(self.left.iter().map(|l| &l.1))
+    }
+
     /// Nothing has changed since `o`, so it needn't be written again. Lists are only looked at by where they lie: a changed one is another one.
     pub fn same(&self, o: &Session) -> bool {
         let list = |a: &Context, b: &Context| Arc::ptr_eq(&a.list, &b.list) && Arc::ptr_eq(&a.order, &b.order) && a.pos == b.pos;
@@ -235,6 +240,12 @@ pub fn current<T: DeserializeOwned>(name: &str) -> Result<Option<T>, String> {
         None if aside(&path) => Ok(None),
         None => Err(format!("{name} can't be read, and not be set aside. It is saved later.")),
     }
+}
+
+/// What is in this file, which is left as it is. None when it isn't there, and an error when nobody can say.
+pub fn look<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, ()> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    bytes(path).map_err(drop)?.map(|b| read(name, &b).ok_or(())).transpose()
 }
 
 /// A virus scanner or a backup may hold a file for a moment.
