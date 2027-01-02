@@ -450,7 +450,12 @@ impl Reader {
             Order::Idle(t) => {
                 // The list before may have said something else a moment ago.
                 t.progress.set(t.first);
+                // One whose reading was interrupted would otherwise be the first at every start.
+                let late = self.marks.late();
                 self.todo = Some(t).filter(|t| !t.items.is_empty());
+                if let Some(t) = self.todo.as_mut().filter(|_| !late.is_empty()) {
+                    t.items.make_contiguous().sort_by_key(|i| late.contains(&i.key()));
+                }
                 if self.todo.is_none() {
                     self.turn = None;
                 }

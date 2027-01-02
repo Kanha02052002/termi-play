@@ -204,3 +204,11 @@ no sad, slow songs	??
 calm over coffee	calm, ?over, ?coffee
 calm, 2 hours, no	??
 purple, no	?no, ?purple
+20 happy songs	happy, 20 songs
+10 very sad slow songs	slow, very sad, 10 songs
+20 happy or sad songs	happy|sad, 20 songs
+10 to 20 happy songs	happy, 15 songs
+20 happy nirvana songs	by nirvana, happy, ?20
+30 instrumental calm songs	calm, no sung, 30 songs
+20 happy	happy, ?20
+2 hours of 20 calm songs	calm, 120 min, 20 songs

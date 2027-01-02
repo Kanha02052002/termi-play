@@ -446,6 +446,11 @@ impl Song {
         }
     }
 
+    /// It was read to its end.
+    pub fn over(&self) -> bool {
+        self.ended
+    }
+
     pub fn seek(&mut self, secs: f64) -> Result<(), String> {
         let secs = secs.max(0.0);
         let from = (secs - LEAD).max(0.0);

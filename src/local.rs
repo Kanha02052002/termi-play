@@ -1,4 +1,5 @@
 //! The user's own music files: what their tags say, and what is in a folder. Only the parts of a file that describe it are read.
+use crate::mood::mark;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata};
@@ -48,20 +49,31 @@ pub fn is_music(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| KINDS.iter().any(|k| e.eq_ignore_ascii_case(k)))
 }
 
-/// What a file's tags say. What they leave out is taken from its name.
+/// What a file's tags say. What they leave out is taken from its name. One that ended TermiPlay before isn't opened: its name is all there is then.
 pub fn read(p: &Path) -> Result<Song, String> {
     // A name that isn't proper Unicode couldn't be saved with the rest of the songs.
     if p.to_str().is_none() {
         return Err("This file's name can't be used.".into());
     }
     let meta = fs::metadata(p).map_err(|_| "This file can't be opened.")?;
+    // A note in a file for each one would make the scan half as slow again. This costs nothing, and a breakdown is known by it.
+    let Some(_here) = mark::all().opens(mark::key_of(p), crate::stream::Song::stamp_of(Ok(meta.clone()))) else { return Ok(named(p, &meta)) };
+    tags(p, &meta)
+}
+
+fn tags(p: &Path, meta: &Metadata) -> Result<Song, String> {
+    // No file is known that makes the decoders break down this early, so a test plays it.
+    #[cfg(test)]
+    if std::env::var_os("MARK_PANIC").is_some_and(|n| p.file_name() == Some(&n)) {
+        panic!("broken down");
+    }
     let mut format = open(p).ok_or("This file isn't music that TermiPlay can play.")?;
     let secs = format
         .default_track(TrackType::Audio)
         .filter(|t| t.codec_params.as_ref().and_then(|c| c.audio()).is_some_and(|a| symphonia::default::get_codecs().get_audio_decoder(a.codec).is_some()))
         .map(length)
         .ok_or("This file isn't music that TermiPlay can play.")?;
-    let mut song = Song { secs, ..unread(p, &meta) };
+    let mut song = Song { secs, ..unread(p, meta) };
     let mut album_artist = String::new();
     each_revision(format.as_mut(), |r| {
         for c in containers(r) {
@@ -101,6 +113,13 @@ pub fn read(p: &Path) -> Result<Song, String> {
 /// A song of which only the file's size and date are known.
 fn unread(p: &Path, meta: &Metadata) -> Song {
     Song { path: p.into(), title: String::new(), artist: String::new(), album: String::new(), number: 0, secs: 0, size: meta.len(), changed: changed(meta) }
+}
+
+/// A song of which only the name is known. It is looked at again the next time.
+fn named(p: &Path, meta: &Metadata) -> Song {
+    let mut song = Song { changed: 0, ..unread(p, meta) };
+    fill_from_name(&mut song);
+    song
 }
 
 /// What the tags left out, taken from the file's name.
@@ -166,9 +185,7 @@ fn walk(dir: &Path, known: &[Song], stop: &AtomicBool, each: &mut dyn FnMut(usiz
                         if path.to_str().is_none() {
                             continue;
                         }
-                        let mut song = Song { changed: 0, ..unread(&path, &meta) };
-                        fill_from_name(&mut song);
-                        song
+                        named(&path, &meta)
                     }
                     _ => match read(&path) {
                         Ok(s) => s,
@@ -195,6 +212,7 @@ pub fn beside(p: &Path) -> Option<Vec<u8>> {
 }
 
 fn embedded(p: &Path) -> Option<Vec<u8>> {
+    let _here = mark::all().opens(mark::key_of(p), crate::stream::Song::stamp_of(fs::metadata(p)))?;
     let mut format = open(p)?;
     let (mut front, mut any) = (None, None);
     each_revision(format.as_mut(), |r| {
@@ -379,7 +397,7 @@ fn without_year(s: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
@@ -480,6 +498,11 @@ mod tests {
 
     /// A fragmented MP4 as saved songs are: AAC, tags and a cover, its length in the segment index if asked.
     fn m4a(picture: &[u8], index: bool) -> Vec<u8> {
+        m4a_of(picture, index, &[0; 8])
+    }
+
+    /// `run` is what the list of the first samples says.
+    fn m4a_of(picture: &[u8], index: bool, run: &[u8]) -> Vec<u8> {
         let n = |v: u32| v.to_be_bytes();
         let esds = atom(b"esds", &[&n(0), &[3, 25, 0, 1, 0, 4, 17, 0x40, 0x15, 0, 0, 0], &n(128000), &n(128000), &[5, 2, 0x12, 0x10, 6, 1, 2]]);
         let mp4a = atom(b"mp4a", &[&[0; 6], &[0, 1], &[0; 8], &[0, 2, 0, 16], &n(0), &n(44100 << 16), &esds]);
@@ -499,9 +522,36 @@ mod tests {
         let moov = atom(b"moov", &[&mvhd, &trak, &mvex, &udta]);
         let sidx = atom(b"sidx", &[&n(0), &n(1), &n(44100), &n(0), &n(0), &[0, 0, 0, 1], &n(100), &n(44100 * 9), &n(0x9000_0000)]);
         let tfhd = atom(b"tfhd", &[&n(0x20000), &n(1)]);
-        let trun = atom(b"trun", &[&n(0), &n(0)]);
+        let trun = atom(b"trun", &[run]);
         let moof = atom(b"moof", &[&atom(b"mfhd", &[&n(0), &n(1)]), &atom(b"traf", &[&tfhd, &trun])]);
         join(&[&ftyp, &moov, if index { &sidx } else { &[] }, &moof, &atom(b"mdat", &[&[0; 64]])])
+    }
+
+    /// One wrong field: the first sample is said to have a length of its own, and has none. symphonia 0.6.1 panics over that when the song is read.
+    pub(crate) fn broken() -> Vec<u8> {
+        m4a_of(b"jpeg", true, &[0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 4])
+    }
+
+    pub(crate) fn whole() -> Vec<u8> {
+        mp3(&[text(b"TIT2", "Tagged"), text(b"TPE1", "Somebody")])
+    }
+
+    /// What a mark for each file costs. cargo test scan_of_a_thousand -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn scan_of_a_thousand() {
+        let (d, home) = (Dir::new("speed"), Dir::new("speed-home"));
+        let b = whole();
+        (0..1000).for_each(|i| _ = d.put(&format!("{}/{i}.mp3", i / 50), &b));
+        crate::mood::mark::all().open(&home.0);
+        let mut all: Vec<f64> = (0..15).map(|_| {
+            let from = std::time::Instant::now();
+            assert_eq!(scan(&d.0, &[], &AtomicBool::new(false), &mut |_| ()).len(), 1000);
+            from.elapsed().as_secs_f64() * 1000.0
+        }).collect();
+        crate::mood::mark::all().close();
+        all.sort_by(f64::total_cmp);
+        println!("1000 files: {:.0} ms at best, {:.0} ms in the middle, {:.0} ms at worst", all[0], all[7], all[14]);
     }
 
     fn page(kind: u8, granule: u64, number: u32, packet: &[u8]) -> Vec<u8> {

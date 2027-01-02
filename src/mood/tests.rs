@@ -477,6 +477,29 @@ fn a_file_that_ended_the_program_is_not_read_again() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Otherwise it is the first at every start, and every early end counts against it.
+#[test]
+fn a_file_whose_reading_was_interrupted_comes_last() {
+    let dir = std::env::temp_dir().join(format!("tp-mood-late-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = wav("late", &drums(steady(120.0, 0.2), 35.0, 0.5).stereo());
+    let (a, b) = (song("a", 35), song("b", 35));
+    std::fs::write(dir.join("reading-1-0.note"), format!("{:016x}{:016x}", key(&a), Song::stamp_of(std::fs::metadata(&p)))).unwrap();
+    let (m, r, marks) = (Moods::default(), reader(), mark::Marks::default());
+    marks.open(&dir);
+    r.heed(&marks);
+    let todo = |room| { let mut l = m.todo([(a.clone(), p.clone()), (b.clone(), p.clone())].into_iter()); (l.mains, l.room) = (|| true, room); l };
+    // There is room for one more.
+    r.idle(todo(1));
+    assert!(wait(|| m.1.now().0 == State::Full));
+    assert!(m.of(&b).is_some() && m.of(&a).is_none());
+    r.idle(todo(5));
+    assert!(wait(|| m.of(&a).is_some()));
+    marks.close();
+    let _ = std::fs::remove_file(p);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The song that plays next is read only where that is allowed.
 #[test]
 fn the_next_song_is_read_only_when_that_is_wanted() {

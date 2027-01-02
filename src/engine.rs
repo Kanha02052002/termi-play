@@ -2,6 +2,7 @@
 use crate::audio::{Feed, Output};
 use crate::dsp::{Equalizer, FFT};
 use crate::model::{Service, Track};
+use crate::mood::mark::Played;
 use crate::stream::{self, Song};
 use crate::{playlist, youtube};
 use crate::spatial::Surround;
@@ -165,13 +166,14 @@ fn on_spotify(t: &Track, search: impl FnOnce(&str) -> Result<Vec<Track>, String>
 fn open(t: &Track, file: Option<PathBuf>, stop: &Arc<AtomicBool>, twins: &Twins) -> Opened {
     let marks = crate::mood::mark::all();
     if t.service == Service::Local {
-        if marks.refuses(t, Path::new(&*t.id)) {
-            return Err(("This song's audio can't be read.".into(), true));
-        }
+        let Some(_here) = marks.plays(t, Path::new(&*t.id)) else { return Err(("This song's audio can't be read.".into(), true)) };
         return Song::open_file(Path::new(&*t.id)).map(Box::new).map_err(|e| (e, true));
     }
     // A saved copy needs no network. Should it be gone or damaged, the song comes from YouTube as before.
-    if let Some(s) = file.filter(|f| !marks.refuses(t, f)).and_then(|f| Song::open_file(&f).ok()) {
+    if let Some(s) = file.and_then(|f| {
+        let _here = marks.plays(t, &f)?;
+        Song::open_file(&f).ok()
+    }) {
         return Ok(Box::new(s));
     }
     let other = if matches!(t.service, Service::Spotify | Service::Apple) { Some(elsewhere(t)?) } else { None };
@@ -190,13 +192,16 @@ fn open(t: &Track, file: Option<PathBuf>, stop: &Arc<AtomicBool>, twins: &Twins)
     }).map_err(|e| (e, false))
 }
 
-fn decode(mut song: Box<Song>, feed: Feed, mut turn: u64, mut at: f64, rx: Receiver<(u64, f64)>, tx: Sender<Msg>) {
+fn decode(mut song: Box<Song>, feed: Feed, mut turn: u64, mut at: f64, rx: Receiver<(u64, f64)>, tx: Sender<Msg>, mut of: Option<Played>) {
+    let _here = of.as_ref().map(Played::here);
     loop {
         let r = if at > 0.0 { song.seek(at) } else { Ok(()) };
         if let Err(e) = r.and_then(|_| stream::play(&mut song, &feed, turn)) {
             if feed.current(turn) {
                 let _ = tx.send(Msg::Broke(turn, e, false));
             }
+        } else if let Some(p) = of.as_mut().filter(|_| song.over()) {
+            p.well();
         }
         // Wait for a jump, and take only the newest. The song stays open so that jumping back is quick.
         let Ok(mut next) = rx.recv() else { return };
@@ -208,6 +213,19 @@ fn decode(mut song: Box<Song>, feed: Feed, mut turn: u64, mut at: f64, rx: Recei
             at = f64::MIN_POSITIVE; // back to the start is a jump too
         }
     }
+}
+
+/// Opens and decodes a song on threads of their own, as the engine does, into speakers that aren't there.
+#[cfg(test)]
+pub fn play_aside(t: &Track) {
+    let (out, t) = (Output::new(), t.clone());
+    let song = std::thread::spawn({ let t = t.clone(); move || open(&t, None, &Arc::default(), &Twins::default()) }).join().unwrap();
+    let Ok(song) = song else { return println!("refused") };
+    let ((_jumps, rx), (tx, _answers)) = (channel(), channel());
+    let (feed, turn) = (out.feed(), out.start(0.0));
+    let of = crate::mood::mark::all().played(&t, song.stamp);
+    std::thread::spawn(move || decode(song, feed, turn, 0.0, rx, tx, of));
+    std::thread::sleep(Duration::from_millis(1500));
 }
 
 impl Drop for Engine {
@@ -501,7 +519,8 @@ impl Engine {
         self.out.set_paused(again && self.out.paused());
         let (tx, rx) = channel();
         let (feed, turn, msgs) = (self.out.feed(), self.turn, self.tx.clone());
-        std::thread::spawn(move || decode(song, feed, turn, at, rx, msgs));
+        let of = crate::mood::mark::all().played(&t, song.stamp);
+        std::thread::spawn(move || decode(song, feed, turn, at, rx, msgs, of));
         self.now = Some((t.clone(), Player::YouTube(tx, stop)));
         self.news.push(News::Started(t));
         self.settle();
