@@ -96,3 +96,24 @@ fn only_whole_words() {
     assert!(find("TrueFree2", &[]).is_some() && find("TRUEFREE+", &[]).is_some());
     assert!(find("Truefreedom", &[]).is_none() && find("Soundpeatsy Air", &[]).is_none());
 }
+
+#[test]
+fn only_known_models_are_asked_for_more_than_the_battery() {
+    for other in ["SOUNDPEATS Watch 4", "SOUNDPEATS Smartwatch", "SOUNDPEATS Speaker", "SOUNDPEATS Capsule3 Pro+", "SOUNDPEATS Capsule3 Pro HS"] {
+        assert!(find(other, &[]).is_none(), "{other}");
+    }
+    assert_eq!(find("SOUNDPEATS Air99", &[]).expect("battery").ask(), ["03 06", "03 07", "03 23"].map(|c| hex(&format!("FF 04 00 00 00 0A {c}"))));
+    for name in ["SOUNDPEATS Air4 Pro", "soundpeats clip1", "TRUEFREE Clip C10", "SOUNDPEATS Air3 Deluxe HS"] {
+        assert_eq!(find(name, &[]).expect("known").ask().len(), 10, "{name}");
+    }
+}
+
+#[test]
+fn a_refused_question_makes_the_switch_unknown() {
+    let (mut t, mut s) = (talk(), State::default());
+    t.read(&recorded().concat(), &mut s);
+    for m in ["FF 03 00 01 00 0A 83 10 01", "FF 03 00 01 00 0A 83 24 05"] {
+        t.read(&hex(m), &mut s);
+    }
+    assert_eq!((now(&s, What::Noise), now(&s, What::Strength), now(&s, What::LowDelay)), (None, None, Some("Off")));
+}

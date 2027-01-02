@@ -2,7 +2,7 @@
 //! inside JieLi's own frame, and a few things in JieLi's own way; no proof of who is asking is needed for that.
 //! Where an item has an off and an on, 1 is on and 2 is off.
 use super::super::{Gatt, State, Talk, What};
-use super::{Cut, LONGEST, Pieces, charge, hide, said, wanted};
+use super::{Cut, LONGEST, Pieces, Seldom, charge, hide, said, wanted};
 
 const ON: &[(&str, u8)] = &[("Off", 2), ("On", 1)];
 /// JieLi's game mode.
@@ -18,6 +18,8 @@ const BATTERY: u8 = 0x2f;
 // JieLi's own commands, and the three things asked with the second one.
 const SET: u8 = 0xc0;
 const GET: u8 = 0xc1;
+/// Something changed, but not what.
+const CHANGED: u8 = 0xc4;
 const ITEMS: u8 = 0xff;
 const WANTED: [u8; 4] = [0, 0, 1, 0x21];
 
@@ -53,6 +55,9 @@ struct Qcy {
     wear: Option<Vec<u8>>,
     /// Game mode came in JieLi's own way, so it is set that way too.
     work: bool,
+    /// What to send for each mode: what they last said of it, so that its level stays.
+    kept: [[u8; 3]; 3],
+    changed: Seldom,
 }
 
 /// Some models say 0 when it is off.
@@ -118,7 +123,10 @@ impl Qcy {
                     self.wear = Some(value.to_vec());
                     said(state, What::InEar, ON, 2, off(*on));
                 }
-                (NOISE, [mode, scene, _]) if self.modes > 0 => {
+                (NOISE, [mode, scene, level]) if self.modes > 0 => {
+                    if matches!((mode, scene, level), (1 | 3, 0..=5, 0..=6)) {
+                        self.kept[*mode as usize - 1] = [*mode, *scene, *level];
+                    }
                     said(state, What::Noise, &MODES[..self.modes], self.modes, *mode);
                     match self.scenes {
                         Some(scenes) if *mode == 1 => said(state, What::Strength, scenes, scenes.len(), *scene),
@@ -183,6 +191,9 @@ impl Talk for Qcy {
                     if flags & 0x40 != 0 && out.len() < 16 {
                         out.push(vec![0xfe, 0xdc, 0xba, 0, command, 0, 2, 0, *count, 0xef]);
                     }
+                    if command == CHANGED && self.changed.now() {
+                        out.push(self.jieli(GET, &WANTED));
+                    }
                 }
                 [0, _, value @ ..] if flags & 0x80 == 0 => match command {
                     ITEMS => self.items(value, state),
@@ -205,11 +216,10 @@ impl Talk for Qcy {
         };
         let Some(value) = wanted(state, what, choice, table) else { return Vec::new() };
         let mut out = vec![match what {
-            What::Noise => self.item(NOISE, match value {
-                1 => &[1, 5, 0],
-                2 => &[2, 0, 0],
-                _ => &[3, 1, 4],
-            }),
+            What::Noise => {
+                let whole = self.kept.into_iter().find(|k| k[0] == value).unwrap_or([2, 0, 0]);
+                self.item(NOISE, &whole)
+            }
             // Only the first three have a strength; this is the strongest.
             What::Strength => self.item(NOISE, &[1, value, if value <= 3 { 2 } else { 0 }]),
             What::LowDelay if self.work => self.jieli(SET, &[2, 5, value]),
@@ -260,7 +270,7 @@ pub fn find(name: &str, _services: &[u128]) -> Option<Box<dyn Talk>> {
         _ => (0, None),
     };
     let model = name.get(3..)?.trim_start_matches([' ', '-']).to_string();
-    Some(Box::new(Qcy { model, jieli, one: among(ONE_BATTERY), modes, scenes, pieces: Pieces::default(), count: 0, wear: None, work: false }))
+    Some(Box::new(Qcy { model, jieli, one: among(ONE_BATTERY), modes, scenes, pieces: Pieces::default(), count: 0, wear: None, work: false, kept: [[1, 5, 0], [2, 0, 0], [3, 1, 4]], changed: Seldom::default() }))
 }
 
 #[cfg(test)]

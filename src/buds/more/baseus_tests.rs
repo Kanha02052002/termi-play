@@ -23,7 +23,7 @@ fn ultra(body: &str) -> Vec<u8> {
 }
 
 fn allowed_plain(f: &[u8]) -> bool {
-    matches!(f, [0xba, 1 | 2 | 0x23 | 0x25 | 0x33] | [0xba, 0x24 | 0x26 | 0x54, 0 | 1] | [0xba, 0x34, 0 | 2, 0xff] | [0xba, 0x34, 1, 0x68 | 25 | 50 | 75 | 100])
+    matches!(f, [0xba, 1 | 2 | 0x23 | 0x25 | 0x33] | [0xba, 0x24 | 0x26 | 0x54, 0 | 1] | [0xba, 0x34, 0 | 2, 0xff] | [0xba, 0x34, 1, 0..=0x68 | 0xff])
 }
 
 fn allowed_ultra(f: &[u8]) -> bool {
@@ -58,7 +58,7 @@ fn bp1_pro() {
     for (what, word, sent) in [
         (What::Noise, "Off", "BA 34 00 FF"),
         (What::Noise, "Transparency", "BA 34 02 FF"),
-        (What::Noise, "Noise cancelling", "BA 34 01 68"),
+        (What::Noise, "Noise cancelling", "BA 34 01 65"),
         (What::Strength, "100 %", "BA 34 01 64"),
         (What::LowDelay, "On", "BA 24 01"),
         (What::LowDelay, "Off", "BA 24 00"),
@@ -152,4 +152,14 @@ fn what_is_unknown_is_cleared() {
     }
     assert_eq!((now(&s, What::Noise), now(&s, What::Bass)), (None, None));
     assert!(find("BaseusBass BP1 Pro", &[]).is_none());
+}
+
+#[test]
+fn bp1_pro_keeps_its_strength() {
+    let mut t = talk("Baseus Bass BP1 Pro");
+    let mut s = play(&mut *t, &["AA 33 00 FF"]);
+    // Not heard yet: FF leaves it as it is.
+    assert_eq!(choose(&mut *t, &s, What::Noise, "Noise cancelling")[0], hex("BA 34 01 FF"));
+    t.read(&hex("AA 33 01 32 AA 33 00 FF"), &mut s);
+    assert_eq!(choose(&mut *t, &s, What::Noise, "Noise cancelling")[0], hex("BA 34 01 32"));
 }
