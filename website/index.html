@@ -22,10 +22,16 @@
   var r = document.documentElement, k;
   try { k = JSON.parse(localStorage.getItem('termi-play.look')); } catch (e) {}
   r.dataset.theme = k ? (k.light ? 'light' : 'dark') : matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  // The still picture only fits TermiPlay's own two themes.
+  if (k && k.vars) r.dataset.own = '';
   if (k && k.vars) for (var n in k.vars) if (/^--[a-z0-9-]+$/.test(n) && /^#[0-9a-f]{6}$/.test(k.vars[n])) r.style.setProperty(n, k.vars[n]);
 })();
 </script>
 <link rel="stylesheet" href="style.css">
+<!-- In this order: first.js makes the buttons work, and the drawing comes after it. -->
+<script src="first.js" defer></script>
+<script src="screens.js" defer></script>
+<script src="site.js" defer></script>
 <!-- Without scripts, what only works with them is left out, and window.png stands in for the drawn window. -->
 <noscript><style>canvas, .stage, .tries, .copy, .round, .themes, #sections a[href="#themes"] { display: none !important; } .walk, .credits { grid-template-columns: minmax(0, 1fr); } .walk li { min-height: 0; padding: 1rem 0; } .walk ol { padding: 0; } .top nav { flex-wrap: wrap; }</style></noscript>
 </head>
@@ -59,8 +65,8 @@
     <p>For people who listen while they work. TermiPlay searches Spotify and YouTube, and plays both in one queue, next to your own music files. It runs inside the terminal, the text window Windows already has. While a song plays it needs about 15&nbsp;MB of memory of its own, plus the terminal window.</p>
     <p class="premium">Spotify's own sound needs Spotify Premium. Without it, those songs play from YouTube.</p>
     <div class="line quick"><code>irm https://raw.githubusercontent.com/Kanha02052002/termi-play/main/setup.ps1 | iex</code><button type="button" class="copy">Copy</button></div>
-    <p class="how">Press the Windows key, type <kbd>PowerShell</kbd>, press <kbd>Enter</kbd>, paste.</p>
-    <p class="acts"><a class="main" href="#install">Install on Windows</a><button class="main send" type="button" hidden>Send myself the link</button><a class="more what" href="#facts">What does this line do?</a><a class="more" href="https://github.com/Kanha02052002/termi-play">See the source</a></p>
+    <p class="how">Press the Windows key, type <kbd>PowerShell</kbd>, press <kbd>Enter</kbd>, paste. The line downloads TermiPlay from GitHub, checks it and installs it. To remove it, type <code>termi-play uninstall</code>.</p>
+    <p class="acts"><a class="main" href="#install">Install on Windows</a><button class="main send" type="button" hidden>Send myself the link</button><a class="more what" href="#by-hand">Install without pasting</a><a class="more" href="https://github.com/Kanha02052002/termi-play">See the source</a></p>
     <p class="cost"><b>Free and open source.</b> Works on 64-bit Windows, without administrator rights.</p>
     <p class="other" hidden>This looks like another system. TermiPlay only works on Windows for now.</p>
     <p class="vh said" role="status" aria-live="polite"></p>
@@ -68,7 +74,7 @@
   <figure class="full">
     <canvas class="bars far" aria-hidden="true"></canvas>
     <canvas class="bars near" aria-hidden="true"></canvas>
-    <div class="pan" tabindex="0" role="group" aria-label="The TermiPlay window, scrolls sideways on small screens">
+    <div class="pan" style="--x: 0; --y: 2; --w: 37; --h: 14">
       <canvas class="screen" data-screen="0" role="img" aria-label="TermiPlay's window: the queue on the left, the Home page in the middle, a visualizer and lyrics on the right, and the player along the bottom."></canvas>
       <noscript><img src="window.png" width="1600" height="840" alt="TermiPlay's window: the queue on the left, the Home page in the middle, a visualizer and lyrics on the right, and the player along the bottom."></noscript>
     </div>
@@ -98,16 +104,25 @@
   <div class="hold">
     <div class="figures">
       <p class="them"><b>467 MB</b> Chrome, one YouTube tab <small>with its video</small></p>
-      <p class="us"><b>15 MB</b> TermiPlay, the same song <small>plus the terminal window: about 47 MB here</small></p>
+      <p class="us"><b>15 MB</b> TermiPlay, the same song <small>plus the terminal window: about 47&nbsp;MB here</small></p>
     </div>
-    <canvas class="melt" role="img" aria-label="117 blocks of 4 megabytes for Chrome shrink to 4 blocks for TermiPlay. Those four become the progress line of the player, and its window opens from there."></canvas>
+    <canvas class="melt" role="img" aria-label="117 blocks of 4 megabytes for Chrome shrink to 4 solid blocks for TermiPlay and 12 outlined ones for the terminal window around it. The four become the progress line of the player, and the outlined ones become the frame of its window."></canvas>
     <p class="key"><span>One block is 4 MB</span></p>
   </div>
 </section>
 <section class="method" aria-label="How it was measured">
   <p class="lead">A YouTube song starts after 3 to 6 seconds, and at 100% volume nothing crackles.</p>
   <p>Same song, same PC, 2 January 2027.</p>
-  <details><summary>How it was measured</summary><p>Chrome 159 had a fresh profile, no window and no other tabs, and also showed the video. For both, only memory of their own is counted, the kind Task Manager shows. Chrome went from 467 to 583 MB, and the lowest is shown; TermiPlay from 11 to 15 MB, and the highest is shown. With memory it shares with other programs, TermiPlay has about 43 MB right after a song starts, and about 12 MB half a minute later, when Windows has taken back what it doesn't use. The terminal window comes on top: on this PC, Windows Terminal had about 47 MB of its own, with four tabs open and after a day. On yours it can be less or more, and a new window can have more too. While a song is looked up, TermiPlay and its helper go up to about 72 MB for a few seconds, or 88 MB on a PC without Python.</p></details>
+  <details class="how-measured"><summary>How it was measured</summary>
+  <table>
+    <tbody>
+      <tr><th scope="row">Chrome, one YouTube tab</th><td>467 MB</td><td>The lowest; it went up to 583. Chrome 159 with a fresh profile, no window and no other tabs, showing the video.</td></tr>
+      <tr><th scope="row">TermiPlay, the same song</th><td>15 MB</td><td>The highest; it went down to 11.</td></tr>
+      <tr><th scope="row">The terminal window</th><td>47 MB</td><td>About. Windows Terminal with four tabs, open for a day. Yours can need less or more, and a new window can need more too.</td></tr>
+      <tr><th scope="row">TermiPlay, while it looks a song up</th><td>72 MB</td><td>The most, with its helper, for a few seconds. About 88 on a PC without Python.</td></tr>
+    </tbody>
+  </table>
+  <p>Only memory of their own is counted, the kind Task Manager shows. With memory it shares with other programs, TermiPlay has about 43 MB right after a song starts and about 12 MB half a minute later, when Windows has taken back what it doesn't use.</p></details>
   <details class="wide"><summary>The measurements, next to our first version</summary>
   <table>
     <thead><tr><th scope="col"><span class="vh">What you notice</span></th><th scope="col">TermiPlay now</th><th scope="col">Our first version</th></tr></thead>
@@ -129,13 +144,13 @@
       <div class="place" role="group" aria-label="Features"></div>
     </div>
     <ol>
-      <li data-name="Search" data-to="4" data-view="36,1,70" data-near="36,1,62,20"><h3>One search for both</h3><p>Type a song or paste a link. Spotify, YouTube and your saved songs answer on one page, each song with its logo.</p></li>
-      <li data-name="Playlists" data-to="3" data-view="36,1,62" data-near="36,1,62,20"><h3>Playlists that mix services</h3><p>A Spotify song can sit right after a YouTube one, and your own files fit in too. Bring your playlists over from Spotify, also without Premium: copy one in the Spotify app, or drop in a file with all of them.</p></li>
-      <li data-name="Karaoke" data-to="2" data-view="37,1,60" data-near="37,1,40,18" class="swap"><h3>Karaoke and practice</h3><p>Press <kbd>y</kbd> and the singer gets quieter, though a part of the voice stays. The lyrics open in the middle. To learn a part, press <kbd>X</kbd> where it starts and again where it ends, and it repeats. <kbd>Y</kbd> makes the song slower or faster at the same pitch, or moves it higher or lower.</p>
-        <div class="tries" role="group" aria-label="Karaoke or practice"><button type="button" aria-pressed="true" data-to="2" data-view="37,1,60" data-near="37,1,40,18">Karaoke</button><button type="button" aria-pressed="false" data-to="13" data-view="0,0,113" data-near="37,1,76,12">Practice</button></div></li>
-      <li data-name="Describe" data-to="14" data-view="37,2,76" data-near="37,2,76,20"><h3>Describe what you want to hear</h3><p>Press <kbd>W</kbd> and type, in English, “calm, no singing, 25 minutes”. TermiPlay makes a queue from your own songs, and says which words it didn't understand. It learns from the songs you play. It knows mood, tempo and length, but not kinds of music such as rock. Whether somebody sings is often a guess.</p></li>
-      <li data-name="Together" data-to="15" data-view="37,2,76" data-near="37,2,76,18"><h3>Listen together</h3><p>Press <kbd>C</kbd> to open a room and tell the others its code. Up to seven others near you can then hear the same song at the same time, each from their own accounts, and add songs. It works on the same network, not over the internet. <b>It is new, and nobody has tried it between two real PCs yet.</b></p></li>
-      <li data-name="Visualizers" data-to="0" data-view="113,2,47" data-near="113,2,47,17" class="swap"><h3>Something to watch</h3><p>Twenty-four visualizers follow the drums and the voice, and a new one can come with every song. Below them the lyrics move with the song; click a line to jump there.</p>
+      <li data-name="Search" data-to="4" data-view="36,1,70" data-near="37,2,43,18"><h3>One search for both</h3><p>Type a song or paste a link. Spotify, YouTube and your saved songs answer on one page, each song with its logo.</p></li>
+      <li data-name="Playlists" data-to="3" data-view="36,1,62" data-near="37,2,36,16"><h3>Playlists that mix services</h3><p>A Spotify song can sit right after a YouTube one, and your own files fit in too. Bring your playlists over from Spotify, also without Premium: copy one in the Spotify app, or drop in a file with all of them.</p></li>
+      <li data-name="Karaoke" data-to="2" data-view="37,1,60" data-near="37,1,40,18" class="swap"><h3>Karaoke and practice</h3><p>The singer gets quieter, though a part of the voice stays, and the lyrics open in the middle. To learn a part, mark where it starts and ends, and it repeats. You can make the song slower or faster at the same pitch, or move it higher or lower.</p>
+        <div class="tries" role="group" aria-label="Karaoke or practice"><button type="button" aria-pressed="true" data-to="2" data-view="37,1,60" data-near="37,1,40,18">Karaoke</button><button type="button" aria-pressed="false" data-to="13" data-view="37,1,76" data-near="37,2,39,5">Practice</button></div></li>
+      <li data-name="Describe" data-to="14" data-view="37,2,76" data-near="37,4,38,1 37,8,38,13"><h3>Describe what you want to hear</h3><p>Type, in English, “calm, no singing, 25 minutes”. TermiPlay makes a queue from your own songs, and says which words it didn't understand. It learns from the songs you play. It knows mood, tempo and length, but not kinds of music such as rock. Whether somebody sings is often a guess.</p></li>
+      <li data-name="My room" data-to="1" data-view="37,2,76" data-near="52,20,48,11"><h3>Put the sound around you</h3><p>Twelve ready-made surround modes, from a small room to a cathedral. Or My room: a map with your head in the middle. Drag the voice, left, right and bass to where you want them, and let them circle or swing.</p></li>
+      <li data-name="Visualizers" data-to="0" data-view="113,2,47" data-near="113,3,47,12" class="swap"><h3>Something to watch</h3><p>Twenty-four visualizers follow the drums and the voice, and a new one can come with every song. Below them the lyrics move with the song; click a line to jump there.</p>
         <div class="tries" role="group" aria-label="Visualizers"><button type="button" aria-pressed="true" data-to="0">Bars</button><button type="button" aria-pressed="false" data-to="6">Sunburst</button><button type="button" aria-pressed="false" data-to="7">Skyline</button><button type="button" aria-pressed="false" data-to="8">Fire</button><button type="button" aria-pressed="false" data-to="9">Ridges</button><button type="button" aria-pressed="false" data-to="10">Globe</button><button type="button" aria-pressed="false" data-to="11">Sea</button><button type="button" aria-pressed="false" data-to="12">Sunset</button></div></li>
     </ol>
   </div>
@@ -144,19 +159,37 @@
     <div class="lists">
       <div><h4>Sound</h4>
         <ul>
-          <li>Twelve ready-made surround modes, from a small room to a cathedral. In My room you place the voice, left, right and bass yourself, and let them circle or swing</li>
-          <li>An equalizer with ten bands, ready-made settings, balance and stereo width</li>
           <li>One volume for everything, up to 200%, with loud moments held back before they break up</li>
-          <li>Hearing profile: a short test, not a medical one, then a little more of the pitches each ear hears less well</li>
-          <li>Fade one song into the next, on the beat where both songs allow it</li>
+          <li>An equalizer with ten bands, ready-made settings, balance and stereo width</li>
         </ul></div>
       <div><h4>Songs and playlists</h4>
         <ul>
           <li>All of YouTube as sound: search videos, channels and playlists, and follow channels without an account</li>
           <li>Open Apple Music's public lists or your exported library, and hear the songs from YouTube or Spotify</li>
-          <li>Find the best version of a song, and replace songs that no longer play</li>
-          <li>Save YouTube songs you have the right to keep, with cover and lyrics</li>
+        </ul></div>
+      <div><h4>While it plays</h4>
+        <ul>
+          <li>One queue: what you added comes first, then the rest of the list, then similar songs</li>
+          <li>Listen together: up to eight people on the same network hear the same song at the same time, each from their own accounts. New, and <b>not yet tried between two real PCs</b></li>
+        </ul></div>
+      <div><h4>Around it</h4>
+        <ul>
+          <li>The keyboard or the mouse for everything</li>
+          <li>No telemetry</li>
+        </ul></div>
+    </div>
+    <details><summary>Everything it does</summary>
+    <div class="lists">
+      <div><h4>Sound</h4>
+        <ul>
+          <li>Hearing profile: a short test, not a medical one, then a little more of the pitches each ear hears less well</li>
+          <li>Fade one song into the next, on the beat where both songs allow it</li>
+        </ul></div>
+      <div><h4>Songs and playlists</h4>
+        <ul>
           <li>Play your own MP3, FLAC, M4A, AAC, OGG and WAV files</li>
+          <li>Save YouTube songs you have the right to keep, with cover and lyrics</li>
+          <li>Find the best version of a song, and replace songs that no longer play</li>
           <li>Explore new songs, charts and moods</li>
         </ul></div>
       <div><h4>While it plays</h4>
@@ -165,17 +198,14 @@
           <li>A progress line that is thicker where the song is loud, so you can find the chorus</li>
           <li>Ambient light: a glow in the cover's colours along the edges of the window</li>
           <li>Skip talking in music videos, with SponsorBlock</li>
-          <li>One queue: what you added comes first, then the rest of the list, then similar songs</li>
           <li>Drag songs to reorder them, or drop files from Explorer on the window</li>
         </ul></div>
       <div><h4>Around it</h4>
         <ul>
           <li>Control it from any other terminal: <code>termi-play next</code></li>
-          <li>The keyboard or the mouse for everything</li>
           <li>Media keys and the Windows media panel</li>
-          <li>No telemetry</li>
         </ul></div>
-    </div>
+    </div></details>
   </div>
 </section>
 
@@ -184,7 +214,7 @@
   <div class="picks" role="radiogroup" aria-label="Themes"></div>
   <button type="button" class="every" aria-expanded="false" hidden>Show all 38 themes</button>
   <p class="wearing"><span aria-live="polite"></span> <button type="button" class="back" hidden></button></p>
-  <div class="pan" tabindex="0" role="group" aria-label="The TermiPlay window in the chosen theme"><canvas class="screen" data-screen="3" role="img" aria-label="TermiPlay with a playlist open, in the chosen theme"></canvas></div>
+  <div class="pan" style="--x: 113; --y: 3; --w: 47; --h: 22"><canvas class="screen" data-screen="3" role="img" aria-label="TermiPlay with a playlist open, in the chosen theme"></canvas></div>
 </section>
 
 <section class="limits" id="limits">
@@ -198,7 +228,7 @@
         <dt>Spotify playback needs Premium</dt><dd>That is Spotify's rule for other players. With a free account, Spotify songs play from YouTube instead, which can be a different version.</dd>
         <dt>No sound from Apple Music</dt><dd>It only plays in Apple's own players. Its public lists and your exported library open here, and the songs play from YouTube, or from Spotify with Premium.</dd>
         <dt>Not tried for real yet</dt><dd>Listening together between two real PCs, its Bluetooth link, and the signed-in pages of All of YouTube.</dd>
-        <dt>The services don't endorse it</dt><dd>It isn't made or approved by Spotify or Google. Spotify's developer policy doesn't want its music mixed with other services, and YouTube's terms don't allow saving without permission.</dd>
+        <dt id="rules">The services don't endorse it</dt><dd>It isn't made or approved by Spotify or Google. Spotify's developer policy doesn't want its music mixed with other services, and YouTube's terms don't allow saving without permission. So a service can take TermiPlay's access away, and its songs then stop playing here. Whether your account is ever at risk, we don't know.</dd>
       </dl>
     </div>
     <div>
@@ -211,41 +241,6 @@
         <dt>Mixing on the beat often isn't possible</dt><dd>Both songs need a clear beat and close speeds, and TermiPlay must have heard them before or find them on this PC. Otherwise you get the ordinary fade.</dd>
       </dl>
     </div>
-  </div>
-</section>
-
-<section class="install" id="install">
-  <canvas class="bars near" aria-hidden="true"></canvas>
-  <div class="box">
-    <h2>One line in PowerShell</h2>
-    <p class="touch" hidden>TermiPlay runs on a PC, so open this page there. <button class="main send" type="button">Send myself the link</button></p>
-    <p>Press the Windows key, type <kbd>PowerShell</kbd>, press <kbd>Enter</kbd> and paste this:</p>
-    <div class="line"><code>irm https://raw.githubusercontent.com/Kanha02052002/termi-play/main/setup.ps1 | iex</code><button type="button" class="copy">Copy</button></div>
-    <p class="vh done" role="status" aria-live="polite"></p>
-    <dl class="facts" id="facts" aria-label="What this line does">
-      <div><dt>What the line does</dt><dd>It runs a script from the internet, and <a href="https://github.com/Kanha02052002/termi-play/blob/main/setup.ps1">you can read it first</a>. The script downloads the finished program, checks it and installs it for you. That takes a minute or two. <a href="#stops">It stopped?</a></dd></div>
-      <div><dt>What stays</dt><dd>TermiPlay, yt-dlp (finds YouTube songs), and Python if you didn't have it (makes yt-dlp faster). To remove TermiPlay, type <code>termi-play uninstall</code>. Your playlists and settings stay in <code>%APPDATA%\termi-play</code>.</dd></div>
-    </dl>
-    <div class="after">
-      <section aria-labelledby="first"><h3 id="first">Your first song</h3>
-        <ol><li>Open TermiPlay from the Start menu, or type <code>termi-play</code> and press <kbd>Enter</kbd>.</li><li>Press <kbd>/</kbd>, type a song and press <kbd>Enter</kbd>. YouTube needs no account.</li><li>Press <kbd>i</kbd> to sign in to Spotify or YouTube. The mouse works too.</li></ol>
-        <details><summary>The keys you'll use most</summary>
-          <dl class="keys"><div><dt><kbd>space</kbd></dt><dd>Pause and go on</dd></div><div><dt><kbd>/</kbd></dt><dd>Search, or paste a link</dd></div><div><dt><kbd>a</kbd></dt><dd>Add the song to the queue</dd></div><div><dt><kbd>o</kbd></dt><dd>Put it in a playlist</dd></div><div><dt><kbd>L</kbd></dt><dd>Lyrics in the middle</dd></div><div><dt><kbd>y</kbd></dt><dd>Karaoke, on and off</dd></div><div><dt><kbd>W</kbd></dt><dd>Describe what you want to hear</dd></div><div><dt><kbd>S</kbd> <kbd>E</kbd></dt><dd>Surround sound, equalizer</dd></div><div><dt><kbd>v</kbd> <kbd>t</kbd></dt><dd>Visualizers, themes</dd></div><div><dt><kbd>?</kbd></dt><dd>Every key</dd></div></dl></details></section>
-      <section aria-labelledby="stops"><h3 id="stops">If it stops</h3>
-        <p>The red text says why. Running the same line again is safe; it starts over.</p>
-        <dl><div><dt>“TermiPlay is open”</dt><dd>Close it, then run the line again.</dd></div>
-          <div><dt>“GitHub couldn't be reached”</dt><dd>Check the connection.</dd></div>
-          <div><dt>“Doesn't match its checksum”</dt><dd>A checksum is a long number made from a file. If one letter of the file changes, so does the number. Here the download arrived damaged, and nothing was installed. Run the line again.</dd></div>
-          <div><dt>Anything else</dt><dd><a href="https://github.com/Kanha02052002/termi-play/issues">Tell us what the last lines say</a>.</dd></div></dl>
-        <details><summary>Your antivirus blocks it</summary>
-          <p>Leave the protection on. Its history names the file it means:</p>
-          <ul><li><code>termi-play.exe</code> or <code>termi-play-windows-x64.exe</code> is TermiPlay.</li><li><code>yt-dlp.exe</code> finds the YouTube songs. Other people make it.</li></ul>
-          <p>If TermiPlay's file is still there, you can see whether it is the one we published. Type this in PowerShell to get its checksum:</p>
-          <p><code class="long">Get-FileHash "$env:LOCALAPPDATA\Programs\termi-play\termi-play.exe"</code></p>
-          <p>Compare it with the number beside <code>termi-play-windows-x64.exe</code> in the file <code>SHA256SUMS</code> of <a href="https://github.com/Kanha02052002/termi-play/releases">your version</a>. Capital letters don't matter. If the file is gone, the history of some antivirus programs still shows the number, called SHA-256.</p>
-          <p>The same number means it is our file, unchanged. Then report a false alarm to the maker of your antivirus, and <a href="https://github.com/Kanha02052002/termi-play/issues">tell us</a>. With another number, don't open it, and tell us too.</p></details></section>
-    </div>
-    <p>Rather not run a script? <a href="https://github.com/Kanha02052002/termi-play#install">Get the source and build it yourself</a>. Everything else is in <a href="https://github.com/Kanha02052002/termi-play#readme">the guide</a>.</p>
   </div>
 </section>
 
@@ -265,13 +260,47 @@
     <div class="stage"><div class="lens"><canvas class="screen" data-screen="0" data-cell="20" role="img" aria-label="The part of TermiPlay that the chosen credit inspired"></canvas></div></div>
   </div>
 </section>
+
+<section class="install" id="install">
+  <canvas class="bars near" aria-hidden="true"></canvas>
+  <div class="box">
+    <h2>One line in PowerShell</h2>
+    <p class="touch" hidden>TermiPlay runs on a PC, so open this page there. <button class="main send" type="button">Send myself the link</button></p>
+    <p>Press the Windows key, type <kbd>PowerShell</kbd>, press <kbd>Enter</kbd> and paste this:</p>
+    <div class="line"><code>irm https://raw.githubusercontent.com/Kanha02052002/termi-play/main/setup.ps1 | iex</code><button type="button" class="copy">Copy</button></div>
+    <p class="vh done" role="status" aria-live="polite"></p>
+    <p>It downloads TermiPlay from GitHub, checks it and installs it. That takes a minute or two. To remove it, type <code>termi-play uninstall</code>.</p>
+    <dl class="facts">
+      <div><dt>What you get with it</dt><dd>It also brings yt-dlp, which finds the YouTube songs, and Python if you have none, which makes yt-dlp faster. The line runs a script; <a href="https://github.com/Kanha02052002/termi-play/blob/main/setup.ps1">you can read it first</a>. After removing TermiPlay, your playlists and settings stay in <code>%APPDATA%\termi-play</code>.</dd></div>
+      <div><dt id="by-hand">Rather not paste?</dt><dd>Get <code>install.ps1</code> from <a href="https://github.com/Kanha02052002/termi-play/releases/latest">the release page</a>. In your Downloads folder, right-click it and choose Run with PowerShell. It downloads, checks and installs TermiPlay too. Or <a href="https://github.com/Kanha02052002/termi-play#build">build it yourself</a>.
+        <details><summary>The .exe, and “Windows protected your PC”</summary><p>The same page has <code>termi-play-windows-x64.exe</code>. It opens without being installed, but YouTube songs need yt-dlp, which the installer brings.</p><p>When you open it, Windows may say “Windows protected your PC” and “Unknown publisher”. That means the program has no paid certificate, so Windows doesn't know who made it. It doesn't mean that something bad was found. If the file is from our release page and you want to open it, choose “More info”, then “Run anyway”.</p></details></dd></div>
+    </dl>
+    <div class="after">
+      <section aria-labelledby="first"><h3 id="first">Your first song</h3>
+        <ol><li>Open TermiPlay from the Start menu, or type <code>termi-play</code> and press <kbd>Enter</kbd>.</li><li>Press <kbd>/</kbd>, type a song and press <kbd>Enter</kbd>. YouTube needs no account.</li><li>Press <kbd>i</kbd> to sign in to Spotify or YouTube. First read <a href="#rules">what the services can do</a>. The mouse works too.</li></ol>
+        <details><summary>The keys you'll use most</summary>
+          <dl class="keys"><div><dt><kbd>space</kbd></dt><dd>Pause and go on</dd></div><div><dt><kbd>/</kbd></dt><dd>Search, or paste a link</dd></div><div><dt><kbd>a</kbd></dt><dd>Add the song to the queue</dd></div><div><dt><kbd>o</kbd></dt><dd>Put it in a playlist</dd></div><div><dt><kbd>L</kbd></dt><dd>Lyrics in the middle</dd></div><div><dt><kbd>y</kbd></dt><dd>Karaoke, on and off</dd></div><div><dt><kbd>X</kbd> <kbd>Y</kbd></dt><dd>Repeat a part, speed and pitch</dd></div><div><dt><kbd>W</kbd></dt><dd>Describe what you want to hear</dd></div><div><dt><kbd>S</kbd> <kbd>E</kbd></dt><dd>Surround sound, equalizer</dd></div><div><dt><kbd>v</kbd> <kbd>t</kbd></dt><dd>Visualizers, themes</dd></div><div><dt><kbd>?</kbd></dt><dd>Every key</dd></div></dl></details></section>
+      <section aria-labelledby="stops"><h3 id="stops">If it stops</h3>
+        <p>The red text says why. Running the same line again is safe; it starts over.</p>
+        <dl><div><dt>“TermiPlay is open”</dt><dd>Close it, then run the line again.</dd></div>
+          <div><dt>“GitHub couldn't be reached”</dt><dd>Check the connection.</dd></div>
+          <div><dt>“Doesn't match its checksum”</dt><dd>A checksum is a long number made from a file. If one letter of the file changes, so does the number. Here the download arrived damaged, and nothing was installed. Run the line again.</dd></div>
+          <div><dt>Anything else</dt><dd><a href="https://github.com/Kanha02052002/termi-play/issues">Tell us what the last lines say</a>.</dd></div></dl>
+        <details><summary>Your antivirus blocks it</summary>
+          <p>Leave the protection on. Its history names the file it means:</p>
+          <ul><li><code>termi-play.exe</code> or <code>termi-play-windows-x64.exe</code> is TermiPlay.</li><li><code>yt-dlp.exe</code> finds the YouTube songs. Other people make it.</li></ul>
+          <p>If TermiPlay's file is still there, you can see whether it is the one we published. Type this in PowerShell to get its checksum:</p>
+          <p><code class="long">Get-FileHash "$env:LOCALAPPDATA\Programs\termi-play\termi-play.exe"</code></p>
+          <p>Compare it with the number beside <code>termi-play-windows-x64.exe</code> in the file <code>SHA256SUMS</code> of <a href="https://github.com/Kanha02052002/termi-play/releases">your version</a>. Capital letters don't matter. If the file is gone, the history of some antivirus programs still shows the number, called SHA-256.</p>
+          <p>The same number means it is our file, unchanged. Then report a false alarm to the maker of your antivirus, and <a href="https://github.com/Kanha02052002/termi-play/issues">tell us</a>. With another number, don't open it, and tell us too.</p></details></section>
+    </div>
+  </div>
+</section>
 </main>
 
 <footer>
-  <p>Made by <a href="https://github.com/Kanha02052002">Kanha02052002</a>, who wanted one player instead of two. Something broken? <a href="https://github.com/Kanha02052002/termi-play/issues">Say so here</a>.</p>
+  <p>Made by <a href="https://github.com/Kanha02052002">Kanha02052002</a>, who wanted one player instead of two. Everything else is in <a href="https://github.com/Kanha02052002/termi-play#readme">the guide</a>.</p>
   <p>Spotify, YouTube and the other names belong to their owners.</p>
 </footer>
-<script src="screens.js"></script>
-<script src="site.js"></script>
 </body>
 </html>

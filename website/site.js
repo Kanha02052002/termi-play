@@ -1,12 +1,8 @@
 'use strict';
-const root = document.documentElement, S = window.SCREENS, W = S.w, H = S.h;
-const calm = matchMedia('(prefers-reduced-motion: reduce)'), narrow = matchMedia('(max-width: 860px), (max-width: 53em)');
-const $ = (q, e = document) => e.querySelector(q), all = (q, e = document) => [...e.querySelectorAll(q)];
+// The drawing. first.js has run before this, and its names are used here too.
+const S = window.SCREENS, W = S.w, H = S.h;
 const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
 const smooth = v => { v = clamp(v); return v * v * (3 - 2 * v); };
-const store = { get(k) { try { return localStorage.getItem('termi-play.' + k); } catch { return null; } }, set(k, v) { try { v === null ? localStorage.removeItem('termi-play.' + k) : localStorage.setItem('termi-play.' + k, v); } catch { /* private windows: not kept */ } } };
-const light = () => root.dataset.theme === 'light';
-let paused = calm.matches || store.get('paused') === '1';
 root.classList.toggle('still', calm.matches || paused);
 
 const still = () => calm.matches || paused;
@@ -16,7 +12,18 @@ const still = () => calm.matches || paused;
 const FPS = 15;
 const signs = Object.fromEntries(Object.entries(S.signs).map(([k, src]) => { const i = new Image(); i.src = src; return [k, i]; }));
 const spread = runs => { const a = []; for (let i = 0; i < runs.length; i += 2) for (let n = runs[i]; n--;) a.push(runs[i + 1]); return a; };
-for (const g of S.groups) for (const s of g.screens) s.cells = spread(s.runs);
+const unpack = screens => { for (const s of screens) if (s) s.cells = spread(s.runs); };
+for (const g of S.groups) unpack(g.screens);
+// Only the first screen came with the page. The others come when it stands.
+function more() {
+  const e = document.createElement('script');
+  e.src = 'screens-more.js';
+  e.onload = () => {
+    S.groups.forEach((g, i) => { unpack(MORE_SCREENS[i]); g.screens.push(...MORE_SCREENS[i]); });
+    for (const v of views) if (v.which) v.paint(v.look || look);
+  };
+  document.head.append(e);
+}
 
 // A theme as the program has it: the pens of every cell, and its colours by role.
 function dress(name) {
@@ -45,7 +52,7 @@ class View {
     this.canvas = canvas;
     this.cw = +(canvas.dataset.cell || 14);
     this.ch = this.cw * 2;
-    this.x = canvas.getContext('2d', { alpha: false });
+    this.x = canvas.getContext('2d');
     this.crop([0, 0, W, H]);
     this.which = +canvas.dataset.screen;
     this.look = null;
@@ -65,6 +72,7 @@ class View {
     this.look = look;
     this.which = which;
     this.old = [];
+    if (!this.screen) { this.x.fillStyle = look.roles[0]; this.x.fillRect(0, 0, W * this.cw, H * this.ch); return; }
     if (ms && !still()) this.sweep = { from: performance.now(), ms, row: 0 };
     else { this.sweep = null; this.rows(0, H); }
   }
@@ -79,6 +87,7 @@ class View {
     c.restore();
   }
   tick(now, n) {
+    if (!this.screen) return;
     if (this.sweep) {
       const w = this.sweep, to = Math.min(H, Math.ceil((now - w.from) / w.ms * H));
       if (to > w.row) { this.rows(w.row, to); w.row = to; }
@@ -221,60 +230,85 @@ function drawBars(b, t, dt) {
 
 // ---- the blocks become the player ----
 
-const melt = $('.melt'), proof = $('.proof'), MANY = Math.round(467 / 4), FEW = Math.round(15 / 4);
+const melt = $('.melt'), proof = $('.proof'), MANY = Math.round(467 / 4), FEW = Math.round(15 / 4), ROUND = Math.round(47 / 4);
 let meltWas = '';
 function drawMelt(p, force) {
-  const w = melt.clientWidth, h = melt.clientHeight, dpr = Math.min(2, devicePixelRatio || 1);
+  const w = melt.clientWidth, h = melt.clientHeight, dpr = Math.min(2, devicePixelRatio || 1), big = w > 700;
   const key = [Math.round(proof.getBoundingClientRect().top), w, h, look.name].join();
   // The window in it plays on, so the last part is always drawn.
-  if (key === meltWas && !force && p < .58) return;
+  if (key === meltWas && !force && p < .68) return;
   meltWas = key;
   if (melt.width !== Math.round(w * dpr) || melt.height !== Math.round(h * dpr)) { melt.width = Math.round(w * dpr); melt.height = Math.round(h * dpr); }
   const c = melt.getContext('2d');
   c.setTransform(dpr, 0, 0, dpr, 0, 0);
   c.clearRect(0, 0, w, h);
-  const css = getComputedStyle(root), bulk = css.getPropertyValue('--bulk').trim(), mine = css.getPropertyValue('--mine').trim();
-  // On phones the middle of the window is shown, large enough to read.
-  const from = w > 700 ? 0 : 37, wide = w > 700 ? W : 75, ww = Math.min(w, h * wide * 10 / 840), wh = ww * 840 / (wide * 10), wx = (w - ww) / 2, wy = (h - wh) / 2;
-  const cols = w > 700 ? 22 : 12, rows = Math.ceil(MANY / cols), bw = Math.min(w / cols, h / rows / 1.4), bh = bw * 1.4, gx = (w - bw * cols) / 2, gy = (h - bh * rows) / 2, gap = bw * .12;
+  const css = getComputedStyle(root), [bulk, mine, dim, fg] = ['--bulk', '--mine', '--dim', '--fg'].map(n => css.getPropertyValue(n).trim());
+  const cols = big ? 22 : 12, rows = Math.ceil(MANY / cols), bw = Math.min(w / cols, h / rows / 1.4), bh = bw * 1.4, gx = (w - bw * cols) / 2, gy = (h - bh * rows) / 2, gap = bw * .12;
   const place = i => [gx + i % cols * bw + gap / 2, gy + Math.floor(i / cols) * bh + gap / 2, bw - gap, bh - gap];
+  const outline = (x, y, a, b) => { c.strokeStyle = dim; c.lineWidth = 2; c.strokeRect(x + 1, y + 1, Math.max(0, a - 2), Math.max(0, b - 2)); };
+  c.font = `600 ${parseFloat(css.fontSize)}px "Albert Sans", sans-serif`;
+  c.textBaseline = 'top';
+  const say = (t, x, y) => { c.fillStyle = fg; c.fillText(t, x, y); };
+  const note = $('.key span');
   if (still()) {
-    $('.key span').style.opacity = 1;
-    $('.key span').textContent = 'One block is 4 MB';
+    note.style.opacity = 1;
+    note.textContent = 'One block is 4 MB';
     // Without motion, both amounts stand side by side.
-    for (let i = 0; i < MANY; i++) { c.fillStyle = bulk; const [x, y, a, b] = place(i); c.fillRect(x * .78, y, a * .78, b); }
-    for (let i = 0; i < FEW; i++) { c.fillStyle = mine; const s = bw * .78; c.fillRect(w * .84 + i % 3 * s, gy + Math.floor(i / 3) * bh + gap / 2, s - gap * .78, bh - gap); }
+    const k = big ? .78 : .68, s = bw * k, right = w;
+    for (let i = 0; i < MANY; i++) { c.fillStyle = bulk; const [x, y, a, b] = place(i); c.fillRect((x - gx) * k, y, a * k, b); }
+    for (let i = 0; i < FEW + ROUND; i++) {
+      const row = Math.floor(i / 4), at = [right - (4 - i % 4) * s, gy + row * bh + gap / 2 + (i < FEW ? 0 : bh), s - gap * k, bh - gap];
+      if (i < FEW) { c.fillStyle = mine; c.fillRect(...at); } else outline(...at);
+    }
+    c.textAlign = 'right';
+    say('TermiPlay', right, gy + bh + 2);
+    ['the terminal', 'window'].forEach((t, i) => say(t, right, gy + 5 * bh + 4 + i * parseFloat(css.fontSize) * 1.25));
+    c.textAlign = 'left';
     return;
   }
   // The blocks start to come while the stage is still arriving.
-  const r = proof.getBoundingClientRect(), early = innerHeight * .7, fill = clamp((68 - r.top + early) / (early + (r.height - innerHeight) * .2)) * MANY, drain = smooth((p - .22) / .28) * (MANY - FEW), flat = smooth((p - .46) / .16), open = smooth((p - .56) / .3);
-  const ly = wy + wh * 36.5 / H;
+  const r = proof.getBoundingClientRect(), early = innerHeight * .7, fill = clamp((68 - r.top + early) / (early + (r.height - innerHeight) * .18)) * MANY;
+  const drain = smooth((p - .2) / .24) * (MANY - FEW - ROUND), sort = smooth((p - .4) / .08), flat = smooth((p - .6) / .14), open = smooth((p - .7) / .24);
+  // The window they become. On phones it is a part of it, large enough to read.
+  const wide = big ? W : 38, cell = big ? Math.min((w - 4) / W, (h - 4) / H / 2) : (w - 4) / wide, high = Math.min(H, Math.floor((h - 4) / cell / 2)), top = H - high, row = cell * 2;
+  const ww = wide * cell, wh = high * row, wx = (w - ww) / 2, wy = (h - wh) / 2, ly = wy + (36.5 - top) * row;
   if (open > 0) {
     // Whole rows at a time, outwards from the line.
-    const row = wh / H, up = Math.round(36 * open), down = Math.round(6 * open), y = (36 - up) * row, tall = (up + down) * row;
-    c.drawImage(hero.canvas, from * hero.cw, (36 - up) * hero.ch, wide * hero.cw, (up + down) * hero.ch, wx, wy + y, ww, tall);
+    const up = Math.round((36 - top) * open), down = Math.round(6 * open);
+    c.drawImage(hero.canvas, 0, (36 - up) * hero.ch, wide * hero.cw, (up + down) * hero.ch, wx, wy + (36 - top - up) * row, ww, (up + down) * row);
   }
-  const left = 1 - smooth((open - .1) / .3), note = $('.key span');
+  const left = 1 - smooth((open - .1) / .3);
   note.style.opacity = left;
-  note.textContent = drain > MANY - FEW - .5 ? `${FEW} blocks of 4 MB are left` : 'One block is 4 MB';
-  for (let i = 0; i < MANY; i++) {
-    const born = clamp(fill - i), gone = i >= FEW ? clamp(drain - (MANY - 1 - i)) : 0, size = born * (1 - gone);
+  note.textContent = 'One block is 4 MB';
+  // From the last to the first, so the four of TermiPlay lie above the others.
+  for (let i = MANY; i--;) {
+    const stays = i < FEW + ROUND, size = clamp(fill - i) * (stays ? 1 : 1 - clamp(drain - (MANY - 1 - i)));
     if (size <= 0) continue;
     let [x, y, a, b] = place(i);
+    const go = to => { [x, y, a, b] = [x, y, a, b].map((v, n) => v + (to[n] - v) * flat); };
     c.globalAlpha = 1;
+    if (!stays) { c.fillStyle = bulk; c.fillRect(x, y + b * (1 - size) / 2, a, b * size); continue; }
+    if (i >= FEW && !big) { const to = place(i - FEW + 2 * cols); x += (to[0] - x) * sort; y += (to[1] - y) * sort; }
     if (i < FEW) {
-      const k = flat, tx = wx + i * ww / FEW, th = Math.max(3, wh / H / 5);
-      x += (tx - x) * k; a += (ww / FEW + .5 - a) * k; y += (ly - th / 2 - y) * k; b += (th - b) * k;
-      c.fillStyle = bulk;
+      const th = Math.max(3, row / 5);
+      go([wx + i * ww / FEW, ly - th / 2, ww / FEW + .5, th]);
       c.globalAlpha = left;
-      c.fillRect(x, y, a, b * size);
-      c.fillStyle = mine;
-      c.globalAlpha = left * smooth((p - .38) / .08);
-      c.fillRect(x, y, a, b * size);
     } else {
-      c.fillStyle = bulk;
-      c.fillRect(x, y + b * (1 - size) / 2, a, b * size);
+      // The outlined ones become the frame: one at the left, five along the top, five along the bottom, one at the right.
+      const n = i - FEW - 1, side = ww / 5;
+      go(n < 0 ? [wx - 2, wy - 2, 2, wh + 4] : n < 5 ? [wx + n * side - 1, wy - 2, side + 2, 2] : n < 10 ? [wx + (n - 5) * side - 1, wy + wh, side + 2, 2] : [wx + ww, wy - 2, 2, wh + 4]);
+      c.globalAlpha = sort;
+      outline(x, y, a, b);
+      c.globalAlpha = 1 - sort;
     }
+    c.fillStyle = bulk;
+    c.fillRect(x, y, a, b * size);
+    if (i < FEW) { c.globalAlpha = left * sort; c.fillStyle = mine; c.fillRect(x, y, a, b * size); }
+  }
+  c.globalAlpha = sort * (1 - smooth((p - .58) / .06));
+  if (c.globalAlpha > 0) {
+    say('TermiPlay', place(0)[0], gy + bh + 2);
+    if (big) say('the terminal window', place(FEW)[0], gy + bh + 2); else say('the terminal window', place(0)[0], gy + 3 * bh + 2);
   }
   c.globalAlpha = 1;
 }
@@ -371,13 +405,6 @@ every.onclick = () => showAll(every.getAttribute('aria-expanded') !== 'true');
 
 // ---- pausing ----
 
-const pause = $('.pause');
-function showPause() {
-  const name = paused ? 'Play the moving pictures' : 'Pause the moving pictures';
-  pause.classList.toggle('on', paused);
-  pause.setAttribute('aria-label', name);
-  pause.title = name;
-}
 pause.onclick = () => {
   paused = !paused;
   store.set('paused', paused ? '1' : null);
@@ -391,21 +418,19 @@ pause.onclick = () => {
 };
 showPause();
 
-// ---- the sections, on small screens ----
-
-const menu = $('.menu'), nav = $('#sections');
-function fold(open) { nav.classList.toggle('open', open); menu.setAttribute('aria-expanded', open); }
-menu.onclick = () => fold(!nav.classList.contains('open'));
-addEventListener('click', e => { if (!menu.contains(e.target)) fold(false); });
-addEventListener('keydown', e => { if (e.key === 'Escape' && nav.classList.contains('open')) { fold(false); menu.focus(); } });
-
 // ---- what the scroll position decides ----
 
 const steps = all('.walk li'), verse = all('.verse p'), links = all('.top nav a, .top .get').sort((a, b) => $(a.hash).compareDocumentPosition($(b.hash)) & 4 ? -1 : 1), parts = links.map(a => $(a.hash)), played = $('.played i'), dots = steps.map(s => {
   const b = document.createElement('button');
   b.type = 'button';
   b.textContent = s.dataset.name;
-  b.onclick = () => { held = null; const r = s.getBoundingClientRect(), y = scrollY + r.top + r.height / 2 - innerHeight / 2; if (calm.matches) scrollTo(0, y); else glide(y); };
+  b.onclick = () => {
+    held = null;
+    // The text comes to the middle, as far as the picture can stay in its place for it.
+    const r = s.getBoundingClientRect(), walk = $('.walk').getBoundingClientRect(), stage = $('.stage'), under = parseFloat(getComputedStyle(stage).top);
+    const y = scrollY + clamp(r.top + r.height / 2 - innerHeight / 2, walk.top - under, walk.bottom - under - stage.offsetHeight);
+    if (calm.matches) scrollTo(0, y); else glide(y);
+  };
   return $('.place').appendChild(b);
 }), apart = $('.apart');
 let step = null, line = -2, part = -2;
@@ -418,7 +443,7 @@ function enter(at) {
 }
 function follow() {
   played.style.transform = `scaleX(${clamp(scrollY / Math.max(1, root.scrollHeight - innerHeight))})`;
-  const mid = innerHeight * .55;
+  const mid = innerHeight * .45;
   const at = steps.findLast(s => s.getBoundingClientRect().top < mid) || steps[0];
   if (held !== null && Math.abs(scrollY - held) > 40) held = null;
   if (at !== step && held === null) enter(at);
@@ -433,24 +458,25 @@ all('.swap').forEach(s => { const tries = all('.tries button', s); tries.forEach
 
 // On phones every entry has its own picture, above its text. They are made when they are needed.
 function own(s) {
-  s.own.crop(s.dataset.near.split(',').map(Number));
-  s.own.paint(look, +s.dataset.to);
+  s.dataset.near.split(' ').forEach((part, i) => {
+    let v = s.own[i];
+    if (!v) {
+      const c = document.createElement('canvas');
+      c.className = 'own';
+      c.dataset.cell = 16;
+      if (i) c.setAttribute('aria-hidden', true);
+      else { c.setAttribute('role', 'img'); c.setAttribute('aria-label', `TermiPlay: ${$('h3', s).textContent}`); }
+      $('h3', s).before(c);
+      views.push(v = s.own[i] = new View(c));
+      watch.observe(c);
+    }
+    v.crop(part.split(',').map(Number));
+    v.paint(look, +s.dataset.to);
+  });
 }
 function phone() {
   step = null;
-  if (!narrow.matches) return;
-  for (const s of steps) if (!s.own) {
-    const c = document.createElement('canvas');
-    c.className = 'own';
-    c.dataset.cell = 16;
-    c.dataset.screen = s.dataset.to;
-    c.setAttribute('role', 'img');
-    c.setAttribute('aria-label', `TermiPlay: ${$('h3', s).textContent}`);
-    s.prepend(c);
-    views.push(s.own = new View(c));
-    watch.observe(c);
-    own(s);
-  }
+  if (narrow.matches) for (const s of steps) if (!s.own) { s.own = []; own(s); }
 }
 
 // Each credit shows what came of it.
@@ -460,8 +486,8 @@ credits.forEach(c => { c.addEventListener('pointerenter', () => credit(c)); c.ad
 
 // ---- arriving, once ----
 
-const waiting = [...all('#tour h2, #themes h2, #install h2'), ...all('.rest, .picks, .method table, .credits, .line')];
-all('.rest li, .credits dl div').forEach(e => e.style.setProperty('--i', [...e.parentElement.children].indexOf(e)));
+const waiting = [...all('#tour h2, #themes h2, #install h2'), ...all('.rest, .picks, .wide table, .credits, .line')];
+all('.rest > .lists li, .credits dl div').forEach(e => e.style.setProperty('--i', [...e.parentElement.children].indexOf(e)));
 const arrive = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) { e.target.classList.remove('wait'); arrive.unobserve(e.target); } }), { rootMargin: '1000000px 0px -18% 0px' });
 const watch = new IntersectionObserver(es => es.forEach(e => {
   const v = views.find(v => v.canvas === e.target || v.canvas.closest('.lens') === e.target) || bars.find(b => b.canvas === e.target);
@@ -516,7 +542,7 @@ function tick(ms) {
     if (proof.seen) drawMelt(p);
     const n = Math.floor(ms / 1000 * FPS), next = n !== shown && !paused ? n : null;
     shown = n;
-    for (const v of views) if (v.sweep || v.seen || v === hero && p > .56) v.tick(performance.now(), next);
+    for (const v of views) if (v.sweep || v.seen || v === hero && p > .68) v.tick(performance.now(), next);
     if (!paused || bars.some(b => ms / 1000 - b.born < 1)) for (const b of bars) if (b.seen) drawBars(b, ms / 1000, dt);
   }
   else if (!paused) {
@@ -527,32 +553,6 @@ function tick(ms) {
   requestAnimationFrame(tick);
 }
 addEventListener('resize', () => { if (!look) return; tour.place(); proofs.place(); drawMelt(proofAt(), true); bars.forEach(b => drawBars(b, performance.now() / 1000, .1)); });
-
-// ---- copying and sending ----
-
-const system = navigator.userAgentData?.platform || navigator.platform || '';
-$('.other').hidden = !system || /win/i.test(system) || matchMedia('(pointer: coarse)').matches;
-
-const touch = matchMedia('(pointer: coarse)').matches;
-all('.copy').forEach(b => b.onclick = async () => {
-  const done = $('.done'), row = b.closest('.line'), command = $('code', row);
-  try { await navigator.clipboard.writeText(command.textContent); b.textContent = done.textContent = 'Copied'; row.classList.add('hit'); bars.forEach(o => { if (o.seen) o.kick = 1; }); }
-  catch { getSelection().selectAllChildren(command); b.textContent = touch ? 'Hold to copy' : 'Press Ctrl+C'; done.textContent = touch ? 'Selected. Press and hold it to copy.' : 'Selected. Press Ctrl+C to copy.'; }
-  setTimeout(() => { b.textContent = 'Copy'; done.textContent = ''; row.classList.remove('hit'); }, 2500);
-});
-if (matchMedia('(pointer: coarse) and (max-width: 860px)').matches) {
-  const address = location.href.split('#')[0];
-  $('.acts .send').hidden = $('.touch').hidden = false;
-  $('.acts a.main').hidden = true;
-  // As with Copy, the button itself says what happened.
-  const tell = (b, t) => { b.style.minWidth = `${b.offsetWidth}px`; b.textContent = $('.said').textContent = t; setTimeout(() => { b.textContent = 'Send myself the link'; b.style.minWidth = ''; $('.said').textContent = ''; }, 2500); };
-  all('.send').forEach(b => b.onclick = async () => {
-    try {
-      if (navigator.share) await navigator.share({ title: 'TermiPlay', url: address });
-      else { await navigator.clipboard.writeText(address); tell(b, 'Link copied'); }
-    } catch (e) { if (e.name !== 'AbortError') prompt('Copy this link, and open it on your PC:', address); }
-  });
-}
 
 // ---- start ----
 
@@ -567,11 +567,12 @@ ready.finally(() => {
   phone();
   narrow.addEventListener('change', phone);
   follow();
-  if (narrow.matches) all('.pan').forEach(p => { p.scrollLeft = p.scrollWidth * .225; });
   // Only now may anything hide, so a page whose script failed shows everything.
   waiting.forEach(e => { e.classList.add('wait'); arrive.observe(e); });
   root.classList.add('js');
   // The blocks only have a size from here on.
   drawMelt(proofAt(), true);
   requestAnimationFrame(tick);
+  more();
 });
+document.addEventListener('copied', () => bars.forEach(b => { if (b.seen) b.kick = 1; }));
