@@ -184,7 +184,7 @@ These are in the source here, but not yet in the released version that the insta
 
 **Followed artists:** press `o` on a song and choose Follow, or open "Artists you follow" at the end of Home. New singles and albums then show on Home. TermiPlay looks at YouTube Music at most once a day, without an account, and not by itself on battery or with limited data. You can follow up to 100 artists, and the list stays on this PC.
 
-**Podcasts:** open the Podcasts page and press `/` to find one by name, or paste the address of its feed. You need no account. An episode goes on where it stopped, and each podcast keeps its own speed. `,` goes back 15 seconds, `.` goes on 30. Names are looked up in Apple's list; everything else comes straight from the podcast. Episodes can't be saved to this PC.
+**Podcasts:** open the Podcasts page and press `/` to find one by name, or paste the address of its feed. You need no account. An episode goes on where it stopped, and each podcast keeps its own speed. `,` goes back 15 seconds, `.` goes on 30. Names are looked up in Apple's list; everything else comes straight from the podcast. Episodes can't be saved to this PC, and the few in the Ogg format can't be played.
 
 **ListenBrainz and Last.fm:** TermiPlay can add the songs you hear to your list there. It is off until you sign in: press `i`, then "ListenBrainz and Last.fm". It sends title, artist, album if known, length and time, and nothing else. This includes YouTube videos and names taken from your files. A private switch stops it for as long as you like. Last.fm needs a free key of your own.
 
