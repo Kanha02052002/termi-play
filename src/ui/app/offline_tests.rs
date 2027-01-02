@@ -86,7 +86,7 @@ fn kept(songs: &[Track]) -> (App, u64) {
 
 /// As the file was when it was saved.
 fn file(path: &str) -> Saved {
-    Saved { path: Path::new(path).into(), len: 3 << 20, time: 1 }
+    Saved { path: Path::new(path).into(), len: 3 << 20, time: 1, vol: None }
 }
 
 fn done(a: &mut App, n: u64, id: &str) {

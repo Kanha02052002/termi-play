@@ -236,11 +236,13 @@ pub fn playlist(id: &str, cookies: Option<&Cookies>) -> Result<List, String> {
     }
     let v = ask("browse", json!({"browseId": format!("VL{id}")}), cookies)?;
     let (name, tracks, cut) = whole(v, |t| ask("browse", json!({"continuation": t}), cookies))?;
-    Ok(List { from: if cut { CUT.into() } else { String::new() }, name, tracks })
+    Ok(List { from: if !cut { "" } else if tracks.len() >= MAX_LIST { LONG } else { CUT }.into(), name, tracks })
 }
 
 /// Stands in `from` of a playlist that may have more songs than came.
 pub const CUT: &str = "cut short";
+/// The same for one that has more songs than are ever read.
+pub const LONG: &str = "too long";
 
 /// How many songs the head of a playlist speaks of, such as "120 songs".
 fn told(v: &Value) -> Option<usize> {
@@ -260,7 +262,7 @@ fn whole(mut v: Value, mut more: impl FnMut(&str) -> Result<Value, String>) -> R
         let new = songs(&v);
         if new.is_empty() {
             // After the last song this is usual. Otherwise a page is missing.
-            cut = all_of_it.is_none_or(|n| tracks.len() < n);
+            cut = all_of_it.is_none();
             break;
         }
         tracks.extend(new);
@@ -268,7 +270,8 @@ fn whole(mut v: Value, mut more: impl FnMut(&str) -> Result<Value, String>) -> R
     if tracks.is_empty() {
         return Err("This playlist is empty, private or doesn't exist.".into());
     }
-    cut |= tracks.len() >= MAX_LIST;
+    // YouTube also counts songs that can't be played, so this alone doesn't say that a page is missing.
+    cut |= all_of_it.is_some_and(|n| tracks.len() < n) || tracks.len() > MAX_LIST || tracks.len() == MAX_LIST && all_of_it.is_none() && next_page(&v).is_some();
     tracks.truncate(MAX_LIST);
     tracks.shrink_to_fit();
     Ok((name, tracks, cut))
@@ -802,6 +805,13 @@ mod tests {
         assert_eq!(end(page(""), json!({})), Ok((2, true)));
         assert_eq!(end(page("2 songs"), json!({})), Ok((2, false)), "what comes after the last song may be empty");
         assert_eq!(end(page("3 songs"), json!({"all": [song("ccccccccccc")]})), Ok((3, false)));
+        let last = |says| {
+            let mut p = page(says);
+            p.as_object_mut().unwrap().remove("continuationCommand");
+            whole(p, |_| panic!("there is no other page")).map(|(_, t, cut)| (t.len(), cut))
+        };
+        assert_eq!(last("300 songs"), Ok((2, true)), "fewer than YouTube names");
+        assert_eq!((last("2 songs"), last("")), (Ok((2, false)), Ok((2, false))));
         assert!(whole(page("3 songs"), |_| Err("No connection.".into())).is_err());
     }
 

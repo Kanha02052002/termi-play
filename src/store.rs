@@ -270,7 +270,12 @@ fn load_from<T: DeserializeOwned + Default>(path: &Path) -> T {
 /// Keep a file that can't be read, so nothing is lost for good.
 fn aside(path: &Path) -> bool {
     let to = (1..100).map(|n| path.with_extension(if n == 1 { "damaged".into() } else { format!("damaged{n}") })).find(|p| !p.exists());
-    to.is_some_and(|to| std::fs::rename(path, to).is_ok())
+    to.is_some_and(|to| {
+        let done = std::fs::rename(path, &to).is_ok();
+        // When it was found, not when it was written: who looks at it later wants to know what was saved since.
+        let _ = std::fs::OpenOptions::new().write(true).open(&to).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        done
+    })
 }
 
 fn parse<T: DeserializeOwned + Default>(path: &Path, b: &[u8]) -> T {

@@ -1,6 +1,6 @@
 //! Playlists that are kept offline: their page, their marks, and the one song after the other that is saved for them. What counts and when it may run is in `keep`.
 use super::*;
-use crate::keep::{self, Book, Count, Facts, Fault, MAX_LISTS, News, One, Order, Place, Plan, RENEW, Saved, Songs, Stamp, TRIES, Wait};
+use crate::keep::{self, Book, Count, Facts, Fault, MAX_LISTS, News, One, Order, Place, Plan, RENEW, Saved, Songs, Stamp, TRIES, Twins, Wait};
 use crate::save::State;
 use std::collections::HashMap;
 use std::path::Path;
@@ -22,6 +22,8 @@ pub enum OfflineJob {
     Delete,
     Sure,
     Leave,
+    /// The playlists are right although a file with them was damaged.
+    Trust,
 }
 
 /// The song that is being saved.
@@ -60,7 +62,14 @@ pub struct Offline {
     trash: Vec<(Arc<str>, Arc<Path>)>,
     clean_at: f64,
     /// Lists on YouTube that came without all their songs, and playlists made here that were there in this run.
-    cut: HashSet<String>,
+    cut: HashMap<String, (u64, u64)>,
+    long: HashSet<String>,
+    /// The list that nobody knows all songs of, when that holds up the offer.
+    unsure: String,
+    /// Files with the same name as another one: those that still have to be looked at, and those that are really others.
+    twins: Vec<Twins>,
+    asked: Vec<Twins>,
+    apart: HashMap<Arc<str>, Vec<Arc<str>>>,
     seen: HashSet<String>,
     /// Songs that go behind the others until this second, and how often it was the song or YouTube.
     later: HashMap<Arc<str>, (u8, u64)>,
@@ -109,6 +118,8 @@ const START: f64 = 20.0;
 const END: f64 = 45.0;
 /// A list on YouTube that couldn't be reached is looked at again after this many seconds.
 const AGAIN: u64 = 30 * 60;
+/// When a list still has fewer songs than YouTube names after this many seconds, that is all there is.
+const LATER: u64 = 3 * 60 * 60;
 
 /// Why this list can't be kept offline.
 fn refusal(id: &ListId) -> Option<&'static str> {
@@ -119,6 +130,13 @@ fn refusal(id: &ListId) -> Option<&'static str> {
         ListId::YouTube(i) if i.starts_with("RD") && !youtube::made_by_hand(i) => Some("A mix has other songs each time, so it can't be kept offline. Press O to make your own copy; that one can."),
         _ => None,
     }
+}
+
+/// A number for these songs, in whatever order they come.
+fn which(t: &[Track]) -> u64 {
+    let mut ids: Vec<&str> = t.iter().map(|t| &*t.id).collect();
+    ids.sort_unstable();
+    ids.iter().flat_map(|i| i.bytes().chain([0])).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
 /// The number of a playlist made here.
@@ -337,8 +355,12 @@ impl App {
         };
         v.push(Row::Note(format!("{name}: {}.", here(c))));
         v.extend(away(c));
-        if o.book.list(&id.key()).is_some_and(|l| l.cut) {
-            v.push(Row::Note("YouTube didn't send every song of it. It is asked again later.".into()));
+        if let Some(l) = o.book.list(&id.key()) {
+            if l.long {
+                v.push(Row::Note("This playlist has more than 5,000 songs. TermiPlay only reads the first 5,000, so the others aren't saved.".into()));
+            } else if l.cut {
+                v.push(Row::Note("YouTube sent fewer songs than it names. Until it says the same again some hours later, nothing counts as taken out.".into()));
+            }
         }
         v.push(self.offline_doing());
         if !self.set.saving.play_saved {
@@ -390,16 +412,27 @@ impl App {
             }
         } else if o.held {
             v.push(head("NO LONGER NEEDED"));
-            v.push(Row::Note(if o.facts.as_ref().is_some_and(|f| f.damaged) {
-                "A file with your playlists was damaged, so nobody knows which songs they need. Nothing is offered for deletion."
+            if let Some(f) = o.facts.as_ref().and_then(|f| f.unread.as_ref()) {
+                v.push(Row::Note(format!("{f} couldn't be read at the start, so nothing is offered for deletion. Start TermiPlay again.")));
+            } else if let Some(d) = self.offline_damage() {
+                let (name, folder) = (d.path.file_name().unwrap_or_default().to_string_lossy(), d.path.parent().unwrap_or(&d.path).display());
+                v.push(Row::Note(format!("A file with your playlists was damaged and set aside as {name} in {folder}. A song in it may be missing in your playlists now, so nothing is offered for deletion.")));
+                v.push(press(OfflineJob::Trust, "My playlists are right, go on"));
             } else {
-                "A playlist can't be read completely, so nobody knows which songs it needs. Nothing is offered for deletion."
-            }.into()));
+                v.push(Row::Note(format!("Nobody knows every song of {} now, so nothing is offered for deletion.", cut(&o.unsure, 40))));
+            }
         }
         if !o.left.is_empty() && !v.is_empty() {
             v.push(Row::Warn(o.left.clone()));
         }
         v
+    }
+
+    /// A damaged file that may have had songs which were saved here.
+    fn offline_damage(&self) -> Option<&keep::Damage> {
+        let b = &self.offline.book;
+        let oldest = b.got.values().map(|s| s.time).min().unwrap_or(0);
+        self.offline.facts.as_ref()?.damage.as_ref().filter(|d| d.counts(oldest, b.trusted))
     }
 
     fn offline_name(&self, f: &(Arc<str>, Saved)) -> String {
@@ -487,6 +520,11 @@ impl App {
                 self.offline_edited();
                 self.say("They are tried again, one after the other.");
             }
+            OfflineJob::Trust => {
+                let Some(time) = self.offline_damage().map(|d| d.time) else { return };
+                self.offline.book.trusted = time;
+                self.offline_edited();
+            }
             OfflineJob::Delete | OfflineJob::Leave => {
                 self.offline_count();
                 let o = &mut self.offline;
@@ -506,7 +544,7 @@ impl App {
                 if !files.is_empty() {
                     let needed = self.offline_needed();
                     let known = self.offline.book.lists.iter().filter(|l| !self.offline.counts.get(&l.key).is_none_or(|c| c.unknown)).map(|l| l.key.clone()).collect();
-                    self.cmds.push(Cmd::Offline(Order::Delete(keep::Ask { files, needed, known })));
+                    self.cmds.push(Cmd::Offline(Order::Delete(keep::Ask { files, needed, known, trusted: self.offline.book.trusted })));
                 }
                 self.rows_moved();
                 self.fix(1);
@@ -526,7 +564,8 @@ impl App {
         let mut one = One { key: key.clone(), name: name.clone(), ..One::default() };
         if matches!(id, ListId::YouTube(_)) {
             (one.tracks, one.looked) = (Arc::new(self.offline_songs(&key).unwrap_or_default()), self.clock);
-            one.cut = self.offline.cut.contains(&key);
+            one.short = self.offline.cut.get(&key).copied();
+            (one.cut, one.long) = (one.short.is_some(), self.offline.long.contains(&key));
             if one.tracks.is_empty() {
                 return self.say("This playlist has no songs yet.");
             }
@@ -630,18 +669,37 @@ impl App {
         let mut spare: Vec<(Arc<str>, Saved)> = o.book.got.iter().filter(|(id, _)| !plan.wanted.contains(*id) && !o.away.contains(*id)).filter(|(id, s)| files.get(&***id).is_some_and(|d| *d.1 == *s.path)).map(|(id, s)| (id.clone(), s.clone())).collect();
         let trash: Vec<_> = o.book.began.iter().filter(|(id, _)| whole && !plan.wanted.contains(*id) && !o.book.yours.contains(*id) && o.run.as_ref().is_none_or(|r| r.track.id != **id)).map(|(id, f)| (id.clone(), f.clone())).collect();
         self.offline.plan = plan;
+        self.offline.twins.clear();
         if !spare.is_empty() {
             let needed = self.offline_needed();
-            let local: HashSet<Arc<str>> = self.own.all.iter().flat_map(|p| &p.tracks).chain(&self.library.saved).filter(|t| t.service == Service::Local).map(|t| keep::path_key(Path::new(&*t.id))).collect();
-            let mut users: HashMap<Arc<str>, u32> = HashMap::new();
-            self.downloads.iter().for_each(|d| *users.entry(keep::path_key(&d.1)).or_default() += 1);
+            spare.retain(|(id, _)| !needed.contains(id));
+            // Other files by their name, each with its song if it is a download. Two ways can lead to one file, which only the drive knows.
+            let mut names: HashMap<Arc<str>, Vec<(Arc<str>, Option<&Arc<str>>)>> = spare.iter().map(|(_, s)| (keep::file_name(&keep::path_key(&s.path)).into(), Vec::new())).collect();
+            let mut add = |k: Arc<str>, id| if let Some(v) = names.get_mut(keep::file_name(&k)) { v.push((k, id)) };
+            self.own.all.iter().flat_map(|p| &p.tracks).chain(&self.library.saved).filter(|t| t.service == Service::Local).for_each(|t| add(keep::path_key(Path::new(&*t.id)), None));
+            self.downloads.iter().for_each(|d| add(keep::path_key(&d.1), Some(&d.0.id)));
+            self.offline.book.yours.iter().filter(|y| y.contains('\\')).for_each(|y| add(y.clone(), None));
+            let (apart, mut ask) = (&self.offline.apart, Vec::new());
             spare.retain(|(id, s)| {
                 let k = keep::path_key(&s.path);
-                !needed.contains(id) && !local.contains(&k) && users.get(&k).is_none_or(|n| *n < 2)
+                let mut others: Vec<Arc<str>> = names[keep::file_name(&k)].iter().filter(|o| o.1 != Some(id)).map(|o| o.0.clone()).collect();
+                others.sort();
+                others.dedup();
+                if others.is_empty() || apart.get(id) == Some(&others) {
+                    return true;
+                }
+                if !others.contains(&k) {
+                    ask.push((id.clone(), s.path.clone(), others));
+                }
+                false
             });
+            self.offline.twins = ask;
         }
+        let damaged = self.offline_damage().is_some();
         let o = &mut self.offline;
-        let sure = whole && o.facts.as_ref().is_some_and(|f| !f.damaged) && !o.book.lists.iter().any(|l| l.cut);
+        let hole = o.plan.counts.iter().zip(&o.book.lists).find(|(c, l)| c.unknown || l.cut).map(|(_, l)| l.name.clone());
+        let sure = hole.is_none() && !damaged && o.facts.as_ref().is_some_and(|f| f.unread.is_none());
+        o.unsure = hole.unwrap_or_default();
         o.held = !sure && o.facts.is_some() && !spare.is_empty();
         if !sure {
             spare.clear();
@@ -720,6 +778,9 @@ impl App {
         if self.offline.facts.is_none() || self.t - self.offline.looked > if active { 10.0 * SECOND } else { MINUTE } {
             self.offline_look();
         }
+        if !self.offline.twins.is_empty() && self.offline.twins != self.offline.asked {
+            self.offline_look();
+        }
         self.offline_write();
         if self.offline.slow != spotify {
             self.offline.slow = spotify;
@@ -782,15 +843,21 @@ impl App {
                 return;
             }
         };
-        let short = l.from == youtube::CUT;
-        if short { _ = self.offline.cut.insert(key.clone()) } else { _ = self.offline.cut.remove(key) }
+        let (now, long) = (self.clock, l.from == youtube::LONG);
+        let was = self.offline.book.list(key).and_then(|l| l.short).or(self.offline.cut.get(key).copied());
+        // The same answer some hours later: the songs that are missing can't be played, or are gone.
+        let what = which(&l.tracks);
+        let short = (l.from == youtube::CUT).then(|| was.filter(|w| w.0 == what && w.1 <= now).unwrap_or((what, now)));
+        let cut = short.is_some_and(|s| now - s.1 < LATER);
+        if let Some(s) = short { _ = self.offline.cut.insert(key.clone(), s) } else { _ = self.offline.cut.remove(key) }
+        if long { _ = self.offline.long.insert(key.clone()) } else { _ = self.offline.long.remove(key) }
         let Some(one) = self.offline.book.lists.iter_mut().find(|o| o.key == *key && !o.tracks.is_empty() && !l.tracks.is_empty()) else { return };
         one.looked = self.clock;
         self.offline.changed = true;
-        self.offline.dirty |= one.cut != short;
-        one.cut = short;
+        self.offline.dirty |= one.cut != cut;
+        (one.cut, one.short, one.long) = (cut, short, long);
         let mut tracks = l.tracks.clone();
-        if short {
+        if cut || long {
             // What didn't come isn't out of the list.
             let new: HashSet<&Arc<str>> = l.tracks.iter().map(|t| &t.id).collect();
             tracks.extend(one.tracks.iter().filter(|t| !new.contains(&t.id)).cloned());
@@ -816,7 +883,8 @@ impl App {
             let known = self.downloads.iter().filter(|d| d.0.service == Service::YouTube && o.plan.wanted.contains(&d.0.id) && !o.book.got.contains_key(&d.0.id)).map(|d| (d.0.id.clone(), Arc::from(d.1.as_path()), None));
             known.chain(o.book.got.iter().map(|(k, s)| (k.clone(), s.path.clone(), Some(s.clone())))).collect()
         });
-        let order = Order::Look { turn, files, stamp: o.stamp };
+        let order = Order::Look { turn, files, stamp: o.stamp, twins: o.twins.clone() };
+        self.offline.asked = self.offline.twins.clone();
         (self.offline.looking, self.offline.looked) = (true, self.t);
         self.cmds.push(Cmd::Offline(order));
     }
@@ -875,7 +943,8 @@ impl App {
         self.offline.looking = false;
         let (book, gone) = (f.book.take(), f.gone.take());
         let (away, other) = (std::mem::take(&mut f.away), std::mem::take(&mut f.other));
-        self.offline.dirty |= self.offline.facts.as_ref().is_none_or(|was| was.damaged != f.damaged);
+        self.offline.dirty |= self.offline.facts.as_ref().is_none_or(|was| was.damage != f.damage || was.unread != f.unread) || !f.apart.is_empty();
+        self.offline.apart.extend(std::mem::take(&mut f.apart));
         self.offline.stamp = f.stamp.or(self.offline.stamp);
         self.offline.facts = Some(f);
         if let Some(b) = book {

@@ -33,6 +33,10 @@ pub struct One {
     pub looked: u64,
     /// YouTube may have more songs in it than came. What is in it is known, but not what isn't.
     pub cut: bool,
+    /// An answer with fewer songs than YouTube names: which songs, and when it came first.
+    pub short: Option<(u64, u64)>,
+    /// More songs than are ever read. Every song it once had stays in `tracks`.
+    pub long: bool,
     /// The user deleted the playlist. Only then does a missing one have no songs; otherwise its songs aren't known.
     pub gone: bool,
 }
@@ -44,14 +48,17 @@ pub struct Saved {
     pub len: u64,
     /// When it was written, in nanoseconds since 1970.
     pub time: u64,
+    /// The number of its drive. Another stick in the same place has another one.
+    #[serde(default)]
+    pub vol: Option<u32>,
 }
 
 impl Saved {
     /// None when it can't be said.
     pub fn of(p: &Path) -> Option<Saved> {
         let m = fs::symlink_metadata(p).ok().filter(|m| m.is_file())?;
-        let time = m.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos() as u64;
-        Some(Saved { path: p.into(), len: m.len(), time })
+        let time = nanos(m.modified().ok()?)?;
+        Some(Saved { path: p.into(), len: m.len(), time, vol: volume(p) })
     }
 
     fn same(&self) -> bool {
@@ -64,9 +71,45 @@ pub fn path_key(p: &Path) -> Arc<str> {
     p.to_string_lossy().replace('/', "\\").to_lowercase().into()
 }
 
+/// The path without links and other ways around. None when it can't be followed.
+fn real(p: &Path) -> Option<Arc<str>> {
+    fs::canonicalize(p).ok().map(|p| path_key(&p))
+}
+
+/// Real paths that were looked up, by the written ones.
+type Ways = HashMap<Arc<str>, Option<Arc<str>>>;
+
+/// Whether the other path may lead to the same file. Of one that can't be followed now, only the name speaks.
+fn may_be(real_one: &str, p: &Path, other: &Arc<str>, ways: &mut Ways) -> bool {
+    match ways.entry(other.clone()).or_insert_with(|| real(Path::new(&**other))) {
+        Some(o) => **o == *real_one,
+        None => file_name(other) == file_name(&path_key(p)),
+    }
+}
+
+/// The name at the end of a `path_key`.
+pub fn file_name(key: &str) -> &str {
+    key.rsplit('\\').next().unwrap_or(key)
+}
+
+/// A file with playlists that was damaged and set aside.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Damage {
+    pub path: PathBuf,
+    /// When that was found, as in `Saved`.
+    pub time: u64,
+}
+
+impl Damage {
+    /// Songs saved before it may have been in it. Later ones weren't, and the user may know better.
+    pub fn counts(&self, oldest: u64, trusted: u64) -> bool {
+        self.time > oldest && self.time > trusted
+    }
+}
+
 impl PartialEq for One {
     fn eq(&self, o: &One) -> bool {
-        self.key == o.key && self.name == o.name && self.looked == o.looked && self.cut == o.cut && self.gone == o.gone && (Arc::ptr_eq(&self.tracks, &o.tracks) || self.tracks == o.tracks)
+        self.key == o.key && self.name == o.name && self.looked == o.looked && self.cut == o.cut && self.short == o.short && self.long == o.long && self.gone == o.gone && (Arc::ptr_eq(&self.tracks, &o.tracks) || self.tracks == o.tracks)
     }
 }
 
@@ -87,6 +130,8 @@ pub struct Book {
     pub got: BTreeMap<Arc<str>, Saved>,
     /// What the user saved by an order: songs by their id, files by their path. They are never offered, and no window takes this back.
     pub yours: BTreeSet<Arc<str>>,
+    /// Damage up to this moment doesn't count: the user says that the playlists are right.
+    pub trusted: u64,
     /// Songs whose saving began, and the folder. Something unfinished of them may lie there.
     pub began: BTreeMap<Arc<str>, Arc<Path>>,
     pub tries: BTreeMap<Arc<str>, Try>,
@@ -109,6 +154,7 @@ impl Book {
         join(&mut self.got, &base.got, &theirs.got);
         join(&mut self.tries, &base.tries, &theirs.tries);
         join(&mut self.began, &base.began, &theirs.began);
+        self.trusted = self.trusted.max(theirs.trusted);
         self.yours.extend(theirs.yours.iter().cloned());
         self.leave_yours();
     }
@@ -289,8 +335,11 @@ pub struct Facts {
     /// Of those, the ones on a drive that isn't connected, and the ones that aren't the file any more that was saved.
     pub away: HashSet<Arc<str>>,
     pub other: HashSet<Arc<str>>,
-    /// A file with playlists was damaged, so nobody knows what they had.
-    pub damaged: bool,
+    /// The last file with playlists that was damaged, and one that couldn't be read at the start.
+    pub damage: Option<Damage>,
+    pub unread: Option<String>,
+    /// Files that are none of these others with the same name.
+    pub apart: Vec<(Arc<str>, Vec<Arc<str>>)>,
     /// What another window wrote, and which state of the file that is.
     pub book: Option<Book>,
     pub stamp: Option<Stamp>,
@@ -351,7 +400,7 @@ pub fn against(f: &Facts, r: &Rules, size: u64) -> Option<Wait> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Order {
     /// Ask the PC. With files: which of them are gone.
-    Look { turn: bool, files: Option<Vec<(Arc<str>, Arc<Path>, Option<Saved>)>>, stamp: Option<Stamp> },
+    Look { turn: bool, files: Option<Vec<(Arc<str>, Arc<Path>, Option<Saved>)>>, stamp: Option<Stamp>, twins: Vec<Twins> },
     /// Save this song for a list.
     Save(u64, Track, String),
     /// The player finds this song on this PC from now on.
@@ -366,12 +415,16 @@ pub enum Order {
     Slow(bool),
 }
 
+/// A song, its file, and other files with the same name, which may be the same one.
+pub type Twins = (Arc<str>, Arc<Path>, Vec<Arc<str>>);
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ask {
     pub files: Vec<(Arc<str>, Saved)>,
     /// Songs that this window needs, and the lists whose songs it knows.
     pub needed: HashSet<Arc<str>>,
     pub known: HashSet<String>,
+    pub trusted: u64,
 }
 
 #[derive(Debug)]
@@ -411,10 +464,10 @@ pub fn load() -> Book {
 /// Do what was asked. `folder` is where songs are saved.
 pub fn work(o: Order, folder: &Path) -> Option<News> {
     Some(match o {
-        Order::Look { turn, files, stamp: was } => {
+        Order::Look { turn, files, stamp: was, twins } => {
             let now = stamp();
             let book = if now.is_some() && now != was { store::current(FILE).ok().flatten() } else { None };
-            News::Facts(Facts { turn: take_turn(turn), mains: win::mains(), online: win::online(), metered: metered(), free: free(folder), book, stamp: now, damaged: damaged(&store::data_dir()), ..files.map(found).unwrap_or_default() })
+            News::Facts(Facts { turn: take_turn(turn), mains: win::mains(), online: win::online(), metered: metered(), free: free(folder), book, stamp: now, damage: damage(&store::data_dir()), unread: store::held(), apart: apart(twins), ..files.map(found).unwrap_or_default() })
         }
         Order::Write(mut mine, base) => News::Written(write(&mut mine, &base).map(|_| (mine, stamp()))),
         Order::Delete(ask) => to_the_bin(&store::data_dir(), ask, &recycle::recycle),
@@ -436,8 +489,19 @@ pub fn work(o: Order, folder: &Path) -> Option<News> {
 
 const UNREAD: &str = "A playlist can't be read now, so nobody knows whether it needs the files.";
 
-fn damaged(dir: &Path) -> bool {
-    store::held().is_some() || ["playlists.damaged", "library.damaged"].iter().any(|n| dir.join(n).exists())
+fn damage(dir: &Path) -> Option<Damage> {
+    let ours = |p: &PathBuf| p.file_name().is_some_and(|n| ["playlists.damaged", "library.damaged"].iter().any(|d| n.to_string_lossy().starts_with(d)));
+    let all = fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(ours);
+    all.map(|path| Damage { time: fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(nanos).unwrap_or(u64::MAX), path }).max_by_key(|d| d.time)
+}
+
+fn nanos(t: SystemTime) -> Option<u64> {
+    t.duration_since(SystemTime::UNIX_EPOCH).ok().map(|d| d.as_nanos() as u64)
+}
+
+fn apart(all: Vec<Twins>) -> Vec<(Arc<str>, Vec<Arc<str>>)> {
+    let mut ways = Ways::new();
+    all.into_iter().filter(|(_, p, others)| real(p).is_some_and(|r| !others.iter().any(|o| may_be(&r, p, o, &mut ways)))).map(|t| (t.0, t.2)).collect()
 }
 
 /// What needs a file, read afresh: another window may have changed it a moment ago.
@@ -453,10 +517,11 @@ fn needs(dir: &Path, ask: &Ask) -> Option<Needs> {
     fn get<T: serde::de::DeserializeOwned + Default>(dir: &Path, n: &str) -> Option<T> {
         store::look(&dir.join(n)).ok().map(Option::unwrap_or_default)
     }
-    if damaged(dir) {
+    let book: Book = get(dir, FILE)?;
+    let oldest = book.got.values().chain(ask.files.iter().map(|f| &f.1)).map(|s| s.time).min().unwrap_or(0);
+    if store::held().is_some() || damage(dir).is_some_and(|d| d.counts(oldest, book.trusted.max(ask.trusted))) {
         return None;
     }
-    let book: Book = get(dir, FILE)?;
     let (own, library) = (get::<crate::playlist::Playlists>(dir, "playlists.json")?, get::<store::Library>(dir, "library.json")?);
     let downloads: Vec<(Track, PathBuf)> = get(dir, "downloads.json")?;
     let mut session = Some(Box::new(get::<store::Session>(dir, "session.json")?));
@@ -483,7 +548,7 @@ fn needs(dir: &Path, ask: &Ask) -> Option<Needs> {
 /// `bin` moves one file to the Recycle Bin; tests put their own in its place.
 fn to_the_bin(dir: &Path, ask: Ask, bin: &dyn Fn(&Path) -> Result<(), String>) -> News {
     let all = ask.files.len();
-    let (mut done, mut why) = (Vec::new(), String::new());
+    let (mut done, mut why, mut ways) = (Vec::new(), String::new(), Ways::new());
     for (id, s) in &ask.files {
         // Before each file, as many of them take a while. No window changes offline.json meanwhile.
         let one = energy::turn(&dir.join("offline-write.lock"));
@@ -491,15 +556,14 @@ fn to_the_bin(dir: &Path, ask: Ask, bin: &dyn Fn(&Path) -> Result<(), String>) -
             why = UNREAD.into();
             break;
         };
-        let k = path_key(&s.path);
-        let used = n.songs.contains(id) || n.book.is_yours(id, &s.path) || n.local.contains(&k) || n.downloads.iter().any(|d| d.1 == k && d.0 != *id);
-        let r = if used {
+        let others = || n.local.iter().chain(n.book.yours.iter().filter(|y| y.contains('\\'))).chain(n.downloads.iter().filter(|d| d.0 != *id).map(|d| &d.1));
+        let r = if n.songs.contains(id) || n.book.is_yours(id, &s.path) {
             Err("Something needs a file again.".into())
-        } else if !s.path.exists() && !away(&s.path) {
-            // That is what was wanted.
-            Ok(())
-        } else if away(&s.path) {
-            Err("The drive isn't connected.".into())
+        } else if !s.path.exists() {
+            // One that is gone already is what was wanted.
+            if away(&s.path, s.vol) { Err("The drive isn't connected.".into()) } else { Ok(()) }
+        } else if real(&s.path).is_none_or(|r| others().any(|o| may_be(&r, &s.path, o, &mut ways))) {
+            Err("Something else uses a file, or may use it.".into())
         } else if !s.same() {
             Err("A file isn't the one any more that was saved.".into())
         } else {
@@ -523,10 +587,25 @@ fn write(mine: &mut Book, base: &Book) -> Result<(), String> {
     store::save(FILE, mine)
 }
 
-/// On a drive that isn't connected. With another stick in the same place, the folder isn't there.
-fn away(p: &Path) -> bool {
+/// On a drive that isn't connected. Another stick may be in the same place; when nobody knows, a missing folder speaks for that.
+fn away(p: &Path, vol: Option<u32>) -> bool {
     let root = p.ancestors().last().unwrap_or(p);
-    !root.exists() || !win::fixed(root) && p.parent().is_some_and(|d| !d.is_dir())
+    !root.exists() || match (vol, volume(p)) {
+        (Some(was), Some(is)) => was != is,
+        _ => !win::fixed(root) && p.parent().is_some_and(|d| !d.is_dir()),
+    }
+}
+
+/// The number that a drive got when it was formatted.
+fn volume(p: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+    let root: Vec<u16> = p.ancestors().last()?.as_os_str().encode_wide().chain([0]).collect();
+    let mut n = 0;
+    // SAFETY: the text ends with 0, and what isn't wanted may be left out.
+    let ok = unsafe { GetVolumeInformationW(root.as_ptr(), null_mut(), 0, &mut n, null_mut(), null_mut(), null_mut(), 0) };
+    (ok != 0).then_some(n)
 }
 
 /// Files that are no longer there. One on a drive that isn't connected only waits for its drive.
@@ -535,7 +614,8 @@ fn found(files: Vec<(Arc<str>, Arc<Path>, Option<Saved>)>) -> Facts {
     for (id, p, saved) in files {
         if !p.is_file() {
             // A whole folder is asked about once.
-            if *drives.entry(p.parent().map(Path::to_path_buf)).or_insert_with(|| away(&p)) {
+            let vol = saved.and_then(|s| s.vol);
+            if *drives.entry((p.parent().map(Path::to_path_buf), vol)).or_insert_with(|| away(&p, vol)) {
                 f.away.insert(id);
             } else {
                 all.insert(id);
@@ -672,7 +752,7 @@ mod tests {
     #[test]
     fn two_windows_keep_each_others_lists_and_songs() {
         let one = |k: &str, n: usize| One { key: k.into(), name: k.into(), tracks: Arc::new((0..n).map(|i| yt(&i.to_string())).collect()), ..One::default() };
-        let file = |p: &str| Saved { path: Path::new(p).into(), len: 1, time: 1 };
+        let file = |p: &str| Saved { path: Path::new(p).into(), len: 1, time: 1, vol: None };
         let base = Book { lists: vec![one("a", 3), one("b", 0)], got: [("1".into(), file("1")), ("2".into(), file("2"))].into(), ..Book::default() };
         let (mut mine, mut theirs) = (base.clone(), base.clone());
         mine.lists.push(one("c", 1));
@@ -704,7 +784,7 @@ mod tests {
         let dir = store::data_dir();
         fs::create_dir_all(&dir).unwrap();
         let _ = fs::remove_file(dir.join(FILE));
-        let look = |turn, files, stamp| match work(Order::Look { turn, files, stamp }, &dir.join("not/there/yet")) { Some(News::Facts(f)) => f, n => panic!("{n:?}") };
+        let look = |turn, files, stamp| match work(Order::Look { turn, files, stamp, twins: Vec::new() }, &dir.join("not/there/yet")) { Some(News::Facts(f)) => f, n => panic!("{n:?}") };
         let other = OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("offline.lock")).unwrap();
         other.try_lock().unwrap();
         assert!(!look(true, None, None).turn);
@@ -799,9 +879,76 @@ mod tests {
         }
         write_json(&d.0, FILE, &Book::default());
         fs::write(d.0.join("library.damaged"), "x").unwrap();
+        fs::OpenOptions::new().write(true).open(d.0.join("library.damaged")).unwrap().set_modified(SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
         assert!(bin(&d.0, ask.files.clone()).is_empty());
         fs::remove_file(d.0.join("library.damaged")).unwrap();
         assert!(bin(&d.0, ask.files.clone()) == ["a".into()] && !p.exists() && d.0.join("bin/a.m4a").is_file() && text.is_file(), "only the song");
+    }
+
+    /// A second way to the same folder.
+    fn way(to: &Path, from: &Path) {
+        let done = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(from).arg(to).output().unwrap();
+        assert!(done.status.success(), "{done:?}");
+    }
+
+    #[test]
+    fn the_same_file_on_another_way_is_the_same_file() {
+        let d = place("ways");
+        let (songs, link) = (d.0.join("Songs"), d.0.join("Link"));
+        fs::create_dir_all(&songs).unwrap();
+        way(&songs, &link);
+        let (real, p) = (songs.join("a.m4a"), link.join("a.m4a"));
+        fs::write(&real, "x").unwrap();
+        let mut own = crate::playlist::Playlists::default();
+        let id = own.create("L");
+        own.add_all(id, &[t(Service::Local, &real.to_string_lossy())]);
+        write_json(&d.0, "playlists.json", &own);
+        assert!(bin(&d.0, vec![asked("a", &p)]).is_empty() && real.is_file(), "a song from this PC");
+        write_json(&d.0, "playlists.json", &crate::playlist::Playlists::default());
+        write_json(&d.0, "downloads.json", &[(yt("a"), &p), (yt("b"), &real)]);
+        assert!(bin(&d.0, vec![asked("a", &p)]).is_empty() && real.is_file(), "another download");
+        write_json(&d.0, "downloads.json", &[(yt("a"), &p)]);
+        write_json(&d.0, FILE, &Book { yours: [path_key(&real)].into(), ..Book::default() });
+        assert!(bin(&d.0, vec![asked("a", &p)]).is_empty() && real.is_file(), "the user's own");
+        // One with the same name that can't be reached now may be this one.
+        write_json(&d.0, FILE, &Book { yours: [path_key(&d.0.join("off/a.m4a"))].into(), ..Book::default() });
+        assert!(bin(&d.0, vec![asked("a", &p)]).is_empty() && real.is_file(), "nobody knows");
+        write_json(&d.0, FILE, &Book { yours: [path_key(&d.0.join("off/other.m4a"))].into(), ..Book::default() });
+        assert_eq!(bin(&d.0, vec![asked("a", &p)]), ["a".into()]);
+        // The same is said of twins: one is another file, one is the same, one can't be followed.
+        fs::write(&real, "x").unwrap();
+        fs::create_dir_all(d.0.join("Else")).unwrap();
+        fs::write(d.0.join("Else/a.m4a"), "x").unwrap();
+        let twin = |o: &Path| apart(vec![("a".into(), p.as_path().into(), vec![path_key(o)])]).len();
+        assert_eq!([&d.0.join("Else/a.m4a"), &real, &d.0.join("off/a.m4a")].map(|o| twin(o)), [1, 0, 0]);
+        // Only the way goes, not what it leads to.
+        let _ = fs::remove_dir(&link);
+    }
+
+    #[test]
+    fn a_deleted_folder_is_not_a_missing_drive() {
+        let d = place("folder");
+        let p = d.0.join("a.m4a");
+        fs::write(&p, "x").unwrap();
+        let s = Saved::of(&p).unwrap();
+        let other = Saved { path: d.0.join("no/a.m4a").as_path().into(), ..s.clone() };
+        assert!(s.vol.is_some() && !away(&other.path, s.vol), "the drive is there, the folder is gone");
+        assert!(away(&other.path, s.vol.map(|v| v ^ 1)), "another stick in the same place");
+    }
+
+    #[test]
+    fn damage_from_before_the_files_does_not_count() {
+        let d = place("damage");
+        let (p, old) = (d.0.join("a.m4a"), d.0.join("library.damaged"));
+        fs::write(&old, "x").unwrap();
+        fs::OpenOptions::new().write(true).open(&old).unwrap().set_modified(SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+        fs::write(&p, "x").unwrap();
+        fs::write(d.0.join("playlists.damaged"), "x").unwrap();
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        fs::OpenOptions::new().write(true).open(d.0.join("playlists.damaged")).unwrap().set_modified(later).unwrap();
+        assert!(bin(&d.0, vec![asked("a", &p)]).is_empty() && p.is_file(), "the later one counts");
+        fs::remove_file(d.0.join("playlists.damaged")).unwrap();
+        assert_eq!(bin(&d.0, vec![asked("a", &p)]), ["a".into()]);
     }
 
     #[test]

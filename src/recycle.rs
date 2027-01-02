@@ -9,6 +9,7 @@ use windows::Win32::UI::Shell::{FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIR
 use windows::core::{HRESULT, HSTRING, PCWSTR, Ref, Result};
 
 pub const NO_BIN: &str = "That drive has no Recycle Bin.";
+const ONLINE: &str = "A file is only online, such as with OneDrive, and not on this PC.";
 const BINNED: u8 = 1;
 const REFUSED: u8 = 2;
 const FAILED: &str = "Windows couldn't move a file to the Recycle Bin. Another program may be using it.";
@@ -77,6 +78,9 @@ impl IFileOperationProgressSink_Impl for OnlyToTheBin_Impl {
 
 /// Takes a moment, so never on the screen's thread. Windows shows nothing and asks nothing.
 pub fn recycle(p: &Path) -> std::result::Result<(), String> {
+    if win::online_only(p) {
+        return Err(ONLINE.into());
+    }
     // No test may touch the Recycle Bin of whoever runs it.
     if cfg!(test) {
         return Err(FAILED.into());
@@ -125,6 +129,15 @@ mod tests {
             assert_eq!(sink.PreDeleteItem(0, None).unwrap_err().code(), E_ABORT);
             assert!(sink.PreDeleteItem(TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32, None).is_ok());
         }
+        // OneDrive marks a file that is only online like this.
+        let p = std::env::temp_dir().join(format!("tp-online-{}.m4a", std::process::id()));
+        std::fs::write(&p, "x").unwrap();
+        let name: Vec<u16> = p.to_string_lossy().encode_utf16().chain([0]).collect();
+        // SAFETY: the text ends with 0.
+        assert_ne!(unsafe { windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(name.as_ptr(), 0x1000) }, 0);
+        let said = recycle(&p).unwrap_err();
+        let _ = std::fs::remove_file(&p);
+        assert!(said.contains("only online"), "{said}");
         assert!(recycle(&std::env::temp_dir().join("tp-no-such-file.m4a")).is_err(), "tests never reach the real one");
     }
 }

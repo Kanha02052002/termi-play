@@ -338,3 +338,99 @@ fn p09_unfinished_files_go_when_the_song_is_not_wanted() {
         assert_eq!(cleans(&a), 0);
     }
 }
+
+fn damage(name: &str, time: u64) -> Facts {
+    Facts { damage: Some(keep::Damage { path: name.into(), time }), ..good() }
+}
+
+/// A list on YouTube that is kept offline, with an answer as YouTube gives it.
+fn hits(from: &str, songs: &[Track]) -> Event {
+    Event::Loaded(ListId::YouTube("PLx".into()), Ok(List { from: from.into(), name: "Hits".into(), tracks: songs.to_vec() }))
+}
+
+fn with_hits(a: &mut App, songs: &[Track]) {
+    a.open_guest_list(Service::YouTube, ListId::YouTube("PLx".into()), "Hits".into());
+    a.hear(hits("", songs));
+    page(a);
+    choose(a, OfflineJob::Yes);
+    a.close_all();
+    pass(a, 12, &good());
+}
+
+#[test]
+fn q1_a_file_with_the_same_name_is_looked_at_before_it_is_offered() {
+    let (mut a, _) = taken_out();
+    let id = a.own.create("Other");
+    a.own.add_all(id, &[song(Service::Local, "D:\\Songs\\A.m4a")]);
+    a.own_changed();
+    pass(&mut a, 15, &good());
+    assert!(!offered(&mut a), "it may be the same file");
+    let twins = a.offline.twins.clone();
+    assert!(twins.len() == 1 && *twins[0].2 == ["d:\\songs\\a.m4a".into()], "{twins:?}");
+    // The drive says that they are two files.
+    pass(&mut a, 70, &Facts { apart: vec![(twins[0].0.clone(), twins[0].2.clone())], ..good() });
+    assert!(offered(&mut a));
+}
+
+#[test]
+fn q2_an_answer_that_is_too_short_counts_when_it_comes_again_later() {
+    const CUT: &str = crate::youtube::CUT;
+    let (mut a, _) = kept(&[]);
+    with_hits(&mut a, &[yt("a"), yt("b"), yt("c")]);
+    got(&mut a, "a", "D:\\Music\\a.m4a");
+    pass(&mut a, 15, &good());
+    let short = [yt("b"), yt("c")];
+    let has = |a: &App| a.offline.book.list("PLx").unwrap().tracks.len();
+    a.hear(hits(CUT, &short));
+    assert!(!offered(&mut a) && has(&a) == 3);
+    a.clock += 60;
+    a.hear(hits(CUT, &short));
+    assert!(!offered(&mut a) && has(&a) == 3, "a minute later says nothing new");
+    a.clock += RENEW;
+    a.hear(hits(CUT, &[yt("b")]));
+    assert!(!offered(&mut a) && has(&a) == 3, "another answer");
+    a.clock += RENEW;
+    a.hear(hits(CUT, &[yt("b")]));
+    assert!(offered(&mut a) && has(&a) == 1, "{}", flat(&a));
+}
+
+#[test]
+fn q3_very_long_lists_say_so_and_do_not_hold_up_the_others() {
+    let (mut a, _) = taken_out();
+    a.open_guest_list(Service::YouTube, ListId::YouTube("PLx".into()), "Hits".into());
+    a.hear(hits(LONG, &[yt("x"), yt("y")]));
+    page(&mut a);
+    choose(&mut a, OfflineJob::Yes);
+    got(&mut a, "x", "D:\\Music\\x.m4a");
+    pass(&mut a, 15, &good());
+    assert!(flat(&a).contains("more than 5,000 songs"), "{}", flat(&a));
+    // One that it once had may still be in it, behind the others.
+    a.hear(hits(LONG, &[yt("y")]));
+    a.close_all();
+    assert!(offered(&mut a), "{}", flat(&a));
+    page(&mut a);
+    assert!(!flat(&a).contains("Title x"), "{}", flat(&a));
+}
+
+const LONG: &str = crate::youtube::LONG;
+
+#[test]
+fn q3_damage_is_named_and_can_be_settled() {
+    let (mut a, _) = taken_out();
+    let file = "C:\\data\\playlists.damaged";
+    a.offline.searched = None;
+    pass(&mut a, 70, &damage(file, 5));
+    page(&mut a);
+    assert!(!flat(&a).contains("Move 1 file") && flat(&a).contains("playlists.damaged") && flat(&a).contains("C:\\data"), "{}", flat(&a));
+    press_row(&mut a, "My playlists are right, go on");
+    pass(&mut a, 15, &damage(file, 5));
+    assert!(flat(&a).contains("Move 1 file"), "{}", flat(&a));
+    // New damage counts again.
+    pass(&mut a, 15, &damage(file, u64::MAX));
+    assert!(!flat(&a).contains("Move 1 file"), "{}", flat(&a));
+    // Damage from before the first file never did.
+    let (mut a, _) = taken_out();
+    pass(&mut a, 70, &damage(file, 0));
+    page(&mut a);
+    assert!(flat(&a).contains("Move 1 file"), "{}", flat(&a));
+}
