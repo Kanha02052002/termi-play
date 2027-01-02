@@ -198,7 +198,8 @@ impl Feed {
         let mut r = self.0.ring.lock().unwrap();
         // It can have been switched off in this very moment.
         if let Some(p) = gain.filter(|_| self.0.even.on()).and_then(|g| r.song(turn).map(|p| (p, g))) {
-            p.0.even.aim(p.1);
+            let (gain, soon) = p.1;
+            if soon { p.0.even.room(gain) } else { p.0.even.aim(gain) }
         }
         while !sound.is_empty() {
             let Some(to) = r.of(turn) else { return false };
@@ -283,9 +284,26 @@ impl Output {
 
     /// The sound of this turn will be this song's. To be told before any of it comes, so that its gain is there from the first sample.
     pub fn level(&self, turn: u64, t: &crate::model::Track, at: f64, other: u64, eq: &Equalizer, around: &Surround) {
-        let gain = self.shared.even.begin(turn, t, at, other, boost(self.shared.volume.load(Relaxed), eq, around.kind != crate::spatial::Kind::Off));
+        let chain = (self.shared.volume.load(Relaxed), eq.clone(), around.kind != crate::spatial::Kind::Off);
+        let more = boost(chain.0, &chain.1, chain.2);
+        self.chain(|c| *c = chain);
+        let gain = self.shared.even.begin(turn, t, at, other, more);
         if let Some(p) = self.shared.ring.lock().unwrap().song(turn) {
             p.even.set(gain);
+        }
+    }
+
+    /// Songs that were made louder make room before something after them makes them louder still.
+    fn chain(&self, change: impl FnOnce(&mut crate::even::Chain)) {
+        let all = self.shared.even.chain(change);
+        if all.is_empty() {
+            return;
+        }
+        let mut r = self.shared.ring.lock().unwrap();
+        for (turn, gain) in all {
+            if let Some(p) = r.song(turn) {
+                p.even.room(gain);
+            }
         }
     }
 
@@ -610,13 +628,16 @@ impl Output {
         self.shared.paused.load(Relaxed)
     }
     pub fn set_volume(&self, percent: u16) {
+        self.chain(|c| c.0 = percent);
         self.shared.volume.store(percent, Relaxed);
     }
     pub fn set_equalizer(&self, eq: &Equalizer) {
+        self.chain(|c| c.1 = eq.clone());
         *self.shared.eq.lock().unwrap() = Some(eq.clone());
     }
 
     pub fn set_surround(&self, v: &Surround) {
+        self.chain(|c| c.2 = v.kind != crate::spatial::Kind::Off);
         *self.shared.surround.lock().unwrap() = Some(v.clone());
     }
 

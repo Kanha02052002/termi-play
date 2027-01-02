@@ -335,9 +335,9 @@ impl Item {
         self.key
     }
 
-    /// Which sound the file gives, with this stamp.
+    /// Which sound the file gives for its loudness, with this stamp: the same as `even::sound`.
     pub fn other(&self, stamp: u64) -> u64 {
-        self.other.unwrap_or(stamp)
+        self.other.filter(|o| *o != 1).unwrap_or(stamp)
     }
 
     /// Nothing at all is known of it.

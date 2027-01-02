@@ -574,13 +574,14 @@ impl Engine {
         let copy = song.copy.clone().map(|c| (c, song.secs));
         // The same song can come from another file than before, and a Spotify song from YouTube isn't the same recording.
         let other = crate::mood::other(&t, song.stamp);
+        let loud = crate::even::sound(&t, song.stamp, song.copy.as_deref());
         let name = t.clone();
-        self.begin(t, copy, other, |e, turn, at| e.decoder(&name, song, stop, turn, at));
+        self.begin(t, copy, (other, loud), |e, turn, at| e.decoder(&name, song, stop, turn, at));
     }
 
     /// The same with a song that was about to come in by itself.
     fn begin_kept(&mut self, (t, player, other): (Track, Player, u64)) {
-        self.begin(t, None, other, |_, turn, at| {
+        self.begin(t, None, (other, other), |_, turn, at| {
             if let Player::YouTube(tx, _) = &player {
                 let _ = tx.send((turn, at));
             }
@@ -598,7 +599,7 @@ impl Engine {
         Player::YouTube(tx, stop)
     }
 
-    fn begin(&mut self, t: Track, copy: Option<(String, u32)>, other: u64, player: impl FnOnce(&Engine, u64, f64) -> Player) {
+    fn begin(&mut self, t: Track, copy: Option<(String, u32)>, (other, loud): (u64, u64), player: impl FnOnce(&Engine, u64, f64) -> Player) {
         let at = self.wanted.as_ref().map_or(0.0, |w| w.1);
         if !self.device(&t) {
             return self.settle();
@@ -609,10 +610,10 @@ impl Engine {
         self.sound = other;
         self.out.energy().begin(self.turn, &t, at, other);
         self.out.moods().begin(self.turn, &t, at, other);
-        self.out.level(self.turn, &t, at, other, &self.eq, &self.around);
+        self.out.level(self.turn, &t, at, loud, &self.eq, &self.around);
         // A song on this PC can be read to its end now. From the web nothing is fetched for this.
         if let Some(f) = crate::mood::file_of(&t, &self.files) {
-            self.out.energy().read(&t, f, self.out.moods().want(&t, other), self.out.even().want(&t, other));
+            self.out.energy().read(&t, f, self.out.moods().want(&t, other), self.out.even().want(&t, loud));
         }
         self.told = false;
         let again = self.began();
@@ -1718,5 +1719,24 @@ mod tests {
         p.e.mix(b, 5.0);
         p.go(20.0, |e| e.settling());
         assert!(p.e.out.fading() && (p.e.out.gain() - 4.0).abs() < 0.01, "{}", p.e.out.gain());
+    }
+
+    #[test]
+    fn another_video_in_place_of_a_song_is_another_sound() {
+        let mut p = two("videos");
+        p.e.deaf = true;
+        p.e.set_even(true);
+        let (file, t) = (p.a.id.to_string(), Track { service: Service::Apple, id: "apple:9".into(), ..p.a.clone() });
+        let stamp = Song::stamp_of(std::fs::metadata(&file));
+        p.e.out.even().learn(&t, -18.0, crate::even::sound(&t, stamp, Some("v1")));
+        for (video, raised) in [(Some("v2"), false), (None, false), (Some("v1"), true)] {
+            p.e.stop();
+            let mut s = Song::open_file(Path::new(&file)).unwrap();
+            s.copy = video.map(String::from);
+            p.e.ready = Some((t.clone(), Box::new(s), Arc::default()));
+            p.e.start(t.clone(), 0.0);
+            assert!(p.e.now.as_ref().is_some_and(|n| n.0 == t));
+            assert_eq!(p.e.out.gain() > 3.9, raised, "{video:?}: {}", p.e.out.gain());
+        }
     }
 }

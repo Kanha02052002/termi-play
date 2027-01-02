@@ -154,7 +154,7 @@ fn pieces_and_repeats_give_the_same_as_the_whole() {
         m.jump(0);
         m.add(&all[..25 * R * 2]);
     }
-    let l = m.loud(40, false, 0).unwrap();
+    let l = m.loud(40, true, 0).unwrap();
     assert!((l.lufs - whole).abs() < 0.1 && l.whole() && l.heard <= 1.0, "{l:?}, not {whole}");
     // A third of it isn't the song.
     let mut m = Meter::new(0);
@@ -285,6 +285,115 @@ fn the_second_time_it_is_exact() {
     // Another sound of the same song, such as another file, is another song.
     let i = k.o.even();
     assert!(i.begin(99, &t, 0.0, 7, 0.0) <= 0.0);
+}
+
+/// Samples at full scale: there the sound is cut.
+fn cut(out: &[f32]) -> usize {
+    out.iter().filter(|x| x.abs() >= 1.0).count()
+}
+
+fn peak(sound: &[f32]) -> f32 {
+    sound.iter().fold(0.0, |m, x| m.max(x.abs()))
+}
+
+fn kept(k: &Deck, t: &Track) -> Loud {
+    *k.o.even().lock().book.get(key(t)).unwrap()
+}
+
+#[test]
+fn a_loud_ending_counts_however_late_it_comes() {
+    let (mut k, t, sound) = (Deck::new(true), song("3:05", 185), music(&[(-14.0, 182.0), (1.0, 3.0)], 4));
+    let turn = k.begin(&t, 0.0, 0.0);
+    k.play(&mut [(turn, &sound, 0)], 179.5, |_, _, _| {});
+    assert!(!kept(&k, &t).whole(), "its end wasn't heard: {:?}", kept(&k, &t));
+    // From the start again, now to the end.
+    let turn = k.begin(&t, 0.0, 0.0);
+    k.play(&mut [(turn, &sound, 0)], 185.1, |_, _, _| {});
+    let l = kept(&k, &t);
+    let ends = [false, true].map(|on| {
+        k.o.set_even(on);
+        let turn = k.begin(&t, 170.0, 0.0);
+        k.all(&mut [(turn, &sound, 170 * R * 2)], 15.1)
+    });
+    println!("kept {l:?}; cut before {}, now {}", cut(&ends[0]), cut(&ends[1]));
+    assert!(l.whole() && l.peak >= peak(&sound), "{l:?}");
+    assert!(cut(&ends[1]) <= cut(&ends[0]), "{} and {}", cut(&ends[0]), cut(&ends[1]));
+}
+
+#[test]
+fn a_song_whose_talking_is_skipped_is_known_as_well_and_its_talking_does_no_harm() {
+    // Somebody talks in the middle and at the end, and shouts after three seconds: the first two are decoded before the jump, and count.
+    let sound = music(&[(-14.0, 30.0), (1.0, 10.0), (-14.0, 50.0), (1.0, 10.0)], 4);
+    let parts = [Part { from: 27.0, to: 40.0 }, Part { from: 87.0, to: 100.0 }];
+    for told in [false, true] {
+        let (mut k, t) = (Deck::new(true), song("talk", 100));
+        let turn = k.begin(&t, 0.0, 0.0);
+        if told {
+            k.o.even().parts(&t, &parts);
+        }
+        k.play(&mut [(turn, &sound[..29 * R * 2], 0)], 27.0, |_, _, _| {});
+        let turn = k.o.jump(40.0);
+        k.play(&mut [(turn, &sound[..89 * R * 2], 40 * R * 2)], 47.0, |_, _, _| {});
+        k.begin(&song("next", 30), 0.0, 0.0);
+        if !told {
+            assert!(!kept(&k, &t).whole(), "somebody jumped over it by hand");
+            continue;
+        }
+        let turn = k.begin(&t, 0.0, 0.0);
+        let first = k.o.gain();
+        // This time nothing is skipped.
+        let all = k.all(&mut [(turn, &sound, 0)], 45.0);
+        println!("{:?}, {first} dB, {} dB after the shouting, {} cut", kept(&k, &t), k.o.gain(), cut(&all));
+        assert!(first > 1.0, "{first}");
+        assert!(cut(&all) == 0 && k.o.gain() < first);
+    }
+}
+
+#[test]
+fn a_raised_song_makes_room_when_something_after_it_gets_louder() {
+    let full = Equalizer { on: true, gain: [12.0; 10], headroom: false, width: 200, ..Equalizer::default() };
+    let round = Surround { kind: Kind::EightD, ..Surround::default() };
+    for (name, what) in [("volume 130", 0), ("equalizer", 1), ("8D", 2)] {
+        for level in [-14.0, -10.0, -7.0] {
+            let sound = music(&[(level, 21.0)], 2);
+            let set = |k: &Deck, up: bool| match what {
+                0 => k.o.set_volume(if up { 130 } else { 100 }),
+                1 => k.o.set_equalizer(if up { &full } else { &k.eq }),
+                _ => k.o.set_surround(if up { &round } else { &k.around }),
+            };
+            let work = [false, true].map(|on| {
+                let (mut k, t) = (Deck::new(on), song("a", 21));
+                know(&k.o, &t, &sound);
+                let turn = k.begin(&t, 0.0, 0.0);
+                let (mut at, mut work, mut gains) = ([(turn, &sound[..], 0)], 0.0, Vec::new());
+                k.play(&mut at, 2.0, |o, _, _| gains.push(o.gain()));
+                let first = gains[0];
+                assert!(!on || first > 1.0, "{first}");
+                set(&k, true);
+                // The gain is there after 0.15 s at most, and then the limiter lets go.
+                k.play(&mut at, 0.2, |o, _, _| gains.push(o.gain()));
+                let soon = *gains.last().unwrap();
+                k.play(&mut at, 0.8, |o, _, _| gains.push(o.gain()));
+                assert_eq!(soon, *gains.last().unwrap());
+                k.play(&mut at, 6.0, |o, d, _| {
+                    gains.push(o.gain());
+                    work += d.held() as f64;
+                });
+                let low = *gains.last().unwrap();
+                // And back, slowly.
+                set(&k, false);
+                k.play(&mut at, 12.0, |o, _, _| gains.push(o.gain()));
+                let (up, down) = gains.windows(2).fold((0f32, 0f32), |a, w| (a.0.max(w[1] - w[0]), a.1.min(w[1] - w[0])));
+                println!("{name}, {level}: {first:.2} dB, then {low:.2}, then {:.2}", gains.last().unwrap());
+                assert!(up <= SLOW / 100.0 + 1e-4 && down > -0.45, "{up} {down}");
+                assert!((gains.last().unwrap() - first).abs() < 0.01);
+                work
+            });
+            println!("{name}, {level}: {:.3} before, {:.3} now", work[0], work[1]);
+            // The limiter lets go ever more slowly, so a trace of the first moment stays: less than 0.0002 dB on average.
+            assert!(work[1] <= work[0] + 0.01, "{name}, {level}: {work:?}");
+        }
+    }
 }
 
 #[test]
@@ -467,12 +576,15 @@ fn the_limiter_never_has_more_to_do() {
                 k.o.set_volume(volume);
                 k.d.start_at(volume);
                 let turn = k.begin(&t, 0.0, 0.0);
-                let mut work = 0.0;
-                k.play(&mut [(turn, sound, 0)], 12.0, |_, d, _| work += d.held() as f64);
-                work
+                let (mut work, mut full) = (0.0, 0);
+                k.play(&mut [(turn, sound, 0)], 12.0, |_, d, out| {
+                    work += d.held() as f64;
+                    full += cut(out);
+                });
+                (work, full)
             });
-            println!("{name}, {what}: {:.3} before, {:.3} now", work[0], work[1]);
-            assert!(work[1] <= work[0] + 1e-6, "{name}, {what}: {work:?}");
+            println!("{name}, {what}: {:.3} before, {:.3} now; at full scale {} and {}", work[0].0, work[1].0, work[0].1, work[1].1);
+            assert!(work[1].0 <= work[0].0 + 1e-6 && work[1].1 <= work[0].1, "{name}, {what}: {work:?}");
         }
     }
 }
@@ -583,6 +695,20 @@ fn a_song_known_whole_never_changes_and_a_replaced_file_does() {
     b.put(2, l(-5.0, 1.0, 0));
     assert!(b.put(1, None) && !b.put(3, None));
     assert!(b.get(1).unwrap().lufs == -11.0 && b.0.len() == 2 && b.0[1].0 == 1);
+    // A part of another sound says less than all of the one before; all of it says more.
     b.put(1, l(-13.0, 0.3, 8));
+    assert_eq!(b.get(1).unwrap().lufs, -11.0);
+    b.put(1, l(-13.0, 1.0, 8));
     assert_eq!(b.get(1).unwrap().lufs, -13.0);
+}
+
+#[test]
+fn more_heard_replaces_less_and_a_peak_never_gets_smaller() {
+    let (mut b, l) = (Book::default(), |lufs, peak, heard| Some(Loud { lufs, peak, heard, other: 0 }));
+    b.put(1, l(-20.0, 0.15, 0.96));
+    b.put(1, l(-19.0, 0.9, 1.0));
+    assert_eq!(b.get(1).copied(), l(-19.0, 0.9, 1.0));
+    b.put(1, l(-18.0, 0.95, 0.5));
+    b.put(1, l(-18.0, 0.1, 1.0));
+    assert_eq!(b.get(1).copied(), l(-19.0, 0.95, 1.0));
 }

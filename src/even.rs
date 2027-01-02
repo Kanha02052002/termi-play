@@ -5,6 +5,7 @@ use crate::audio::RATE;
 use crate::dsp::{Equalizer, MAX_VOLUME};
 use crate::model::Track;
 use crate::mood::key;
+use crate::skip::Part;
 use crate::{energy, store};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -19,6 +20,11 @@ const HIGHEST: f32 = 6.0;
 const LIKELY: f32 = -3.0;
 /// From this share on a song counts as heard whole; and as heard well enough not to be turned any more while it plays.
 const WHOLE: f32 = 0.95;
+/// Nothing at all is missing, so nobody has to measure it again.
+const FULL: f32 = 0.99;
+/// The most a song counts for before its end was heard, and one with parts left out on purpose.
+const OPEN: f32 = 0.94;
+const LEFT: f32 = 0.97;
 const MOSTLY: f32 = 0.5;
 const SONGS: usize = 10_000;
 const FILE: &str = "loudness.json";
@@ -35,6 +41,8 @@ const LINE: usize = 64;
 const SLOW: f32 = 0.5;
 const FAST: f32 = 2.0;
 const SWITCH: f32 = 12.0;
+/// And when a song that was made louder has to make room for its peaks.
+const ROOM: f32 = 40.0;
 /// After so many frames of a song it moves no further than `REST` dB in all.
 const FREE: u64 = RATE as u64 * 30;
 const REST: f32 = 1.0;
@@ -45,14 +53,15 @@ pub struct Lift {
     now: f32,
     goal: f32,
     gain: f32,
-    quick: bool,
+    /// dB a second, as long as it isn't the usual one.
+    pace: Option<f32>,
     played: u64,
     rest: f32,
 }
 
 impl Lift {
     pub fn new() -> Lift {
-        Lift { now: 0.0, goal: 0.0, gain: 1.0, quick: false, played: 0, rest: REST }
+        Lift { now: 0.0, goal: 0.0, gain: 1.0, pace: None, played: 0, rest: REST }
     }
 
     /// This gain from the first sample on.
@@ -68,7 +77,13 @@ impl Lift {
     /// The user switched: soon, but without a step. What follows is as for a song that begins.
     pub fn switch(&mut self, db: f32) {
         self.aim(db);
-        (self.quick, self.played, self.rest) = (self.now != db, self.played.min(1), REST);
+        (self.pace, self.played, self.rest) = ((self.now != db).then_some(SWITCH), self.played.min(1), REST);
+    }
+
+    /// There is less room for peaks than before, or more: down at once, and up as slowly as ever.
+    pub fn room(&mut self, db: f32) {
+        self.aim(db);
+        self.pace = if self.now > db { Some(ROOM) } else if self.now < db { self.pace.filter(|p| *p == SWITCH).or(Some(SLOW)) } else { None };
     }
 
     #[cfg(test)]
@@ -98,20 +113,29 @@ impl Lift {
 
     fn step(&mut self, frames: usize, late: bool) {
         let d = self.goal - self.now;
-        let pace = if self.quick { SWITCH } else if d > 0.0 { SLOW } else { (SLOW + (-d - 2.0).max(0.0) * 0.5).min(FAST) };
+        let pace = self.pace.unwrap_or(if d > 0.0 { SLOW } else { (SLOW + (-d - 2.0).max(0.0) * 0.5).min(FAST) });
         let mut most = pace * frames as f32 / RATE as f32;
-        if late && !self.quick {
+        if late && self.pace.is_none() {
             most = most.min(self.rest);
             self.rest -= most.min(d.abs());
         }
         if d.abs() <= most {
-            (self.now, self.quick) = (self.goal, false);
+            (self.now, self.pace) = (self.goal, None);
         } else if most <= 0.0 {
             self.goal = self.now;
         } else {
             self.now += most.copysign(d);
         }
         self.gain = times(self.now);
+    }
+}
+
+/// Which sound of a song it is, for its loudness. What YouTube has in place of a song of Spotify or Apple Music goes by its video, and a saved copy by its file.
+pub fn sound(t: &Track, stamp: u64, copy: Option<&str>) -> u64 {
+    match (copy, crate::mood::other(t, stamp)) {
+        (Some(video), _) => video.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) | 1 << 63,
+        (None, 1) => stamp,
+        (None, o) => o,
     }
 }
 
@@ -168,11 +192,13 @@ pub struct Meter {
     seen: Vec<u64>,
     heard: u32,
     peak: f32,
+    /// Parts that were left out on purpose, from and to.
+    left: Vec<(usize, usize)>,
 }
 
 impl Meter {
     pub fn new(at: u64) -> Meter {
-        Meter { c: weights(), s: Default::default(), at, sum: 0.0, n: 0, last: [0.0; 3], before: 0, bins: vec![(0.0, 0); BINS], seen: Vec::new(), heard: 0, peak: 0.0 }
+        Meter { c: weights(), s: Default::default(), at, sum: 0.0, n: 0, last: [0.0; 3], before: 0, bins: vec![(0.0, 0); BINS], seen: Vec::new(), heard: 0, peak: 0.0, left: Vec::new() }
     }
 
     /// The next sound comes from another place.
@@ -247,6 +273,25 @@ impl Meter {
         self.heard as f32 / 10.0
     }
 
+    /// Where it is, in seconds.
+    fn here(&self) -> f64 {
+        self.at as f64 / RATE as f64
+    }
+
+    /// This is left out because the user wants it so.
+    fn leave(&mut self, p: &Part) {
+        let p = ((p.from.max(0.0) * 10.0) as usize, (p.to.max(0.0) * 10.0).ceil() as usize);
+        if !self.left.contains(&p) {
+            self.left.push(p);
+        }
+    }
+
+    /// Seconds of it that weren't heard another time either.
+    fn gone(&self) -> f32 {
+        let heard = |i: usize| self.seen.get(i / 64).is_some_and(|s| s >> (i % 64) & 1 == 1);
+        self.left.iter().map(|p| (p.0..p.1).filter(|i| !heard(*i)).count()).sum::<usize>() as f32 / 10.0
+    }
+
     /// None as long as there was only silence.
     pub fn lufs(&self) -> Option<f32> {
         let mean = |from: f64| {
@@ -256,13 +301,18 @@ impl Meter {
         mean(mean(GATE)? - 10.0).map(|l| l as f32)
     }
 
-    /// What is known by now of a song of so many seconds, 0 when nobody knows. `ended`: the sound came to its end.
+    /// What is known by now of a song of so many seconds, 0 when nobody knows. `ended`: the sound came to its end. Only then can it be whole: the loudest may come last.
     fn loud(&self, secs: u32, ended: bool, other: u64) -> Option<Loud> {
-        let here = self.at as f32 / RATE as f32;
+        let here = self.here() as f32;
         // It may have broken off.
         let all = if secs == 0 || (ended && here + 4.0 >= secs as f32) { here } else { secs as f32 };
         // The last part is never a whole one.
-        let heard = ((self.secs() + 0.1) / all.max(0.1)).min(if ended || secs > 0 { 1.0 } else { 0.0 });
+        let share = |secs: f32| (secs + 0.1) / all.max(0.1);
+        let most = if ended { 1.0 } else if secs > 0 { OPEN } else { 0.0 };
+        let mut heard = share(self.secs()).min(most);
+        if ended && !self.left.is_empty() {
+            heard = heard.max(share(self.secs() + self.gone()).min(LEFT));
+        }
         (self.secs() >= 20.0 || (ended && heard >= WHOLE)).then(|| Loud { lufs: self.lufs().unwrap_or(GATE as f32), peak: self.peak, heard, other })
     }
 }
@@ -332,11 +382,14 @@ impl Book {
         self.0.iter().rev().find(|s| s.0 == k).map(|s| &s.1)
     }
 
-    /// This song is now the last heard. What was measured of the whole song stays, so its gain never changes again.
+    /// This song is now the last heard. Of the same sound the numbers of which more was heard stay, and the highest peak; a part of another sound says less than all of the one before.
     fn put(&mut self, k: u64, new: Option<Loud>) -> bool {
         let old = self.0.iter().rposition(|s| s.0 == k).map(|i| self.0.remove(i).1);
-        let keep = old.filter(|o| new.is_none_or(|n| n.other == o.other && (o.whole() || o.heard > n.heard)));
-        let Some(l) = keep.or(new) else { return false };
+        let l = match (old, new) {
+            (Some(o), Some(n)) if o.other == n.other => Loud { peak: o.peak.max(n.peak), ..if n.heard > o.heard { n } else { o } },
+            (Some(o), Some(n)) if o.whole() && !n.whole() => o,
+            (o, n) => match n.or(o) { Some(l) => l, None => return false },
+        };
         self.0.push((k, l));
         self.0.drain(..self.0.len().saturating_sub(SONGS));
         true
@@ -360,6 +413,8 @@ struct Tap {
     other: u64,
     meter: Meter,
     boost: f32,
+    /// What its gain comes from when all of it is known.
+    base: Option<Loud>,
     /// Where it began, where it should be now, and whether that stays.
     start: f32,
     aim: f32,
@@ -383,8 +438,14 @@ impl Tap {
     }
 }
 
+/// What comes after the gain: the volume, the equalizer, and whether there is surround.
+pub type Chain = (u16, Equalizer, bool);
+
 struct Inner {
     book: Book,
+    chain: Chain,
+    /// What is left out of the last songs.
+    talk: Vec<(u64, Vec<Part>)>,
     /// Songs that changed since the file was written.
     fresh: Vec<u64>,
     /// The song that comes in, the playing one and the one that fades out.
@@ -402,8 +463,22 @@ impl Inner {
         }
     }
 
-    /// One gain for the album, by all of its songs.
-    fn together(&self, t: &Track, boost: f32) -> Option<f32> {
+    /// Whoever leaves the last part of a song out never comes to its end, and has heard it all the same.
+    fn over(&mut self, turn: Option<u64>) {
+        let Inner { taps, talk, .. } = self;
+        let found: Vec<(u64, Option<Loud>)> = taps.iter_mut().filter(|t| !t.done && t.secs > 0 && turn.is_none_or(|n| n == t.turn)).filter_map(|t| {
+            let p = left(talk, t.key, |p| p.to >= t.secs as f32 - 1.0 && inside(p, t.meter.here()))?;
+            t.meter.leave(&p);
+            t.meter.jump((p.to as f64 * RATE as f64) as u64);
+            Some((t.key, t.meter.loud(t.secs, true, t.other)))
+        }).collect();
+        for (k, l) in found.into_iter().filter(|f| f.1.is_some()) {
+            self.put(k, l);
+        }
+    }
+
+    /// The numbers of the album, by all of its songs, so that it has one gain.
+    fn together(&self, t: &Track) -> Option<Loud> {
         if self.album.len() < 2 || !self.album.contains(t) {
             return None;
         }
@@ -413,8 +488,18 @@ impl Inner {
             let n = a.secs.max(1) as f64;
             (power, secs, peak) = (power + n * 10f64.powf(l.lufs as f64 / 10.0), secs + n, peak.max(l.peak));
         }
-        Some(Loud { lufs: (10.0 * (power / secs).log10()) as f32, peak, heard: 1.0, other: 0 }.gain(boost))
+        Some(Loud { lufs: (10.0 * (power / secs).log10()) as f32, peak, heard: 1.0, other: 0 })
     }
+}
+
+/// The part of this song that is left out and is like this.
+fn left(talk: &[(u64, Vec<Part>)], key: u64, like: impl Fn(&Part) -> bool) -> Option<Part> {
+    talk.iter().find(|t| t.0 == key)?.1.iter().copied().find(like)
+}
+
+/// The sound is decoded up to this second, which is a little further than it is heard.
+fn inside(p: &Part, here: f64) -> bool {
+    here >= p.from as f64 - 0.1 && here <= p.to as f64 + 3.0
 }
 
 /// Everything about even loudness. Cheap to clone: the decoders and the screen share it. The speakers' thread never asks it.
@@ -423,7 +508,7 @@ pub struct Even(Arc<Mutex<Inner>>, Arc<AtomicBool>);
 
 impl Default for Even {
     fn default() -> Self {
-        Even(Arc::new(Mutex::new(Inner { book: Book::default(), fresh: Vec::new(), taps: Vec::new(), album: Vec::new(), news: channel() })), Arc::default())
+        Even(Arc::new(Mutex::new(Inner { book: Book::default(), chain: (100, Equalizer::default(), false), talk: Vec::new(), fresh: Vec::new(), taps: Vec::new(), album: Vec::new(), news: channel() })), Arc::default())
     }
 }
 
@@ -457,15 +542,37 @@ impl Even {
     /// The sound of this turn belongs to this song, from so many seconds on. Gives the gain it begins with.
     pub fn begin(&self, turn: u64, t: &Track, at: f64, other: u64, boost: f32) -> f32 {
         let (mut i, k) = (self.lock(), key(t));
+        i.over(None);
         let over = i.taps.len().saturating_sub(2);
         i.taps.drain(..over);
         let known = i.book.get(k).copied().filter(|l| l.other == other);
-        let whole = known.is_some_and(|l| l.whole());
-        let album = if whole { i.together(t, boost) } else { None };
-        let start = album.or(known.map(|l| l.gain(boost))).unwrap_or_else(|| i.book.likely());
+        let base = known.filter(|l| l.whole()).map(|l| i.together(t).unwrap_or(l));
+        let start = base.or(known).map(|l| l.gain(boost)).unwrap_or_else(|| i.book.likely());
         i.put(k, None);
-        i.taps.push(Tap { turn, key: k, secs: t.secs, other, meter: Meter::new((at.max(0.0) * RATE as f64) as u64), boost, start, aim: start, fixed: known.is_some_and(|l| l.heard >= MOSTLY), done: whole, next: 1.5, keep: 30.0 });
+        i.taps.push(Tap { turn, key: k, secs: t.secs, other, meter: Meter::new((at.max(0.0) * RATE as f64) as u64), boost, base, start, aim: start, fixed: known.is_some_and(|l| l.heard >= MOSTLY), done: known.is_some_and(|l| l.heard >= FULL), next: 1.5, keep: 30.0 });
         if self.on() { start } else { 0.0 }
+    }
+
+    /// What is left out of this song on purpose, where the user wants that.
+    pub fn parts(&self, t: &Track, parts: &[Part]) {
+        let (mut i, k) = (self.lock(), key(t));
+        i.talk.retain(|t| t.0 != k);
+        i.talk.push((k, parts.to_vec()));
+        let over = i.talk.len().saturating_sub(3);
+        i.talk.drain(..over);
+    }
+
+    /// Something after the gain changes. Gives each song that has more or less room for its peaks now the gain to go to.
+    pub fn chain(&self, change: impl FnOnce(&mut Chain)) -> Vec<(u64, f32)> {
+        let mut i = self.lock();
+        change(&mut i.chain);
+        let more = boost(i.chain.0, &i.chain.1, i.chain.2);
+        let all = i.taps.iter_mut().filter_map(|t| {
+            t.boost = more;
+            let to = t.base?.gain(more);
+            (to != std::mem::replace(&mut t.aim, to)).then_some((t.turn, to))
+        }).collect();
+        if self.on() { all } else { Vec::new() }
     }
 
     /// It doesn't come in after all.
@@ -475,14 +582,22 @@ impl Even {
 
     /// The song goes on at another place, with another turn.
     pub fn jump(&self, was: u64, turn: u64, at: f64) {
-        if let Some(t) = self.lock().taps.iter_mut().find(|t| t.turn == was) {
+        let mut i = self.lock();
+        if at == 0.0 {
+            i.over(Some(was));
+        }
+        let Inner { taps, talk, .. } = &mut *i;
+        if let Some(t) = taps.iter_mut().find(|t| t.turn == was) {
             t.turn = turn;
+            if let Some(p) = left(talk, t.key, |p| (p.to as f64 - at).abs() < 0.1 && inside(p, t.meter.here())) {
+                t.meter.leave(&p);
+            }
             t.meter.jump((at.max(0.0) * RATE as f64) as u64);
         }
     }
 
-    /// Sound of this turn, as it was decoded. Gives the gain to go to, when that is another one now.
-    pub fn add(&self, turn: u64, sound: &[f32]) -> Option<f32> {
+    /// Sound of this turn, as it was decoded. Gives the gain to go to, when that is another one now, and whether it has to be there soon.
+    pub fn add(&self, turn: u64, sound: &[f32]) -> Option<(f32, bool)> {
         let mut i = self.lock();
         let Inner { book, taps, .. } = &mut *i;
         let t = taps.iter_mut().find(|t| t.turn == turn).filter(|t| !t.done)?;
@@ -492,6 +607,15 @@ impl Even {
             return None;
         }
         t.meter.add(sound);
+        // A part that was never heard is louder than all that was. It is heard only when the sound before it is over.
+        if let Some(b) = t.base.as_mut().filter(|b| t.aim > 0.0 && t.meter.peak > b.peak) {
+            b.peak = t.meter.peak;
+            let to = b.gain(t.boost);
+            if to < t.aim {
+                t.aim = to;
+                return Some((to, true));
+            }
+        }
         let heard = t.meter.secs();
         if heard < t.next {
             return None;
@@ -500,8 +624,9 @@ impl Even {
         let mut goal = None;
         if !t.fixed {
             // It can have been read to its end meanwhile.
-            let all = book.get(t.key).filter(|l| l.whole() && l.other == t.other).map(|l| l.gain(t.boost));
-            (t.fixed, goal) = (all.is_some(), all.or_else(|| t.guess()));
+            let all = book.get(t.key).filter(|l| l.whole() && l.other == t.other).copied();
+            t.base = all;
+            (t.fixed, goal) = (all.is_some(), all.map(|l| l.gain(t.boost)).or_else(|| t.guess()));
             t.aim = goal.unwrap_or(t.aim);
         }
         let keep = (heard >= t.keep).then(|| (t.key, t.meter.loud(t.secs, false, t.other)));
@@ -509,7 +634,7 @@ impl Even {
             t.keep = heard + 30.0;
             i.put(k, l);
         }
-        goal
+        goal.map(|g| (g, false))
     }
 
     /// The sound of this turn is complete.

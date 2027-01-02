@@ -1091,11 +1091,15 @@ impl Main {
                     let _ = tx.send(Msg::App(Event::Lyrics(t, r)));
                 });
             }
-            Cmd::Parts(t) => self.aside(move |tx| {
-                if let Ok(v) = skip::parts(&t.id, t.secs) {
-                    let _ = tx.send(Msg::App(Event::Parts(t, v)));
-                }
-            }),
+            Cmd::Parts(t) => {
+                let even = self.engine.out.even();
+                self.aside(move |tx| {
+                    if let Ok(v) = skip::parts(&t.id, t.secs) {
+                        even.parts(&t, &v);
+                        let _ = tx.send(Msg::App(Event::Parts(t, v)));
+                    }
+                })
+            }
             Cmd::Similar(t) => self.aside(move |tx| {
                 // Songs from elsewhere are looked up on YouTube first.
                 let r = if t.service == Service::YouTube { explore::similar(&t) } else {
