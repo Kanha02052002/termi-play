@@ -285,6 +285,9 @@ impl App {
         o.push(Row::Set(Even));
         o.extend([press('E', "Equalizer"), press('S', "Surround sound"), press('y', if self.set.karaoke.on { "Turn karaoke off" } else { "Karaoke" }), Row::Set(Singer), press('Y', "Speed, pitch and repeating a part"), Row::Blank, head("DOWNLOADS")]);
         o.extend([Dir, Name, Folders, AtOnce, Exists, PlaySaved, Tags, Cover, Words, Battery, Metered].map(Row::Set));
+        o.extend([Row::Blank, head("HEADPHONES")]);
+        o.extend([EarOut, Gone, Apart].map(Row::Set));
+        o.push(press('U', "Battery and switches"));
         o.extend([Row::Blank, head("LOOK")]);
         o.extend([Density, Effects, Turns, Ambient].map(Row::Set));
         o.extend([press('t', "Themes"), press('v', "Visualizers"), Row::Blank, head("OTHER"), Row::Set(Listen), press('i', "Accounts and memory"), press('C', "Listen together"), press('?', "Every key")]);
@@ -322,6 +325,7 @@ impl App {
             SetRow::Talk => self.pod_speed_row(),
             SetRow::Listen => ("Listen ahead", on(s.listen == Some(true)), "listen to the music on this PC in the background, to find songs by a description"),
             SetRow::Even => self.even_row(),
+            SetRow::EarOut | SetRow::Gone | SetRow::Apart => self.habit_row(r),
             SetRow::Battery | SetRow::Metered => self.offline_setting(r),
         }
     }
@@ -378,6 +382,7 @@ impl App {
                 s.even = !s.even;
                 self.cmds.push(Cmd::Even);
             }
+            SetRow::EarOut | SetRow::Gone | SetRow::Apart => self.habit_change(r),
             SetRow::Battery => s.offline.battery = !s.offline.battery,
             SetRow::Metered => s.offline.metered = !s.offline.metered,
             SetRow::Dir => {

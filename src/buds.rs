@@ -7,12 +7,17 @@ pub mod air;
 pub mod apple;
 pub mod bose;
 pub mod fastpair;
+pub mod habits;
 pub mod huawei;
 pub mod jbl;
 #[cfg(not(alone))]
 pub mod le;
 #[cfg(not(alone))]
 pub mod link;
+#[cfg(not(alone))]
+pub mod near;
+#[cfg(not(alone))]
+pub mod place;
 pub mod more;
 pub mod nothing;
 pub mod oppo;

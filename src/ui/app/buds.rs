@@ -39,6 +39,8 @@ pub enum BudsJob {
     Set(What, usize),
     /// One step down or up a scale.
     Step(What, bool),
+    /// Connect the paired one with this address, or disconnect it.
+    Near(u64),
 }
 
 /// What the line of the sound says about the output.
@@ -113,6 +115,12 @@ impl App {
     // ---- the page ----
 
     pub(super) fn buds_rows(&self) -> Vec<Row<'_>> {
+        let mut all = self.output_rows();
+        self.near_rows(&mut all);
+        all
+    }
+
+    fn output_rows(&self) -> Vec<Row<'_>> {
         let v = &self.buds.view;
         let note = |t: &str| Row::Note(t.into());
         let head = |t: &str| Row::Head(t.into(), String::new());
@@ -194,11 +202,13 @@ impl App {
         if v.parts[2].is_none() && v.parts[..2].iter().any(Option::is_some) {
             all.push(format!("{:<8}not heard yet. Most earphones tell it only while the case is open.", SIDES[2]));
         }
+        let lasts = self.lasts_row(windows);
         match windows {
             Some(p) if all.is_empty() => all.push(format!("{:<8}{p:>3}%, as Windows knows it", SIDES[3])),
             None if all.is_empty() => all.push("Not known.".into()),
             _ => {}
         }
+        all.extend(lasts);
         all
     }
 
@@ -240,6 +250,7 @@ impl App {
                 self.say("Trying to connect...");
             }
             BudsJob::Set(what, n) => self.buds_set(what, n),
+            BudsJob::Near(to) => self.near_job(to),
             BudsJob::Step(what, up) => {
                 let Some(c) = self.buds.view.controls.iter().find(|c| c.what == what) else { return };
                 let wish = self.buds.view.wish.filter(|w| w.0 == what).map(|w| w.1);
@@ -283,14 +294,20 @@ impl App {
                 if count(self) != was {
                     self.rows_moved();
                 }
+                self.outputs_view();
             }
             // The place for what follows a change of the output.
-            News::Moved { .. } => self.buds.warned = [false; 4],
-            News::Unheeded(_) => {
+            News::Moved { .. } => {
+                self.buds.warned = [false; 4];
+                self.outputs_moved();
+            }
+            News::Unheeded(what) => {
+                self.mode_failed(what);
                 self.held(1, |a| a.buds.view.wish = None);
                 self.warn("Not changed. Some earphones only switch while you wear them.");
             }
             News::Unsent(what) => {
+                self.mode_failed(what);
                 self.held(1, |a| a.buds.view.wish = None);
                 let level = self.buds.view.controls.iter().any(|c| c.what == What::Ambient && c.now.is_none());
                 self.warn(if what == What::Noise && level { format!("Choose a level under \"{}\" first.", title(What::Ambient)) } else { "Not changed. The headphones can't do that now.".into() });
@@ -309,13 +326,16 @@ impl App {
         let open = self.mode == Mode::Buds;
         if std::mem::replace(&mut self.buds.open, open) != open {
             self.cmds.push(Cmd::Buds(Order::Page(open)));
+            self.look_near();
         }
+        self.outputs_tick();
         match (self.buds.view.wish, self.buds.since) {
             (None, _) => self.buds.since = None,
             (Some(w), Some((of, at))) if w == of => {
                 if self.clock > at + PATIENCE {
                     (self.buds.since, self.buds.gave) = (None, Some(w));
                     self.held(1, |a| a.buds.view.wish = None);
+                    self.mode_failed(w.0);
                     self.warn(format!("No answer for {PATIENCE} seconds, so TermiPlay stopped waiting: {}.", title(w.0)));
                 }
             }

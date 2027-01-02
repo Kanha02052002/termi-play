@@ -5,6 +5,7 @@ use super::theme::{self, THEMES};
 use super::vis::{self, BANDS};
 mod apple;
 pub mod buds;
+mod outputs;
 mod hearing;
 mod mend;
 mod pages;
@@ -217,6 +218,10 @@ pub enum Cmd {
     Pod(crate::podcast::Order),
     /// Something about the headphones.
     Buds(crate::buds::link::Order),
+    /// Paired headphones: which there are, and connecting one.
+    Near(crate::buds::near::Order),
+    /// The switches of what happens by itself around headphones.
+    Habits,
 }
 
 #[derive(Clone, Debug)]
@@ -285,6 +290,7 @@ pub enum Event {
     Pod(crate::podcast::News),
     /// The output, its batteries and its switches.
     Buds(crate::buds::link::News),
+    Near(crate::buds::near::News),
 }
 
 /// The pages of the middle pane.
@@ -343,6 +349,10 @@ pub enum SetRow {
     Listen,
     Beat,
     Even,
+    /// Pause when an earphone is taken out; when the headphones are gone; a volume for each output.
+    EarOut,
+    Gone,
+    Apart,
     Battery,
     Metered,
     Smart(smart::SmartRow),
@@ -944,6 +954,7 @@ pub struct App {
     smart: smart::Smarts,
     pub pods: podcast::Pods,
     buds: buds::Buds,
+    outputs: outputs::Outputs,
 }
 
 fn count(n: usize, one: &str) -> String {
@@ -1116,6 +1127,7 @@ impl App {
             smart: Default::default(),
             pods: Default::default(),
             buds: Default::default(),
+            outputs: Default::default(),
             set,
             library,
             apple: Default::default(),
@@ -3293,6 +3305,7 @@ impl App {
 
     /// A media key works whatever is on screen, even while typing.
     pub fn media_key(&mut self, c: char) {
+        self.ears_touched();
         self.end_test();
         match c {
             'n' => {
@@ -3305,6 +3318,12 @@ impl App {
 
     /// Play or pause for certain, also for a song that is still getting ready.
     pub fn set_playing(&mut self, on: bool) {
+        self.ears_touched();
+        self.play_or_not(on);
+    }
+
+    /// The same, when it isn't the user who wants it.
+    fn play_or_not(&mut self, on: bool) {
         self.end_test();
         if self.room_pause(Some(!on)) {
             return;
@@ -3332,11 +3351,13 @@ impl App {
     }
 
     pub fn jump(&mut self, at: f64) {
+        self.ears_touched();
         self.end_test();
         self.seek(at);
     }
 
     pub fn key(&mut self, k: Key) {
+        self.ears_touched();
         if self.hear_key(k) {
             return;
         }
@@ -3493,6 +3514,7 @@ impl App {
             Key::Char('Y') if self.as_it_is() => {}
             Key::Char('Y') => self.overlay(Mode::Practice),
             Key::Char('N') => self.overlay(Mode::Focus),
+            Key::Char('F') => self.next_mode(),
             Key::Char('U') => {
                 self.overlay(Mode::Buds);
                 if self.mode == Mode::Buds {
@@ -3686,6 +3708,7 @@ impl App {
 
     /// A click on something: what, and how far along it from 0 to 1.
     pub fn click(&mut self, act: Act, along: f32) {
+        self.ears_touched();
         if self.hear_click(act) {
             return;
         }
@@ -3906,6 +3929,7 @@ impl App {
             Event::Scrobble(n) => self.scrobble_news(n),
             Event::Pod(n) => self.pod_news(n),
             Event::Buds(n) => self.buds_news(n),
+            Event::Near(n) => self.near_news(n),
             Event::Prepared(t) => {
                 if self.prep.as_ref().is_some_and(|p| p.0 == t) {
                     self.prep = Some((t, Ready::Yes));
@@ -4268,6 +4292,7 @@ impl App {
         if let Some(Sleep::At(a)) = self.sleep {
             if self.t >= a {
                 self.sleep = None;
+                self.ears_touched();
                 if self.more || self.sounding() || self.means_to_play() || self.room_plays() {
                     self.set_playing(false);
                     self.say("The sleep timer stopped the music.");
@@ -4400,7 +4425,7 @@ const HELP_A: &[(&str, &str)] = &[
     ("Y", "speed and pitch"),
     ("s  r", "shuffle, repeat"),
     ("in E", "hearing profile, for each ear"),
-    ("U", "headphones: battery, noise cancelling"),
+    ("U  F", "headphones, their next noise control"),
     ("N", "focus: work and breaks in turns"),
 ];
 const HELP_B: &[(&str, &str)] = &[

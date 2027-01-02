@@ -190,6 +190,17 @@ These are in the source here, but not yet in the released version that the insta
 
 **Headphones:** the last line shows what you listen on: speakers, wired or USB headphones, a screen, Bluetooth, or a sound output Windows doesn't describe. For earphones with a case it shows the battery of the left one, the right one and the case, for other Bluetooth headphones the one number that Windows knows. Press `U`, or click it, for the page with their own switches, such as noise cancelling. TermiPlay only connects to headphones that are paired with this PC and play its sound, and only to models it knows; to others it sends nothing. Of AirPods it shows the battery; their noise cancelling can only be switched here if you have installed PodPC, a program by somebody else. TermiPlay keeps the connection while you listen with them, because the battery in the last line needs it. With some models their app on your phone can't connect meanwhile: turn off "Connect to the headphones" on that page then. Headphones in the jack are shown as speakers when Windows can't tell them apart. The connection to the earphones has not yet been tried with real ones.
 
+**What TermiPlay does by itself around headphones.** The first three are switches under Settings.
+
+- **Earphone out** (on): the music pauses when you take an earphone out, and goes on when it is back. It doesn't go on if you pressed anything meanwhile, or after ten minutes. This works with earphones that tell whether they are worn.
+- **Headphones gone** (on): when headphones are unplugged, switched off or out of reach, the music pauses instead of playing from the speakers. Press space to go on. It keeps playing if you choose another output in Windows yourself. Some PCs have one output for speakers and jack; there TermiPlay can't notice.
+- **Own volume** (off): each output keeps its own volume, equalizer and surround. A new output starts with what is set now, but never above 100%. TermiPlay keeps a code for each output, not its name or address.
+- **Time left:** the page under `U` says about how long the battery lasts, once it has fallen for a while, and not while it charges.
+- **Noise control:** `F` goes to the next one your headphones have, and says which one they report.
+- **Connect and disconnect:** the page under `U` lists the Bluetooth headphones and speakers that are paired with this PC. Press `enter` on one. TermiPlay asks Windows' own Bluetooth sound driver, and tells you if nothing came of it. New ones are paired in Windows' settings.
+
+None of these six has been tried with real earphones yet.
+
 ## From any other terminal
 
 While TermiPlay is open:
@@ -280,6 +291,7 @@ Use headphones, and turn the volume of Windows or your headphones low first. You
 | `N` | Focus timer |
 | `C` | Listen together |
 | `B` | The best version of a song |
+| `U` `F` | Headphones, their next noise control |
 | `T` | Stop after this song, or a sleep timer |
 | `M` | A mix from a YouTube song |
 | `d` | Save the song to this PC |
