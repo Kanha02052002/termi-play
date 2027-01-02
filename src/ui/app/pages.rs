@@ -797,7 +797,7 @@ impl App {
 
     /// The list a song on a page belongs to, and its place there, so the rest follows it.
     pub(super) fn page_list(&self, f: From) -> Option<(Arc<List>, usize)> {
-        let list = |key: &str, name: &str, tracks: Vec<Track>| Arc::new(List { from: key.into(), name: name.into(), tracks });
+        let list = |key: &str, name: &str, tracks: Vec<Track>| self.shared(List { from: key.into(), name: name.into(), tracks });
         match f {
             From::Recent(i) => Some((list("recent", "Recently played", self.recent.clone()), i)),
             From::Most(i) => Some((list("most", "Most played", self.most.clone()), i)),
@@ -882,7 +882,7 @@ impl App {
             }
             (Some(Target::Queue(at)), _) => {
                 let uid = self.held(0, |a| a.queue.add_at(&c.track, at));
-                self.undo.push(Step::Queue);
+                self.queue_step();
                 self.flash = Some((uid, self.t));
                 self.say(format!("Added to the queue: {}. Press u to undo.", cut(&c.track.title, 50)));
             }
@@ -913,7 +913,7 @@ impl App {
         }
         self.held(0, |a| tracks.iter().take(DROPPED).for_each(|t| {
             a.queue.add(t, false);
-            a.undo.push(Step::Queue);
+            a.queue_step();
         }));
         self.say(format!("Added to the queue: {}.", if n == 1 { cut(&first.title, 50) } else { count(n.min(DROPPED), "song") }));
     }

@@ -224,8 +224,8 @@ fn kept() -> PathBuf {
     store::data_dir().join("youtube.login")
 }
 
-pub fn keep(login: &str) -> Result<(), String> {
-    store::replace(&kept(), &win::lock(login.as_bytes()).ok_or("Windows couldn't protect the login.")?)
+pub fn keep(login: &str, stop: &AtomicBool) -> Result<(), String> {
+    store::keep_login(stop, || store::replace(&kept(), &win::lock(login.as_bytes()).ok_or("Windows couldn't protect the login.")?))
 }
 
 pub fn read() -> Option<String> {
@@ -233,7 +233,7 @@ pub fn read() -> Option<String> {
 }
 
 pub fn forget() {
-    let _ = std::fs::remove_file(kept());
+    store::drop_login(|| _ = std::fs::remove_file(kept()));
 }
 
 #[cfg(test)]

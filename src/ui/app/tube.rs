@@ -480,7 +480,7 @@ impl App {
         let v = self.tube.view();
         let songs = |e: &[Entry]| e.iter().filter_map(video).filter(|x| x.plays() && (self.set.tube.shorts || x.mark != Mark::Short)).map(|x| x.track.clone()).collect::<Vec<_>>();
         let at = songs(v.entries.get(..i)?).len();
-        Some((Arc::new(List { from: if v.what.mine() { MINE } else { "tube" }.into(), name: v.name.clone(), tracks: songs(&v.entries) }), at))
+        Some((self.shared(List { from: if v.what.mine() { MINE } else { "tube" }.into(), name: v.name.clone(), tracks: songs(&v.entries) }), at))
     }
 }
 

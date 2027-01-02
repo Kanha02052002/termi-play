@@ -104,7 +104,9 @@ pub struct Queue {
     pub repeat: Repeat,
     history: Vec<Played>,
     forward: Vec<Played>,
-    undo: Vec<Undo>,
+    /// Each step with its number.
+    undo: Vec<(u64, Undo)>,
+    steps: u64,
     uid: u64,
     seed: u64,
 }
@@ -381,7 +383,7 @@ impl Queue {
         self.context.take_if(|c| c.list.from == from);
         self.history.retain(|p| !of(p));
         self.forward.retain(|p| !of(p));
-        self.undo.retain(|u| !matches!(u, Undo::Jump(b) if b.context.as_ref().is_some_and(|c| c.list.from == from) || b.now.iter().chain(&b.history).chain(&b.forward).any(of)));
+        self.undo.retain(|u| !matches!(&u.1, Undo::Jump(b) if b.context.as_ref().is_some_and(|c| c.list.from == from) || b.now.iter().chain(&b.history).chain(&b.forward).any(of)));
     }
 
     pub fn restore(&mut self, added: Vec<Entry>, context: Option<Context>, now: Option<Track>) {
@@ -393,25 +395,49 @@ impl Queue {
     }
 
     fn remember(&mut self, u: Undo) {
-        self.undo.push(u);
+        self.steps += 1;
+        self.undo.push((self.steps, u));
         if self.undo.len() > UNDO_STEPS {
             self.undo.remove(0);
         }
     }
 
+    /// The number of the newest step.
+    pub fn step(&self) -> u64 {
+        self.steps
+    }
+
+    /// Only the newest steps are kept.
+    pub fn can_undo(&self, step: u64) -> bool {
+        self.undo.iter().any(|u| u.0 == step)
+    }
+
+    /// Each list that is kept here, once.
+    pub fn lists(&self) -> Vec<&Arc<List>> {
+        let mut all: Vec<&Arc<List>> = Vec::new();
+        for l in self.context.iter().map(|c| &c.list).chain(self.now.iter().chain(&self.forward).chain(&self.history).filter_map(|p| Some(&p.context.as_ref()?.0))) {
+            if !all.iter().any(|a| Arc::ptr_eq(a, l)) {
+                all.push(l);
+            }
+        }
+        all
+    }
+
     pub fn undo(&mut self) -> Undone {
-        match self.undo.pop() {
+        // Nothing older is undone in its place without a word.
+        let gone = |what: &str| Undone::Done(format!("{what} in the queue any more. Press u again for the step before."));
+        match self.undo.pop().map(|u| u.1) {
             None => Undone::Nothing,
             Some(Undo::Add(uid)) => match self.added.iter().position(|e| e.uid == uid) {
                 Some(i) => Undone::Done(format!("Took {} out of the queue.", self.added.remove(i).track.title)),
-                // It has played since, so there is nothing left to take out. Undo the step before it.
-                None => self.undo(),
+                // It has played since.
+                None => gone("That song isn't"),
             },
             Some(Undo::Many(uids)) => {
                 let was = self.added.len();
                 self.added.retain(|e| uids.binary_search(&e.uid).is_err());
                 match was - self.added.len() {
-                    0 => self.undo(),
+                    0 => gone("Those songs aren't"),
                     n => Undone::Done(format!("Took {n} song{} out of the queue.", if n == 1 { "" } else { "s" })),
                 }
             }
@@ -524,6 +550,9 @@ mod tests {
         assert_eq!(ids(&q), ["mine"]);
         q.add_all(&new.tracks[..1]);
         q.add_all(&[]);
+        // Nothing is left of that step, and the one before isn't undone without a word.
+        assert!(matches!(q.undo(), Undone::Done(m) if m.contains("in the queue any more")));
+        assert_eq!(ids(&q), ["mine", "x"]);
         q.undo();
         assert_eq!(ids(&q), ["mine"]);
         // Played instead of the list before: undo brings that back.
