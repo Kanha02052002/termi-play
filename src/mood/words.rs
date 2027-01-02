@@ -821,9 +821,12 @@ pub fn read(line: &str, artists: &Artists) -> Wish {
         let x = t.get(i).cloned().unwrap_or(end);
         let prev = |k: usize| i.checked_sub(k).map_or("", |i| t[i].word.as_str());
         let shown = x.shown.clone();
+        // "20 happy songs": what the songs are like can stand between. But "1 h 30 happy songs" are 90 minutes, and "2 hours of 20 happy songs" are not.
+        let of = || t[..i].iter().rposition(|x| matches!(x.what, What::Word(Word::Number(_)))).is_some_and(|k| k > 0 && t[k - 1].word == "of");
+        let counts = num.is_some() && (unit != Some(Word::Hours) || of()) && t[i.min(n)..].iter().find(|x| !matches!(x.kind(), Some(Kind::Mood | Kind::Sung)) && !x.is(Word::Very) && !x.is(Word::Or) && !x.is(Word::Too) && !(x.is(Word::Fill) && x.word == "and")).is_some_and(|x| x.is(Word::Songs));
         // A number that nothing followed: "1 h 30" means minutes.
-        if let (Some((v, _)), false) = (&num, matches!(x.what, What::Word(Word::Number(_) | Word::Hours | Word::Minutes | Word::Songs | Word::Beats | Word::Half | Word::Fill | Word::Each | Word::Over | Word::Under))) {
-            if unit == Some(Word::Hours) && *v < 60.0 {
+        if let (Some((v, _)), false) = (&num, counts || matches!(x.what, What::Word(Word::Number(_) | Word::Hours | Word::Minutes | Word::Songs | Word::Beats | Word::Half | Word::Fill | Word::Each | Word::Over | Word::Under))) {
+            if unit == Some(Word::Hours) && *v < 60.0 && !of() {
                 w.secs = w.secs.map(|s| s + (*v * 60.0) as u32);
                 num = None;
             } else {
@@ -849,7 +852,9 @@ pub fn read(line: &str, artists: &Artists) -> Wish {
         no |= x.not && !matches!(what, None | Some(Word::Is(..)));
         match what {
             Some(Word::Is(k, turned)) => {
-                lost(&mut w, &mut num, &mut side, &mut no);
+                if !counts {
+                    lost(&mut w, &mut num, &mut side, &mut no);
+                }
                 // "Little singing" is hardly any, but "a little slow" is slow.
                 let few = k == Know::Sung && prev(1) == "little";
                 let not = (x.not || few) != turned;
@@ -1006,7 +1011,16 @@ pub fn read(line: &str, artists: &Artists) -> Wish {
         songs = nothing || matches!(what, Some(Word::Songs)) || (songs && matches!(what, Some(Word::Over | Word::Under | Word::Number(_) | Word::Half | Word::Fill | Word::No | Word::Each)));
     }
     // Wanted and not wanted at once.
-    let both: Vec<String> = w.yes.iter().flatten().filter(|y| w.no.contains(&y.0)).map(|y| y.0.told(false).split(" (").next().unwrap_or_default().into()).collect();
+    let both: Vec<String> = w.yes.iter().flatten().filter(|y| w.no.contains(&y.0)).flat_map(|y| {
+        let mut said: Vec<String> = t.iter().filter(|x| match &x.what {
+            What::By(is) => *is == y.0,
+            What::Word(Word::Is(k, _)) => k.is() == y.0,
+            _ => false,
+        }).map(|x| x.shown.clone()).collect();
+        let mut seen = HashSet::new();
+        said.retain(|s| seen.insert(s.to_lowercase()));
+        if said.is_empty() { vec![y.0.told(false)] } else { said }
+    }).collect();
     both.into_iter().for_each(|b| if !w.unclear.contains(&b) { w.unclear.push(b) });
     let mut seen = HashSet::new();
     w.unknown.retain(|u| seen.insert(u.to_lowercase()));
@@ -1510,6 +1524,15 @@ mod tests {
         // Not by asking about everything.
         assert!(asked * 10 < all * 6, "{asked} of {all}");
         assert!(wrong.is_empty(), "{} of {all}, such as\n{}", wrong.len(), wrong.iter().step_by((wrong.len() / 60).max(1)).cloned().collect::<Vec<_>>().join("\n"));
+    }
+
+    /// The question is asked in the words that were written.
+    #[test]
+    fn it_asks_back_with_the_users_own_words() {
+        for (line, words) in [("loud but not aggressive", "\"loud\" and \"aggressive\""), ("Melancholic, 2 hours, without gloomy songs", "\"Melancholic\" and \"gloomy\""), ("nirvana but not Nirvana", "\"nirvana\"")] {
+            let w = read(line, &artists());
+            assert_eq!(w.unclear.iter().map(|u| format!("\"{u}\"")).collect::<Vec<_>>().join(" and "), words, "{line}");
+        }
     }
 
     const PHRASES: &str = include_str!("phrases.txt");

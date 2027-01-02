@@ -243,8 +243,9 @@ fn run() -> Result<(), String> {
     let _back = Terminal;
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
-        restore_terminal();
+        // First of all: writing to a window that is gone can fail.
         mood::mark::all().fell();
+        restore_terminal();
         // Only the place: the message could hold something that was typed.
         store::log(&format!("crash at {}", p.location().map_or(String::new(), |l| l.to_string())));
         before(p);
@@ -1579,8 +1580,12 @@ impl Main {
         if self.app.set != self.kept.0 {
             // Another window may have signed in or out since; only a change made here counts.
             if let Some(s) = store::news("config.json", &self.kept.0) {
+                let was = (self.app.set.listen, self.app.set.mixes());
                 if self.app.set.theirs(&self.kept.0, s) {
                     self.app.cmds.push(Cmd::Hearing);
+                }
+                if (self.app.set.listen, self.app.set.mixes()) != was {
+                    self.app.cmds.push(Cmd::Learn);
                 }
             }
             match store::save("config.json", &self.app.set) {
@@ -1927,6 +1932,32 @@ mod passes {
             m.answers(all);
             assert_eq!((m.app.set.youtube.is_some(), m.app.msg.contains("can't be read")), (!out, !out), "{}", m.app.msg);
         }
+    }
+
+    #[test]
+    fn a_switch_changed_in_another_window_counts_here_too() {
+        let _one = store::KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut m, _rx) = desk();
+        for (listen, learns) in [(Some(true), true), (Some(true), false), (Some(false), true)] {
+            store::save("config.json", &Settings { listen, ..m.kept.0.clone() }).unwrap();
+            m.app.set.volume = if m.app.set.volume == 50 { 51 } else { 50 };
+            m.app.cmds.clear();
+            m.save_settings();
+            assert_eq!((m.app.set.listen, m.app.cmds.iter().any(|c| matches!(c, Cmd::Learn))), (listen, learns));
+        }
+        // The two for mixing as well. What was changed here stays.
+        for (beat, fade, learns) in [(true, 5, true), (true, 7, false), (false, 7, true), (true, 7, true), (true, 0, true)] {
+            store::save("config.json", &Settings { beat, fade, ..m.kept.0.clone() }).unwrap();
+            m.app.set.volume = if m.app.set.volume == 50 { 51 } else { 50 };
+            m.app.cmds.clear();
+            m.save_settings();
+            assert_eq!((m.app.set.beat, m.app.set.fade, m.app.cmds.iter().any(|c| matches!(c, Cmd::Learn))), (beat, fade, learns));
+        }
+        store::save("config.json", &Settings { fade: 9, ..m.kept.0.clone() }).unwrap();
+        m.app.set.fade = 3;
+        m.save_settings();
+        assert_eq!(m.app.set.fade, 3);
+        let _ = std::fs::remove_file(store::data_dir().join("config.json"));
     }
 
     #[test]

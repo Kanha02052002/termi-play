@@ -123,7 +123,7 @@ For lyrics, TermiPlay sends the song's title, artist and length to lrclib.net. F
 
 **See the loud parts:** the line above the player is thicker where the song is loud, so you can find the chorus and click it. Songs on this PC show it soon after they start. Others fill it in as they play, and TermiPlay remembers it.
 
-**On the beat:** with Smooth change on, the next song starts on a beat of the one that ends, and for a few seconds both run at the same speed. This needs a clear beat in both songs, and speeds that are close. TermiPlay must also have heard both before, or find them on this PC. Otherwise you get the ordinary fade, and that is often the case. A song that you choose yourself always comes with the ordinary fade. The switch is in the settings, under Smooth change.
+**On the beat:** with Smooth change on, the next song starts on a beat of the one that ends, and both run at the same speed for at most 8 seconds. This needs a clear beat in both songs, and speeds that are close. TermiPlay must also have heard both before, or find them on this PC. Otherwise you get the ordinary fade, and that is often the case. A song that you choose yourself always comes with the ordinary fade. The switch is in the settings, under Smooth change.
 
 ## Describe what you want to hear
 

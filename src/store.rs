@@ -114,6 +114,12 @@ impl Settings {
         if self.listen == kept.listen {
             self.listen = file.listen;
         }
+        if self.beat == kept.beat {
+            self.beat = file.beat;
+        }
+        if self.fade == kept.fade {
+            self.fade = file.fade;
+        }
         let was = self.hearing.clone();
         if self.hearing == kept.hearing {
             self.hearing = file.hearing;
