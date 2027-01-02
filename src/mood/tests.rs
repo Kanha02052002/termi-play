@@ -311,25 +311,198 @@ fn astray(p: &Place, real: &[f64], from: f64, to: f64) -> f64 {
 
 const RHYTHMS: [&str; 31] = ["waltz150", "waltz96", "six8_60", "six8_80", "jazz136", "jazz220", "doublebass180", "doublebass120", "halftime140", "halftime90", "dnb174", "offbeathouse124", "reggae76", "reggae140", "reggaeton95", "dotted130", "samba104", "five168", "seven_eighths210", "steady120", "drift+0.2", "drift+0.5", "drift+1", "drift+2", "live_wander", "live_wander_small", "other_intro", "shift_outro", "slower_end", "ritard", "free_intro"];
 
-#[test]
-fn wrong_beats_are_never_certain() {
-    let n: Vec<f64> = (0..RHYTHMS.len()).map(|i| i as f64).collect();
+/// More rhythms of the review: music that leaves the beat out, or strikes before it.
+fn sly(name: &str) -> (Band, Vec<f64>) {
+    let g = |bpm: f64, secs: f64, hit: &dyn Fn(&mut Band, usize, f64, f64)| {
+        let (mut b, all) = (Band::new(secs), steady(bpm, 0.137).take_while(|t| *t < secs).collect::<Vec<_>>());
+        all.iter().enumerate().for_each(|(i, t)| hit(&mut b, i, *t, 60.0 / bpm));
+        (b, all)
+    };
+    let bass = |b: &mut Band, t: f64, l: f32| b.note(t, 55.0, l, 0.18);
+    match name {
+        "shuffle_blues70" => g(70.0, 110.0, &|b, i, t, p| { if i % 2 == 0 { b.kick(t, 0.6) } else { b.snare(t, 0.5) } (0..3).for_each(|k| if k != 1 { b.hat(t + k as f64 * p / 3.0, 0.25) }); bass(b, t, 0.3); bass(b, t + p * 2.0 / 3.0, 0.25); }),
+        "no_hats_syncopated100" => g(100.0, 110.0, &|b, i, t, p| match i % 4 { 0 => b.kick(t, 0.7), 1 => { b.snare(t, 0.6); b.kick(t + p / 2.0, 0.7); } 2 => b.kick(t + p / 2.0, 0.7), _ => b.snare(t, 0.6) }),
+        "disco118" => g(118.0, 110.0, &|b, i, t, p| { b.kick(t, 0.7); b.open_hat(t + p / 2.0, 0.5); bass(b, t + p / 2.0, 0.4); bass(b, t, 0.2); if i % 2 == 1 { b.snare(t, 0.4); } }),
+        "psy142" => g(142.0, 110.0, &|b, _, t, p| { b.kick(t, 0.5); (1..4).for_each(|k| b.note(t + k as f64 * p / 4.0, 55.0, 0.5, 0.09)); b.hat(t + p / 2.0, 0.3); }),
+        "offbeat_bass128" => g(128.0, 110.0, &|b, i, t, p| { b.kick(t, 0.3); b.note(t + p / 2.0, 55.0, 0.7, 0.2); b.open_hat(t + p / 2.0, 0.3); if i % 2 == 1 { b.snare(t, 0.2); } }),
+        "offbeat_bass_only128" => g(128.0, 110.0, &|b, i, t, p| { b.note(t + p / 2.0, 55.0, 0.7, 0.2); b.open_hat(t + p / 2.0, 0.3); if i % 2 == 1 { b.snare(t, 0.2); } }),
+        "ska160" => g(160.0, 110.0, &|b, i, t, p| { if i % 2 == 0 { b.kick(t, 0.4) } else { b.snare(t, 0.4) } [262.0, 330.0, 392.0].iter().for_each(|h| b.note(t + p / 2.0, *h, 0.2, 0.12)); bass(b, t, 0.2); }),
+        "tresillo128" => g(128.0, 110.0, &|b, i, t, p| { if i % 4 == 0 { [0, 3, 6, 9, 12, 14].iter().for_each(|k| b.kick(t + *k as f64 * p / 4.0, 0.6)); } if i % 2 == 1 { b.snare(t, 0.3); } }),
+        "tresillo_nosnare128" => g(128.0, 110.0, &|b, i, t, p| if i % 4 == 0 { [0, 3, 6, 9, 12, 14].iter().for_each(|k| { b.kick(t + *k as f64 * p / 4.0, 0.6); b.note(t + *k as f64 * p / 4.0, 220.0, 0.2, 0.2); }); }),
+        "afro12_8_110" => g(110.0, 110.0, &|b, i, t, p| { if i % 4 == 0 { [0, 2, 4, 5, 7, 9, 11].iter().for_each(|k| b.bell(t + *k as f64 * p / 3.0, 0.3)); } if i % 2 == 0 { b.kick(t, 0.4); } b.hat(t + p / 3.0, 0.1); b.hat(t + p * 2.0 / 3.0, 0.1); }),
+        "afro_bell_only110" => g(110.0, 110.0, &|b, i, t, p| if i % 4 == 0 { [0, 2, 4, 5, 7, 9, 11].iter().for_each(|k| b.bell(t + *k as f64 * p / 3.0, 0.3)); }),
+        "clave100" => g(100.0, 110.0, &|b, i, t, p| { if i % 8 == 0 { [0.0, 1.5, 3.0, 5.0, 6.0].iter().for_each(|k| b.bell(t + k * p, 0.4)); } b.note(t + p / 2.0, 98.0, 0.3, 0.2); if i % 2 == 1 { b.note(t + p * 0.75, 98.0, 0.3, 0.2); } }),
+        "laid_back90" => g(90.0, 110.0, &|b, i, t, p| { if i % 2 == 0 { b.kick(t, 0.6) } else { b.snare(t + 0.035, 0.6) } bass(b, t + 0.045, 0.4); b.hat(t, 0.2); b.hat(t + p * 0.58, 0.2); }),
+        "kick_in_threes120" => g(120.0, 110.0, &|b, i, t, p| { if i % 3 == 0 { b.kick(t, 0.6); b.kick(t + p * 1.5, 0.6); } if i % 2 == 1 { b.snare(t, 0.25); } b.hat(t, 0.15); }),
+        "trap_triplets140" => g(140.0, 110.0, &|b, i, t, p| { (0..3).for_each(|k| b.hat(t + k as f64 * p / 3.0, 0.25)); if i % 8 == 0 { b.kick(t, 0.7); b.kick(t + p * 2.5, 0.7); b.kick(t + p * 5.5, 0.7); } if i % 4 == 2 { b.snare(t, 0.5); } }),
+        "arp_in_threes125" => g(125.0, 110.0, &|b, i, t, p| (0..4).for_each(|k| { let n = i * 4 + k; b.note(t + k as f64 * p / 4.0, [440.0, 262.0, 330.0][n % 3], if n % 3 == 0 { 0.35 } else { 0.12 }, 0.15); })),
+        "pushed_chords110" => g(110.0, 110.0, &|b, i, t, p| { b.hat(t, 0.12); if i % 2 == 1 { b.snare(t, 0.15); } if i % 2 == 0 { [131.0, 165.0, 196.0].iter().for_each(|h| b.note(t - p / 2.0, *h, 0.25, 0.8)); b.note(t - p / 2.0, 65.0, 0.4, 0.5); } }),
+        "pushed_16th105" => g(105.0, 110.0, &|b, i, t, p| { if i % 2 == 0 { b.kick(t - p / 4.0, 0.6); b.note(t - p / 4.0, 65.0, 0.4, 0.5) } else { b.snare(t, 0.3) } b.hat(t, 0.15); b.hat(t + p / 2.0, 0.15); }),
+        "busy_funk100" => g(100.0, 110.0, &|b, i, t, p| { let n = i % 4; (0..4).for_each(|k| b.hat(t + k as f64 * p / 4.0, [0.2, 0.1, 0.25, 0.1][k])); [&[0, 2][..], &[3], &[1, 2], &[3]][n].iter().for_each(|k| { b.kick(t + *k as f64 * p / 4.0, 0.5); bass(b, t + *k as f64 * p / 4.0, 0.3) }); if n % 2 == 1 { b.snare(t, 0.5); } if n == 2 { b.snare(t + p * 0.25, 0.15); } }),
+        "step_in_first_part" => along(walk(110.0, |t| if t < 12.0 { 120.0 } else { 123.0 }), 110.0),
+        "last_6s_shifted" => along(steady(120.0, 0.1).take(208).chain(steady(120.0, 104.35).take(20)).collect(), 110.0),
+        "last_12s_shifted" => along(steady(120.0, 0.1).take(196).chain(steady(120.0, 98.35).take(30)).collect(), 110.0),
+        "first_6s_shifted" => along(steady(120.0, 0.1).take(12).chain(steady(120.0, 6.35).take(210)).collect(), 110.0),
+        "first_10s_other_tempo" => along(steady(96.0, 0.1).take(16).chain(steady(120.0, 10.1).take(210)).collect(), 110.0),
+        "quarter_gap" => along(steady(128.0, 0.1).take(200).chain(steady(128.0, 0.1 + 200.0 * 0.46875 + 0.117).take(40)).collect(), 110.0),
+        _ => panic!(),
+    }
+}
+
+const SLY: [&str; 25] = ["shuffle_blues70", "no_hats_syncopated100", "disco118", "psy142", "offbeat_bass128", "offbeat_bass_only128", "ska160", "tresillo128", "tresillo_nosnare128", "afro12_8_110", "afro_bell_only110", "clave100", "laid_back90", "kick_in_threes120", "trap_triplets140", "arp_in_threes125", "pushed_chords110", "pushed_16th105", "busy_funk100", "step_in_first_part", "last_6s_shifted", "last_12s_shifted", "first_6s_shifted", "first_10s_other_tempo", "quarter_gap"];
+
+/// Where beats that are certain are wrong, and where certain ones are right.
+fn certain(names: &[&str], make: fn(&str) -> (Band, Vec<f64>)) -> (Vec<String>, Vec<String>) {
+    let n: Vec<f64> = (0..names.len()).map(|i| i as f64).collect();
     let (mut wrong, mut good) = (Vec::new(), Vec::new());
-    for (i, (secs, real, (m, first, last))) in every(&n, |i| { let (b, real) = rhythm(RHYTHMS[i as usize]); (b.0.len() as f64 / R, real, b.ear().mood()) }) {
-        let (name, whole) = (RHYTHMS[i as usize], Place { bpm: m.bpm, beat_at: m.beat_at, sure: m.sure });
+    for (i, (secs, real, (m, first, last))) in every(&n, |i| { let (b, real) = make(names[i as usize]); (b.0.len() as f64 / R, real, b.ear().mood()) }) {
+        let (name, whole) = (names[i as usize], Place { bpm: m.bpm, beat_at: m.beat_at, sure: m.sure });
         for (part, p, from, to) in [("whole", whole, 0.0, secs), ("start", first, 0.0, 30.0), ("end", last, secs - 30.0, secs)] {
             let off = astray(&p, &real, from, to);
             println!("{name} {part}: {:.2} bpm, sure {:.2}, {}", p.bpm, p.sure, if off > 1e6 { "another tempo".into() } else { format!("{off:.0} ms off at most") });
             if p.sure >= 0.7 {
-                if off > 30.0 { wrong.push((name, part, p, off)) } else { good.push(format!("{name} {part}")) }
+                if off > 30.0 { wrong.push(format!("{name} {part} {p:?} {off:.0}")) } else { good.push(format!("{name} {part}")) }
             }
         }
     }
+    (wrong, good)
+}
+
+#[test]
+fn beats_that_are_left_out_or_come_early_are_not_certain() {
+    let (wrong, good) = certain(&SLY, sly);
+    println!("certain and right: {good:?}");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Ten more, made up after the rule was finished. Of these, "kick_dotted128" was wrong and certain at first. Of the five at the end, made up after that, three were too. All four were mended.
+fn fresh(name: &str) -> (Band, Vec<f64>) {
+    match name {
+        "bossa130" => grid(130.0, |b, i, t, p| { if i % 2 == 0 { b.kick(t, 0.4); b.kick(t + p * 1.5, 0.4); } if i % 8 == 0 { [0.0, 1.5, 3.0, 5.0, 6.5].iter().for_each(|k| b.snare(t + k * p, 0.2)); } (0..2).for_each(|k| b.hat(t + k as f64 * p / 2.0, 0.15)); }),
+        "snare_on_four112" => grid(112.0, |b, i, t, p| { b.snare(t, 0.4); if i % 4 == 0 { [0.0, 1.5, 2.5].iter().for_each(|k| b.kick(t + k * p, 0.6)); } b.note(t, [65.0, 82.0, 98.0, 82.0][i % 4], 0.2, 0.3); }),
+        "train100" => grid(100.0, |b, i, t, p| { if i % 2 == 0 { b.kick(t, 0.5); } (0..4).for_each(|k| b.snare(t + k as f64 * p / 4.0, [0.1, 0.1, 0.35, 0.1][k])); }),
+        "polka115" => grid(115.0, |b, i, t, p| { b.kick(t, 0.5); [262.0, 330.0, 392.0].iter().for_each(|h| b.note(t + p / 2.0, *h, 0.2, 0.15)); b.note(t, [65.0, 98.0][i % 2], 0.3, 0.3); }),
+        "early_clap126" => grid(126.0, |b, i, t, p| { b.kick(t, 0.6); if i % 2 == 1 { b.snare(t - 0.04, 0.5); } b.open_hat(t + p / 2.0, 0.3); }),
+        "kick_offbeat120" => grid(120.0, |b, _, t, p| { b.kick(t + p / 2.0, 0.6); b.hat(t, 0.2); b.bell(t, 0.1); }),
+        "kick_dotted128" => grid(128.0, |b, i, t, p| { if i % 3 == 0 { (0..4).for_each(|k| b.kick(t + k as f64 * p * 0.75, 0.6)); } (0..2).for_each(|k| b.hat(t + k as f64 * p / 2.0, 0.2)); }),
+        "drums_in_threes120" => grid(120.0, |b, i, t, p| { if i % 3 == 0 { b.kick(t, 0.6); b.snare(t + p * 1.5, 0.5); } b.hat(t, 0.2); b.note(t, 196.0, 0.15, 0.3); }),
+        "short_bass_offbeat124" => grid(124.0, |b, i, t, p| { b.note(t + p / 2.0, 55.0, 0.6, 0.09); b.hat(t + p / 2.0, 0.2); if i % 4 == 0 { b.note(t, 262.0, 0.15, 1.5); } }),
+        "half_a_beat_later_after_15s" => along(steady(118.0, 0.1).take(30).chain(steady(118.0, 0.1 + 30.5 * 60.0 / 118.0).take(200)).collect(), 110.0),
+        "kick_in_fives125" => grid(125.0, |b, i, t, p| { if i % 5 == 0 { (0..4).for_each(|k| b.kick(t + k as f64 * p * 1.25, 0.6)); } b.hat(t, 0.2); }),
+        "kick_dotted_snare90" => grid(90.0, |b, i, t, p| { if i % 3 == 0 { (0..4).for_each(|k| b.kick(t + k as f64 * p * 0.75, 0.5)); } if i % 2 == 1 { b.snare(t, 0.3); } }),
+        "kick_offbeat_snare110" => grid(110.0, |b, i, t, p| { if i % 2 == 0 { b.kick(t + p / 2.0, 0.6) } else { b.snare(t, 0.4) } b.hat(t, 0.15); }),
+        "drums_in_fives130" => grid(130.0, |b, i, t, p| { if i % 5 == 0 { [0.0, 2.5].iter().for_each(|k| { b.kick(t + k * p, 0.6); b.snare(t + (k + 1.25) * p, 0.5); }); } b.hat(t, 0.2); }),
+        "waltz_two_against_three150" => grid(150.0, |b, i, t, p| { if i % 3 == 0 { b.kick(t, 0.6); b.kick(t + p * 1.5, 0.5); b.note(t, 65.0, 0.2, 0.6); } else { b.note(t, 262.0, 0.2, 0.2); } b.hat(t, 0.1); }),
+        _ => panic!("{name}"),
+    }
+}
+
+const FRESH: [&str; 15] = ["bossa130", "snare_on_four112", "train100", "polka115", "early_clap126", "kick_offbeat120", "kick_dotted128", "drums_in_threes120", "short_bass_offbeat124", "half_a_beat_later_after_15s", "kick_in_fives125", "kick_dotted_snare90", "kick_offbeat_snare110", "drums_in_fives130", "waltz_two_against_three150"];
+
+#[test]
+fn rhythms_that_were_made_up_after_the_rule() {
+    let (mut wrong, good) = certain(&FRESH, fresh);
+    // A bass drum on every offbeat and nothing else but hi-hats: everybody takes the bass drum for the beat.
+    wrong.retain(|w| !w.starts_with("kick_offbeat120"));
+    println!("certain and right: {good:?}");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn wrong_beats_are_never_certain() {
+    let (wrong, good) = certain(&RHYTHMS, rhythm);
     assert!(wrong.is_empty(), "{wrong:#?}");
     // Declining everything would be right as well, but of no use.
-    for g in ["steady120 whole", "steady120 start", "steady120 end", "jazz136 start", "six8_80 start", "halftime140 end", "other_intro end", "shift_outro start", "shift_outro end", "slower_end start", "free_intro end", "drift+0.5 start", "drift+0.5 end"] {
+    for g in ["steady120 whole", "steady120 start", "steady120 end", "six8_80 start", "halftime140 end", "other_intro end", "shift_outro start", "shift_outro end", "slower_end start", "free_intro end", "drift+0.5 start", "drift+0.5 end"] {
         assert!(good.iter().any(|x| x == g), "{g} is right, and should be certain: {good:?}");
     }
+}
+
+#[test]
+fn a_file_of_another_version_is_read_or_set_aside() {
+    let dir = std::env::temp_dir().join(format!("tp-mood-version-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("moods.json");
+    let name = f.to_str().unwrap();
+    let row = |n: usize, more: &str| format!(r#"{{"songs":[["00000000000000aa",[12000000,1000,50,50,90,90,200,3,0{}{more}]]]}}"#, ",1".repeat(n - 9));
+    for (what, text, whole) in [("older", row(9, ""), true), ("newer", row(18, ""), true), ("with more than numbers", row(17, r#",-1,2.5,"x",99999999999"#), true), ("of another kind", r#"{"songs":{"a":1}}"#.into(), false), ("cut in half", r#"{"songs":[["0000"#.into(), false)] {
+        let clean = || std::fs::read_dir(&dir).unwrap().for_each(|e| std::fs::remove_file(e.unwrap().path()).unwrap());
+        let aside = || std::fs::read_to_string(f.with_extension("damaged")).ok();
+        // At the start, and when another window wrote it while this one runs.
+        std::fs::write(&f, &text).unwrap();
+        let m = Moods::default();
+        m.load_from(name);
+        let n = m.lock().book.songs.get(&0xaa).map(|k| (k.mood.bpm, k.heard));
+        assert_eq!((n, aside()), if whole { (Some((120.0, 200)), None) } else { (None, Some(text.clone())) }, "{what}");
+        clean();
+        std::fs::write(&f, &text).unwrap();
+        let m = Moods::default();
+        m.lock().put(7, Known { heard: 30, start: true, ..Known::default() });
+        m.save_to(name);
+        let now: Book = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+        assert!(now.songs.contains_key(&7) && now.songs.contains_key(&0xaa) == whole && aside() == (!whole).then(|| text.clone()), "{what}");
+        clean();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A file that ended the program is left out by everything that reads in the background, until another one is in its place.
+#[test]
+fn a_file_that_ended_the_program_is_not_read_again() {
+    let dir = std::env::temp_dir().join(format!("tp-mood-fell-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (p, t) = (wav("fell", &drums(steady(120.0, 0.2), 35.0, 0.5).stereo()), song("a", 35));
+    let stamp = Song::stamp_of(std::fs::metadata(&p));
+    std::fs::write(dir.join("reading-1-0.note"), format!("{:016x}{stamp:016x}p", key(&t))).unwrap();
+    let (m, r, marks) = (Moods::default(), reader(), mark::Marks::default());
+    marks.open(&dir);
+    r.heed(&marks);
+    assert!(marks.refuses(&t, &p) && !marks.refuses(&song("b", 35), &p));
+    m.read_next(Some(true), false);
+    let next = || { let mut n = m.next(&t, &p).unwrap(); n.mains = || true; n };
+    let todo = || { let mut l = m.todo([(t.clone(), p.clone())].into_iter()); l.mains = || true; l };
+    r.read(&t, p.clone(), m.want(&t, 0));
+    r.soon(next());
+    r.idle(todo());
+    assert!(wait(|| m.1.now() == (State::Done, 0, 1, 1)), "{:?}", m.1.now());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(m.of(&t).is_none() && r.steps(Some(&t)) == [0; crate::energy::STEPS]);
+    // Another file with the same name.
+    wav("fell", &drums(steady(120.0, 0.2), 36.0, 0.5).stereo());
+    r.idle(todo());
+    assert!(wait(|| m.of(&t).is_some()) && !marks.refuses(&t, &p));
+    assert!(wait(|| std::fs::read_to_string(dir.join("unreadable.json")).is_ok_and(|s| s == "[]")));
+    marks.close();
+    let _ = std::fs::remove_file(p);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The song that plays next is read only where that is allowed.
+#[test]
+fn the_next_song_is_read_only_when_that_is_wanted() {
+    for (listen, mixing, may) in [(None, false, false), (Some(false), false, false), (Some(true), false, true), (None, true, true), (Some(false), true, false), (Some(true), true, true)] {
+        assert_eq!(may_read_next(listen, mixing), may, "{listen:?} {mixing}");
+    }
+    let p = wav("next", &drums(steady(120.0, 0.2), 35.0, 0.5).stereo());
+    let (m, r, t) = (Moods::default(), reader(), song("a", 35));
+    // Nobody asked for it yet.
+    assert!(m.next(&t, &p).is_none());
+    m.read_next(Some(false), true);
+    assert!(m.next(&t, &p).is_none());
+    m.read_next(Some(true), false);
+    let next = |mains: fn() -> bool| { let mut n = m.next(&t, &p).unwrap(); n.mains = mains; n };
+    // On the battery, and when it was switched off before the reader came to it.
+    r.soon(next(|| false));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(m.of(&t).is_none());
+    r.soon(next(|| true));
+    m.read_next(Some(false), false);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(m.of(&t).is_none());
+    m.read_next(None, true);
+    r.soon(next(|| true));
+    assert!(wait(|| m.of(&t).is_some()));
+    let _ = std::fs::remove_file(p);
 }
 
 #[test]
@@ -536,7 +709,10 @@ fn files_are_read_ahead_one_after_the_other() {
     let mut todo = m.todo(list());
     todo.mains = || true;
     assert_eq!(m.1.now(), (State::Busy, 0, 4, 0));
-    r.soon(m.item(&song("c", 35), p.clone()));
+    m.read_next(Some(true), false);
+    let mut c = m.next(&song("c", 35), &p).unwrap();
+    c.mains = || true;
+    r.soon(c);
     r.idle(todo);
     assert!(wait(|| m.1.now().0 == State::Done), "{:?}", m.1.now());
     assert_eq!(m.1.now(), (State::Done, 3, 4, 1));

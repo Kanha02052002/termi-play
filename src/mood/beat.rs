@@ -212,7 +212,7 @@ fn follow(line: &[f32], t: &mut Try, beats: usize) -> f64 {
     share
 }
 
-/// Which groups of four beats lie where they should, from the first to the last. None for one without beats.
+/// Which groups of four beats lie where they should, from the first to the last. None for one without sound; where there is sound but no beat, they don't.
 fn groups(line: &[f32], t: &Try) -> Vec<Option<bool>> {
     const BEATS: usize = 4;
     let parts = ((line.len() as f64 - t.at) / t.period / BEATS as f64).max(0.0) as usize;
@@ -224,7 +224,12 @@ fn groups(line: &[f32], t: &Try) -> Vec<Option<bool>> {
             at32(line, i) + 0.6 * (at32(line, i - 1.0) + at32(line, i + 1.0))
         }).sum::<f64>();
         let best = (-reach..=reach).map(|o| (o as f64, sum(o as f64))).fold((0.0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
-        (best.1 >= 0.4 * 2.2 * BEATS as f64 * t.strong).then_some(best.0.abs() <= NEAR)
+        let part = &line[(from.max(0.0) as usize).min(line.len())..((from + BEATS as f64 * t.period) as usize).min(line.len())];
+        if best.1 >= 0.4 * 2.2 * BEATS as f64 * t.strong {
+            Some(best.0.abs() <= NEAR)
+        } else {
+            part.iter().any(|v| *v as f64 > 0.3 * t.strong).then_some(false)
+        }
     }).collect()
 }
 
@@ -242,8 +247,8 @@ fn ramp(v: f64, a: f64, b: f64) -> f64 {
     ((v - a) / (b - a)).clamp(0.0, 1.0)
 }
 
-/// The beats in this line of new sound. `low` is the same for under 100 Hz and for 100 to 200 Hz. `hint` is the length of a beat in the whole song.
-fn find(line: &[f32], low: &[[f32; 2]], of: Of, hint: Option<f64>) -> Option<Beat> {
+/// The beats in this line of new sound. `low` is the same for under 100 Hz and for 100 to 200 Hz, then for bass drums and for snares. `hint` is the length of a beat in the whole song.
+fn find(line: &[f32], low: &[[f32; 4]], of: Of, hint: Option<f64>) -> Option<Beat> {
     if (line.len() as f64) < RATE * 6.0 {
         return None;
     }
@@ -315,8 +320,84 @@ fn find(line: &[f32], low: &[[f32; 2]], of: Of, hint: Option<f64>) -> Option<Bea
     })
 }
 
+/// Whether the drums say that these are the beats: a bass drum on each of them, or bass drum and snare in turn. Everything else could as well be played beside the beat.
+/// None when drums at the start, at the end or in much of it lie elsewhere, as at another tempo.
+fn drummed(line: &[f32], low: &[[f32; 4]], t: &Try) -> Option<bool> {
+    const BEATS: usize = 8;
+    let first = t.at.rem_euclid(t.period);
+    let n = ((low.len() as f64 - first) / t.period) as usize;
+    if n < BEATS {
+        return Some(false);
+    }
+    let most = |w: usize, a: f64, b: f64| (a.max(0.0) as usize..(b.max(0.0) as usize + 1).min(low.len())).map(|i| low[i][w]).fold(0f32, f32::max);
+    // Drums are found a little later than the sound begins.
+    let hit = |w: usize, k: usize| { let c = first + k as f64 * t.period; most(w, c - 5.0, c + 7.0) };
+    let beside = |w: usize, k: usize| { let c = first + k as f64 * t.period; most(w, c + (0.12 * t.period).max(8.0), c + 0.88 * t.period) };
+    // How strong each drum is where it is played.
+    let usual = |w: usize| {
+        let mut v: Vec<f32> = (0..n / 2).map(|k| (0..2).map(|i| hit(w, k * 2 + i).max(beside(w, k * 2 + i))).fold(0f32, f32::max)).collect();
+        v.sort_by(f32::total_cmp);
+        v[v.len() * 3 / 4].max(1.0)
+    };
+    let (kick, mut snare) = (usual(2), usual(3));
+    if snare < 0.03 * kick {
+        snare = f32::MAX;
+    }
+    let beats: Vec<(bool, bool, bool, bool)> = (0..n).map(|k| {
+        let (p, all) = (hit(2, k), hit(0, k));
+        // What stays is a bass.
+        (p > 0.45 * kick && p > 0.4 * all, hit(3, k) > 0.45 * snare, beside(2, k) > 0.6 * kick, beside(3, k) > 0.6 * snare)
+    }).collect();
+    let (mut each, mut turns, mut all, mut against) = (0, 0, 0, Vec::new());
+    for w in beats.chunks_exact(BEATS) {
+        let count = |f: &dyn Fn(usize, &(bool, bool, bool, bool)) -> bool| w.iter().enumerate().filter(|(i, b)| f(*i, b)).count();
+        let stray = count(&|_, b| b.2);
+        all += 1;
+        let (one, two) = (count(&|_, b| b.0) >= BEATS - 1 && stray <= 3, stray <= 4 && (0..2).any(|o| count(&|i, b| i % 2 == o && b.0) >= 3 && count(&|i, b| i % 2 != o && b.1) >= 3 && count(&|i, b| i % 2 != o && b.0) <= 1));
+        each += one as usize;
+        turns += two as usize;
+        against.push(!one && !two && count(&|_, b| b.2 || b.3) >= 3);
+    }
+    let wrong = against.iter().take(2).chain(against.iter().rev().take(2)).any(|a| *a) || against.iter().filter(|a| **a).count() * 4 > all;
+    // Drums can be played in threes or fives over the beat, or early. Then the rest lies where nothing should be.
+    let top = |p: &[f64]| p.iter().copied().fold(1e-9f64, f64::max);
+    let wide = (NEAR * 1.5 / t.period).max(0.035);
+    let fits = |line: &[f32], least: f64, good: &[f64]| {
+        // Twelve beats after each other: what is played in threes or fives over them comes back at the same places only then.
+        let (p, half) = lay(line, t.period, 12);
+        let n = p.len();
+        let from = (first / t.period * half as f64) as usize;
+        let floor = p.iter().sum::<f64>() / n as f64;
+        let high = (top(&p) - floor).max(1e-9);
+        (0..n).all(|i| {
+            let (v, b, a) = (p[(from + i) % n], p[(from + i + n - 1) % n], p[(from + i + 1) % n]);
+            let x = (i % half) as f64 / half as f64;
+            v < b || v <= a || v - floor < least * high || good.iter().any(|g| (x - g).abs() < wide)
+        })
+    };
+    if turns * 2 >= all {
+        // With both drums in turn, the rest may swing or go in triplets.
+        return if wrong { None } else { Some(fits(line, 0.3, &[0.0, 0.25, 1.0 / 3.0, 0.5, 0.54, 0.58, 0.62, 2.0 / 3.0, 0.75, 1.0])) };
+    }
+    if (each + turns) * 2 < all {
+        return Some(false);
+    }
+    if wrong {
+        return None;
+    }
+    let snares: Vec<f32> = low.iter().map(|v| v[3]).collect();
+    let (p, half) = lay(line, t.period, 1);
+    let from = (first / t.period * half as f64) as usize;
+    let spot = |p: &[f64], x: f64| near(p, (from + (x * half as f64) as usize) % half);
+    let at = |x: f64| spot(&p, x);
+    // Guitars and ghost notes are found as snares too, but not more often than on the beat or right between two.
+    let (q, _) = lay(&snares, t.period, 1);
+    let snared = || fits(&snares, 0.3, &[0.0, 0.25, 0.5, 0.75, 1.0]) && spot(&q, 0.25).max(spot(&q, 0.75)) < spot(&q, 0.0).max(spot(&q, 0.5));
+    Some(fits(line, 0.15, &[0.0, 0.25, 0.5, 2.0 / 3.0, 0.75, 1.0]) && (snare == f32::MAX || snared()) && at(0.25).min(at(0.75)) < at(0.5) * 1.5 + 0.1 * at(0.0))
+}
+
 /// How certain the beats are, from everything that speaks against them, and whether an end of this part has others. Moves them to the bass when that is elsewhere.
-fn judge(line: &[f32], low: &[[f32; 2]], of: Of, r: &[f64], t: &mut Try, share: &mut f64) -> (f64, bool) {
+fn judge(line: &[f32], low: &[[f32; 4]], of: Of, r: &[f64], t: &mut Try, share: &mut f64) -> (f64, bool) {
     let bass = even(&low.iter().map(|v| v[0] + v[1]).collect::<Vec<_>>());
     let (p, half) = lay(&bass, t.period, 1);
     let (deep, _) = lay(&even(&low.iter().map(|v| v[0]).collect::<Vec<_>>()), t.period, 1);
@@ -357,16 +438,22 @@ fn judge(line: &[f32], low: &[[f32; 2]], of: Of, r: &[f64], t: &mut Try, share: 
     let rival = |r: &[f64], least: f64| MEETS.iter().map(|k| comb(r, bpm * k)).fold(0f64, f64::max) / comb(r, bpm).max(least);
     let b = alike(&coarse(&bass), 620);
     sure = sure.min(1.0 - ramp(rival(r, 1e-9), 0.85, 1.0)).min(1.0 - ramp(rival(&b, 0.05), 0.6, 0.85)).min(ramp(same, 0.1, 0.28));
+    // At double the tempo the drums are on every second beat.
+    let slow = |by: f64| drummed(line, low, &Try { period: t.period * 2.0, at: t.at + by * t.period, ..*t }) == Some(true);
+    let drums = drummed(line, low, t);
+    if drums != Some(true) && !(drums.is_some() && (slow(0.0) || slow(1.0))) {
+        sure = sure.min(0.6);
+    }
     if of == Of::Whole {
         return (sure, false);
     }
-    let g = groups(line, t);
-    let torn = g.first() == Some(&Some(false)) || g.last() == Some(&Some(false));
+    let g: Vec<bool> = groups(line, t).into_iter().flatten().collect();
+    let torn = drums.is_none() || !g.iter().take(2).chain(g.iter().rev().take(2)).all(|g| *g);
     (if torn { sure.min(0.5) } else { sure }, torn)
 }
 
 /// The beats of the whole song, of its first and of its last part. The places of the last one are counted from where it begins.
-pub fn look(line: &[f32], low: &[[f32; 2]], last: (&[f32], &[[f32; 2]]), from: usize) -> [Option<Beat>; 3] {
+pub fn look(line: &[f32], low: &[[f32; 4]], last: (&[f32], &[[f32; 4]]), from: usize) -> [Option<Beat>; 3] {
     let mut whole = find(line, low, Of::Whole, None);
     let hint = whole.map(|w| w.period);
     let n = line.len().min(PART);

@@ -63,6 +63,7 @@ impl Is {
             Is::Here => return format!("{} on this PC", if no { "not" } else { "only" }),
             Is::Each(a, b) => return format!("{}{}", if no { "not " } else { "" }, match (*a, *b) {
                 (0, b) => format!("each song under {}", long(b)),
+                (a, b) if b < u32::MAX => format!("each song {} to {}", clock(a), clock(b)),
                 (a, _) => format!("each song over {}", long(a)),
             }),
         };
@@ -123,6 +124,12 @@ enum Word {
     Over,
     Under,
     Between,
+    /// It can't be said which way a mood after it is meant: "not just sad".
+    Unsure,
+    /// The same in front of a mood that no "not" is before: "too sad".
+    Too,
+    /// Says nothing after a length.
+    Long,
     /// The length before it is that of each song.
     Each,
     /// Says nothing that is needed.
@@ -187,10 +194,15 @@ const KNOWN: &[(&str, Word)] = {
         ("short songs|short tracks|short ones", w(Brief)),
         ("long songs|long tracks|long ones", w(Lengthy)),
         ("working out|work out|worked out", w(Lively)),
-        ("hard to|nothing but|what about|how about|how long|as long as", Fill),
-        ("anything but|everything but|all but|cant stand|fed up with|tired of|sick of|rather not|apart from|other than", No),
-        ("low tempo|slow tempo", w(Slow)),
-        ("high tempo|fast tempo", w(Fast)),
+        ("i love|we love|would love|id love|love to|why not|no problem|no worries|no matter|hard to|nothing but|what about|how about|how long|as long as", Fill),
+        ("anything but|everything but|all but|cant stand|fed up with|tired of|sick of|rather not|apart from|other than|instead of|rather than|leave out|free of|enough of", No),
+        ("cant sleep|can not sleep|cannot sleep|couldnt sleep", w(Calm)),
+        ("cant focus|can not focus|cannot focus|cant concentrate|can not concentrate|cannot concentrate", w(Focus)),
+        ("not just|not only|not always|not necessarily|not exactly|not all|than", Unsure),
+        ("too", Too),
+        ("long", Long),
+        ("low tempo|slow tempo|down tempo|downtempo", w(Slow)),
+        ("high tempo|fast tempo|up tempo", w(Fast)),
         ("cheer me up|cheer up", w(Happy)),
         ("this pc|my pc|the pc|my computer|this computer|my own files|my files|local|locally|offline|downloaded|downloads|saved here|on disk", w(Here)),
         ("low energy|little energy|laid back|easy going|wind down|calm down|slow down", w(Calm)),
@@ -198,7 +210,7 @@ const KNOWN: &[(&str, Word)] = {
         ("mid tempo|medium tempo|middle tempo|medium speed|not too slow and not too fast", w(Medium)),
         ("feel good|good mood|good vibes", w(Happy)),
         ("beats per minute|beats a minute|bpm", Beats),
-        ("calm|calming|calmer|quiet|quieter|soft|softer|gentle|relax|relaxed|relaxing|chill|chilled|chilling|chillout|mellow|peaceful|soothing|sleep|sleepy|sleeping|tranquil|still|ambient|cozy|cosy|bedtime", w(Calm)),
+        ("calm|calming|calmer|quiet|quieter|soft|softer|gentle|relax|relaxed|relaxing|chill|chilled|chilling|chillout|mellow|peaceful|soothing|sleep|sleepy|sleeping|tranquil|ambient|cozy|cosy|bedtime", w(Calm)),
         ("lively|energetic|energy|energized|energizing|loud|louder|powerful|intense|wild|hard|heavy|hype|pumped|pumping|aggressive|exciting|workout|gym|running|run|jogging|training|sport|exciting|upbeat", w(Lively)),
         ("sad|sadder|melancholy|melancholic|melancholia|gloomy|heartbreak|heartbroken|cry|to cry to|blue|moody|depressing|crying|tearful|sorrowful", w(Sad)),
         ("happy|happier|cheerful|joyful|joyous|sunny|fun|bright|uplifting|positive|glad", w(Happy)),
@@ -211,7 +223,7 @@ const KNOWN: &[(&str, Word)] = {
         ("instrumental|instrumentals|instrumentally|wordless", Word::Is(Sung, true)),
         ("spotify", w(Spotify)),
         ("youtube", w(YouTube)),
-        ("no|not|non|without|none|never|dont|doesnt|isnt|arent|wont|except|excluding|exclude|minus|avoid|skip|less|nothing|neither|hardly|barely|nobody|no one|hate|hating|hates|dislike|dislikes|cannot stand", No),
+        ("no|not|non|without|none|never|dont|doesnt|didnt|isnt|arent|wasnt|werent|wont|wouldnt|shouldnt|couldnt|mustnt|hasnt|havent|hadnt|aint|cant|cannot|rarely|seldom|stop|remove|ban|except|excluding|exclude|minus|avoid|skip|less|nothing|neither|hardly|barely|nobody|no one|hate|hating|hates|dislike|dislikes|cannot stand", No),
         ("very|really|extremely|super|truly", Very),
         ("or|nor", Or),
         ("by|artist", By),
@@ -226,12 +238,16 @@ const KNOWN: &[(&str, Word)] = {
         ("each|per song|per track|a song|apiece", Each),
         ("one", Number(1.0)), ("two|couple|couple of", Number(2.0)), ("three", Number(3.0)), ("four", Number(4.0)), ("five|few", Number(5.0)), ("six", Number(6.0)), ("seven", Number(7.0)), ("eight", Number(8.0)), ("nine", Number(9.0)),
         ("ten", Number(10.0)), ("twelve|dozen", Number(12.0)), ("fifteen", Number(15.0)), ("twenty", Number(20.0)), ("thirty", Number(30.0)), ("forty", Number(40.0)), ("fifty", Number(50.0)), ("sixty", Number(60.0)), ("ninety", Number(90.0)), ("hundred", Number(100.0)),
-        ("i|im|id|ill|me|my|mine|we|us|our|you|your|it|its|a|an|the|some|any|of|to|too|so|for|with|and|but|also|plus|that|this|these|those|which|who|is|are|was|be|being|been|in|on|at|as|if|do|does|can|could|would|should|will|please|want|wanna|need|like|love|lets|let|give|gimme|make|made|play|playing|put|get|find|show|hear|hearing|listen|listening|queue|playlist|mix|list|music|musical|sound|sounds|sounding|something|anything|stuff|ones|thing|things|kind|kinda|sort|type|bit|little|slightly|rather|quite|pretty|fairly|somewhat|much|many|more|most|lots|lot|just|only|all|everything|about|around|roughly|approximately|approx|circa|maybe|perhaps|long|worth|time|while|when|now|today|tonight|mood|moods|vibe|vibes|feel|feeling|tempo|speed|there|have|has|having|own|up|down|where|what|how|then|them|they|he|she|hi|hello|hey|thanks|thank|length|total|lasting|lasts|last|am|cant|cannot", Fill),
+        ("i|im|id|ill|me|my|mine|we|us|our|you|your|it|its|a|an|the|some|any|of|to|so|for|with|and|but|also|plus|that|this|these|those|which|who|is|are|was|be|being|been|in|on|at|as|if|do|does|can|could|would|should|will|please|want|wanna|need|like|lets|let|give|gimme|make|made|play|playing|put|get|find|show|hear|hearing|listen|listening|queue|playlist|mix|list|music|musical|sound|sounds|sounding|something|anything|stuff|ones|thing|things|kind|kinda|sort|type|bit|little|slightly|rather|quite|pretty|fairly|somewhat|much|many|more|most|lots|lot|just|only|all|everything|about|around|roughly|approximately|approx|circa|maybe|perhaps|worth|time|while|when|now|today|tonight|mood|moods|vibe|vibes|feel|feeling|tempo|speed|there|have|has|having|own|where|what|how|then|them|they|he|she|hi|hello|hey|thanks|thank|length|total|lasting|lasts|last|am", Fill),
     ]
 };
 
+/// These turn a line around, and differ by a letter from many a word: they count only as they are.
+const SHORT: &[&str] = &["ban", "stop", "aint", "cant", "than", "too", "long"];
+
 /// Real words that only look like one of those above with a typing error. They are told as not understood.
 const OTHERS: &[&str] = &[
+    "love", "loves", "loved", "lover", "still", "down", "said", "instead", "mind", "worry",
     "agent", "arena", "blow", "blues", "blur", "calf", "call", "carrying", "child", "chilly", "claiming", "climbing", "clubs", "clue", "coming", "concentrated", "copy",
     "cost", "danced", "dancer", "dances", "dane", "dangling", "doesn", "doit", "done", "drance", "energies", "fact", "feast", "fest", "fine", "fire", "fist", "form", "fort",
     "frog", "fund", "funk", "gloom", "hall", "halt", "hand", "happiest", "harm", "harp", "haste", "hats", "heard", "heartbeat", "herd", "hope", "hundreds", "instrument",
@@ -314,7 +330,7 @@ fn bits(line: &str, artists: &Artists, also: &mut Vec<String>) -> Vec<Bit> {
             }
             push(&mut all, &mut now);
             if ends(ch) && !between {
-                all.push(Bit { word: String::new(), shown: String::new(), by: None });
+                all.push(Bit { word: String::new(), shown: ch.into(), by: None });
             }
         }
         i += 1;
@@ -491,25 +507,290 @@ pub struct Wish {
     pub most: bool,
     /// Artists whose name was taken for other words.
     pub also: Vec<String>,
+    /// Words that can be meant either way. Nothing is chosen then.
+    pub unclear: Vec<String>,
+    /// What was written, and what it is taken for: "2 to 3 hours".
+    pub taken: Vec<(String, String)>,
     /// The line was longer than what is read of it.
     pub cut: bool,
     /// More was asked for than there can be.
     pub over: bool,
 }
 
+/// A word or a name of the line, and what it means.
+#[derive(Clone, Debug)]
+enum What {
+    /// A sentence or a part of it ends; true at a comma.
+    End(bool),
+    By(Is),
+    Word(Word),
+    Lost,
+}
+
+#[derive(Clone, Debug)]
+struct Tok {
+    what: What,
+    word: String,
+    shown: String,
+    /// It is the opposite of what it says, because of a word before it.
+    not: bool,
+}
+
+/// The kinds of things that are listed after each other: "no sad, slow or loud songs".
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Mood,
+    Song,
+    Sung,
+    By,
+    From,
+}
+
+impl Tok {
+    fn is(&self, w: Word) -> bool {
+        matches!(&self.what, What::Word(x) if *x == w)
+    }
+
+    fn kind(&self) -> Option<Kind> {
+        match &self.what {
+            What::By(_) => Some(Kind::By),
+            What::Word(Word::Is(k, _)) => Some(match k {
+                Know::Sung => Kind::Sung,
+                Know::Spotify | Know::YouTube | Know::Here => Kind::From,
+                Know::Brief | Know::Lengthy => Kind::Song,
+                _ => Kind::Mood,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Take the line apart.
+fn tokens(line: &str, artists: &Artists, w: &mut Wish) -> Vec<Tok> {
+    let (b, t) = (bits(line, artists, &mut w.also), table());
+    let (mut o, mut i) = (Vec::<Tok>::new(), 0);
+    while i < b.len() {
+        let shown = |n: usize| b[i..i + n].iter().map(|b| b.shown.as_str()).collect::<Vec<_>>().join(" ");
+        let tok = |what: What, n: usize| Tok { what, word: b[i..i + n].iter().map(|b| b.word.as_str()).collect::<Vec<_>>().join(" "), shown: shown(n), not: false };
+        if b[i].word.is_empty() {
+            o.push(tok(What::End(b[i].shown == "," || b[i].shown == "/"), 1));
+            i += 1;
+            continue;
+        }
+        if let Some(n) = &b[i].by {
+            o.push(tok(What::By(artists.is(n.clone())), 1));
+            i += 1;
+            continue;
+        }
+        let digits = b[i].word.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0 && b[i].word.as_bytes()[0].is_ascii_digit());
+        let found = (1..=t.longest.min(b.len() - i)).rev().find_map(|n| {
+            if b[i..i + n].iter().any(|b| b.by.is_some()) {
+                return None;
+            }
+            let s = b[i..i + n].iter().map(|b| b.word.as_str()).collect::<Vec<_>>().join(" ");
+            t.all.get(s.as_str()).map(|x| (n, *x))
+        });
+        let by = o.last().is_some_and(|l| l.is(Word::By));
+        // "h" and "m" alone are only units behind a number.
+        let alone = matches!(b[i].word.as_str(), "h" | "m") && !o.last().is_some_and(|l| matches!(l.what, What::Word(Word::Number(_) | Word::Half)));
+        let (n, what) = if let Some(d) = digits {
+            (1, What::Word(Word::Number(d)))
+        } else if let Some((n, x)) = found.filter(|_| !alone) {
+            (n, What::Word(x))
+        } else if let Some((n, name)) = by.then(|| artists.near(&b[i..])).flatten() {
+            let is = artists.is(name);
+            if let Is::By(_, name) = &is {
+                w.read_as.push((shown(n), name.clone()));
+            }
+            (n, What::By(is))
+        } else if by {
+            // The whole of a name that isn't there.
+            let more = b[i + 1..].iter().take_while(|x| !x.word.is_empty() && x.by.is_none() && x.word.parse::<f64>().is_err() && !t.all.contains_key(x.word.as_str())).count();
+            (1 + more, What::Lost)
+        } else {
+            let close = Some(b[i].word.as_str()).filter(|x| !alone && !OTHERS.contains(x)).and_then(|x| {
+                let of = |fill: bool| meant(x, t.all.iter().filter(move |k| (*k.1 == Word::Fill) == fill && !k.0.contains(' ')).map(|k| *k.0));
+                // What may be a word that says nothing isn't bent into one that does.
+                of(false).filter(|k| !SHORT.contains(k)).filter(|k| of(true).is_none_or(|f| errors(x, f) > errors(x, k)))
+            });
+            if let Some(k) = close {
+                w.read_as.push((b[i].shown.clone(), k.into()));
+            }
+            (1, close.map_or(What::Lost, |k| What::Word(t.all[k])))
+        };
+        let mut tok = tok(what, n);
+        if by && matches!(tok.what, What::Lost) {
+            tok.shown = format!("by {}", tok.shown);
+        }
+        o.push(tok);
+        i += n;
+    }
+    o
+}
+
+/// Find out what each "no" and "not" belongs to. What isn't clear goes into `unclear`, and what has nothing to act on is said to be not understood.
+fn negate(t: &mut [Tok], w: &mut Wish) {
+    /// After a "no" that stands for a whole answer: "no, I want sad songs".
+    const ALONE: &[&str] = &["i", "im", "id", "ill", "we", "you", "it", "its", "they", "he", "she", "that", "this", "these", "please", "thanks", "thank", "play", "playing", "give", "gimme", "want", "wanna", "need", "like", "just", "then", "put", "find", "show", "let", "lets", "now", "today", "tonight"];
+    let n = t.len();
+    // Words that have nothing to act on yet, or for good.
+    let (mut pend, mut lone) = (None::<usize>, Vec::new());
+    // "No drums calm": nobody knows whether the second is meant too.
+    let mut behind = None::<usize>;
+    let mut ask = |t: &Tok| if !w.unclear.contains(&t.shown) { w.unclear.push(t.shown.clone()) };
+    let mut i = 0;
+    while i < n {
+        let next = t[i + 1..].iter().find(|x| !x.is(Word::Very));
+        match t[i].what.clone() {
+            What::End(_) => {
+                lone.extend(pend.take());
+                behind = None;
+            }
+            What::Word(Word::No) => {
+                if let Some(p) = pend.replace(i) {
+                    // Two of them may cancel each other, or not.
+                    lone.extend([p, i]);
+                    pend = None;
+                } else if t[i].word == "no" && t.get(i + 1).is_some_and(|x| ALONE.contains(&x.word.as_str())) {
+                    lone.extend(pend.take());
+                }
+            }
+            // "Less than happy", "rather sad than happy", "not just sad".
+            What::Word(Word::Over | Word::Under | Word::Unsure) if next.is_some_and(|x| x.kind().is_some()) => {
+                ask(&t[i]);
+                pend = None;
+            }
+            What::Word(Word::Unsure) => lone.push(i),
+            // "Too sad" is a complaint, "not too sad" and "calm too" aren't.
+            What::Word(Word::Too) if pend.is_none() && next.is_some_and(|x| x.kind().is_some()) => ask(&t[i]),
+            // "No sad songs over 5 minutes."
+            What::Word(Word::Over | Word::Under) if i > 1 && t[i - 1].is(Word::Songs) && t[i - 2].not => ask(&t[i]),
+            What::Word(Word::Over | Word::Under | Word::Between) if pend.is_some() => {
+                t[i].not = true;
+                pend = None;
+            }
+            What::Word(Word::Number(_) | Word::Half) if pend.is_some() => {
+                t[i].not = true;
+                behind = pend.take();
+            }
+            What::Word(Word::Fill) if t[i].word == "but" => {
+                lone.extend(pend.take());
+                behind = None;
+            }
+            What::Lost | What::By(_) | What::Word(Word::Is(..)) => {
+                let known = t[i].kind().is_some();
+                if let Some(b) = behind.filter(|_| known) {
+                    ask(&t[b]);
+                }
+                if let Some(p) = pend.take() {
+                    t[i].not = true;
+                    match list(t, p, i) {
+                        // "I can't relax" wants it, "I can't hear calm songs" doesn't.
+                        List::One if known && p + 1 == i && matches!(t[p].word.as_str(), "cant" | "cannot" | "couldnt") => ask(&t[p]),
+                        List::One => behind = Some(p).filter(|_| !known),
+                        List::All(v) => {
+                            v.iter().for_each(|k| t[*k].not = true);
+                            i = v.last().map_or(i, |k| *k);
+                        }
+                        List::Unclear => ask(&t[p]),
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    lone.extend(pend);
+    // Beside a mood or a name it may be about that: "sad songs I hate".
+    let about = t.iter().any(|x| x.kind().is_some());
+    for k in lone {
+        if about { ask(&t[k]) } else { w.unknown.push(t[k].shown.clone()) }
+    }
+}
+
+enum List {
+    One,
+    All(Vec<usize>),
+    Unclear,
+}
+
+/// What else the word at `p` negates, beside the thing at `first`.
+fn list(t: &[Tok], p: usize, first: usize) -> List {
+    // "No sad" needs a noun, "not sad" is complete.
+    let whole = matches!(t[p].word.as_str(), "not" | "never" | "hardly" | "barely" | "rarely" | "seldom") || t[p].word.ends_with("nt");
+    let kind = t[first].kind();
+    // Each other thing: where, and whether a comma, an "or" or an "and" is before it.
+    let mut more: Vec<(usize, bool, bool, bool)> = Vec::new();
+    let (mut comma, mut or, mut and, mut noun, mut k) = (false, false, false, false, first + 1);
+    while let Some(x) = t.get(k) {
+        match &x.what {
+            What::End(true) if !noun => comma = true,
+            What::Word(Word::Or) => or = true,
+            What::Word(Word::Very | Word::Too) => {}
+            What::Word(Word::Songs) => noun = true,
+            What::Word(Word::Fill) => match x.word.as_str() {
+                "and" => and = true,
+                "so" | "the" | "a" | "an" | "any" | "also" | "much" | "quite" | "rather" | "pretty" => {}
+                "music" | "stuff" | "ones" | "things" | "thing" | "sound" | "sounds" | "musical" => noun = true,
+                _ => break,
+            },
+            What::By(_) | What::Word(Word::Is(..)) if !noun || or || and => {
+                more.push((k, comma, or, and));
+                (comma, or, and, noun) = (false, false, false, false);
+            }
+            // "No vocals or drums" is no drums either.
+            What::Lost if or || and => {
+                more.push((k, comma, or, and));
+                break;
+            }
+            _ => break,
+        }
+        k += 1;
+    }
+    let Some(last) = more.iter().rposition(|m| m.2 || m.3) else {
+        let Some(m) = more.first() else { return List::One };
+        let other = t[m.0].kind();
+        return match (m.1, kind == other) {
+            // "Without coldplay, muse", "no sad, slow songs", but "not sad, slow".
+            (true, true) if !whole || noun || kind == Some(Kind::By) => List::Unclear,
+            // "No loud, singing": "no loud" alone says nothing.
+            (true, false) if (!whole || noun) && kind == Some(Kind::Mood) => List::Unclear,
+            (true, _) => List::One,
+            // "No singing calm", but not "no sad slow songs" and "no sad singing".
+            (false, false) if matches!(kind, Some(Kind::Sung | Kind::By | Kind::From)) && other != Some(Kind::By) && !(noun && kind == Some(Kind::Sung)) => List::One,
+            _ => List::Unclear,
+        };
+    };
+    more.truncate(last + 1);
+    let (comma, and) = (more.iter().any(|m| m.1), more.iter().any(|m| m.3));
+    let alike = |k: Option<Kind>| more.iter().all(|m| matches!(t[m.0].what, What::Lost) || t[m.0].kind() == k);
+    let all = || List::All(more.iter().map(|m| m.0).collect());
+    if alike(kind) {
+        return if !and || kind == Some(Kind::By) || kind == Some(Kind::From) || (!whole && noun) || more.iter().all(|m| matches!(t[m.0].what, What::Lost)) { all() } else { List::Unclear };
+    }
+    // "No singing, calm and slow" are two things, "no singing or loud songs" is one.
+    if comma && and && matches!(kind, Some(Kind::Sung | Kind::By | Kind::From)) && alike(Some(Kind::Mood)) {
+        return List::One;
+    }
+    if !comma && !and { all() } else { List::Unclear }
+}
+
 /// Understand a line.
 pub fn read(line: &str, artists: &Artists) -> Wish {
     let mut w = Wish::default();
-    let (b, t) = (bits(line, artists, &mut w.also), table());
+    let mut t = tokens(line, artists, &mut w);
     w.cut = line.trim_end().chars().count() > LINE;
-    // `no` is for the next thing; `was` says that the last thing had one, for "not sad or slow".
-    let (mut i, mut no, mut was, mut or, mut very) = (0, false, false, false, false);
-    // Over or under, and the lower end of a range.
-    let (mut side, mut low, mut between) = (None::<bool>, None::<f64>, false);
+    negate(&mut t, &mut w);
+    // `was` says that the last thing was negated, `no` that the coming length or tempo is.
+    let (mut no, mut was, mut or, mut very) = (false, false, false, false);
+    // Over or under with the word for it, and the lower end of a range.
+    let (mut side, mut low, mut between) = (None::<(bool, String)>, None::<f64>, false);
     // The number that waits for what it counts, and the unit before it, for "1 h 30".
     let (mut num, mut unit) = (None::<(f64, String)>, None::<Word>);
     // Songs were just named, so that "under 4 minutes" is about each of them. And what the last length was before it, for "4 minutes each".
     let (mut songs, mut before) = (false, None::<(Option<u32>, bool, Option<bool>, u32)>);
+    // "A sad song" is one song.
+    let mut one = false;
     let add = |w: &mut Wish, is: Is, no: bool, or: bool, very: bool| {
         if if no { w.no.contains(&is) } else { w.yes.iter().flatten().any(|x| x.0 == is) } {
             return;
@@ -526,99 +807,76 @@ pub fn read(line: &str, artists: &Artists) -> Wish {
             }
         }
     };
-    let lost = |w: &mut Wish, n: &mut Option<(f64, String)>| {
-        if let Some((_, s)) = n.take() {
-            w.unknown.push(s);
+    let lost = |w: &mut Wish, n: &mut Option<(f64, String)>, side: &mut Option<(bool, String)>, no: &mut bool| {
+        let not = if std::mem::take(no) { "not " } else { "" };
+        match (side.take(), n.take()) {
+            (Some((_, a)), Some((_, s))) => w.unknown.push(format!("{not}{a} {s}")),
+            (Some((_, s)), None) | (None, Some((_, s))) => w.unknown.push(format!("{not}{s}")),
+            (None, None) => {}
         }
     };
-    while i < b.len() {
-        if b[i].word.is_empty() {
-            (no, was, or, very, side, between, unit) = (false, false, false, false, None, false, None);
-            (songs, before) = (false, None);
-            lost(&mut w, &mut num);
-            low = None;
-            i += 1;
-            continue;
-        }
-        if let Some(n) = &b[i].by {
-            add(&mut w, artists.is(n.clone()), no, false, false);
-            (was, no, or, very, songs) = (no, false, false, false, false);
-            lost(&mut w, &mut num);
-            i += 1;
-            continue;
-        }
-        let found = (1..=t.longest.min(b.len() - i)).rev().find_map(|n| {
-            if b[i..i + n].iter().any(|b| b.by.is_some()) {
-                return None;
-            }
-            let s = b[i..i + n].iter().map(|b| b.word.as_str()).collect::<Vec<_>>().join(" ");
-            t.all.get(s.as_str()).map(|x| (n, *x))
-        });
-        let digits = b[i].word.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0 && b[i].word.as_bytes()[0].is_ascii_digit());
-        let (n, what) = match (digits, found) {
-            (Some(d), _) => (1, Some(Word::Number(d))),
-            (_, Some((n, x))) => (n, Some(x)),
-            _ => {
-                let by = i > 0 && t.all.get(b[i - 1].word.as_str()) == Some(&Word::By);
-                if let Some((n, name)) = by.then(|| artists.near(&b[i..])).flatten() {
-                    let is = artists.is(name);
-                    if let Is::By(_, shown) = &is {
-                        w.read_as.push((b[i..i + n].iter().map(|b| b.shown.as_str()).collect::<Vec<_>>().join(" "), shown.clone()));
-                    }
-                    add(&mut w, is, no, false, false);
-                    (was, no, or, very) = (no, false, false, false);
-                    i += n;
-                    continue;
-                }
-                let close = Some(b[i].word.as_str()).filter(|x| !by && !OTHERS.contains(x)).and_then(|x| {
-                    let of = |fill: bool| meant(x, t.all.iter().filter(move |k| (*k.1 == Word::Fill) == fill && !k.0.contains(' ')).map(|k| *k.0));
-                    // What may be a word that says nothing isn't bent into one that does.
-                    of(false).filter(|k| of(true).is_none_or(|f| errors(x, f) > errors(x, k)))
-                });
-                match close {
-                    Some(k) => {
-                        w.read_as.push((b[i].shown.clone(), k.into()));
-                        (1, Some(t.all[k]))
-                    }
-                    None => (1, None),
-                }
-            }
-        };
-        // "h" and "m" alone are only units behind a number.
-        let what = if num.is_none() && matches!(b[i].word.as_str(), "h" | "m") { None } else { what };
-        let shown = b[i..i + n].iter().map(|b| b.shown.as_str()).collect::<Vec<_>>().join(" ");
-        let article = i > 0 && matches!(b[i - 1].word.as_str(), "a" | "an" | "per" | "another");
-        i += n;
+    let n = t.len();
+    for i in 0..=n {
+        let end = Tok { what: What::End(false), word: String::new(), shown: String::new(), not: false };
+        let x = t.get(i).cloned().unwrap_or(end);
+        let prev = |k: usize| i.checked_sub(k).map_or("", |i| t[i].word.as_str());
+        let shown = x.shown.clone();
         // A number that nothing followed: "1 h 30" means minutes.
-        if let (Some((v, _)), false) = (&num, matches!(what, Some(Word::Number(_) | Word::Hours | Word::Minutes | Word::Songs | Word::Beats | Word::Half | Word::Fill | Word::Each))) {
+        if let (Some((v, _)), false) = (&num, matches!(x.what, What::Word(Word::Number(_) | Word::Hours | Word::Minutes | Word::Songs | Word::Beats | Word::Half | Word::Fill | Word::Each | Word::Over | Word::Under))) {
             if unit == Some(Word::Hours) && *v < 60.0 {
                 w.secs = w.secs.map(|s| s + (*v * 60.0) as u32);
                 num = None;
             } else {
-                lost(&mut w, &mut num);
+                lost(&mut w, &mut num, &mut side, &mut no);
+                low = None;
             }
         }
+        let what = match x.what.clone() {
+            What::End(_) => {
+                lost(&mut w, &mut num, &mut side, &mut no);
+                (was, or, very, between, low, unit, songs, before, one) = (false, false, false, false, None, None, false, None, false);
+                continue;
+            }
+            What::By(is) => {
+                lost(&mut w, &mut num, &mut side, &mut no);
+                add(&mut w, is, x.not, false, false);
+                (was, or, very, songs, one, unit) = (x.not, false, false, false, false, None);
+                continue;
+            }
+            What::Lost => None,
+            What::Word(x) => Some(x),
+        };
+        no |= x.not && !matches!(what, None | Some(Word::Is(..)));
         match what {
             Some(Word::Is(k, turned)) => {
+                lost(&mut w, &mut num, &mut side, &mut no);
                 // "Little singing" is hardly any, but "a little slow" is slow.
-                let few = k == Know::Sung && i >= 2 + n - 1 && b[i - n - 1].word == "little";
-                let not = (no || few) != turned;
+                let few = k == Know::Sung && prev(1) == "little";
+                let not = (x.not || few) != turned;
                 add(&mut w, k.is(), not, or && !was, very && !not);
-                (was, no, or, very) = (no, false, false, false);
+                (was, or, very) = (x.not, false, false);
             }
-            Some(Word::No) => (no, was) = (true, false),
             Some(Word::Very) => very = true,
-            Some(Word::Or) => {
-                or = true;
-                no = no || was;
-            }
+            Some(Word::Or) => or = true,
             // "Not over" is under. That is all the "not" says.
-            Some(Word::Over) => (side, no, was) = (Some(!no), false, false),
-            Some(Word::Under) => (side, no, was) = (Some(no), false, false),
+            Some(x @ (Word::Over | Word::Under)) => {
+                let over = (x == Word::Over) != std::mem::take(&mut no);
+                match (&side, num.take()) {
+                    // "Over 100 and under 120".
+                    (Some((true, _)), Some((a, _))) if !over => low = Some(a),
+                    (_, Some(a)) => lost(&mut w, &mut Some(a), &mut side, &mut false),
+                    _ => lost(&mut w, &mut None, &mut side, &mut false),
+                }
+                side = Some((over, shown));
+                was = false;
+            }
             Some(Word::Each) => {
                 if let Some((secs, most, side, each)) = before.take().filter(|b| b.3 <= EACH) {
                     (w.secs, w.most) = (secs, most);
                     add(&mut w, each_of(side, each), false, false, false);
+                } else if x.word == "a song" {
+                    w.songs = w.songs.or(Some(1));
+                    songs = true;
                 }
             }
             Some(Word::Between) => between = true,
@@ -633,54 +891,87 @@ pub fn read(line: &str, artists: &Artists) -> Wish {
                 }
             }
             Some(Word::Number(v)) => {
-                let to = b[..i - n].last().is_some_and(|b| b.word == "to" || b.word == "and") && num.is_some();
+                let to = matches!(prev(1), "to" | "and") && num.is_some();
+                let mut all = shown.clone();
                 match num.take() {
-                    Some((a, _)) if to && (between || a < v) => low = Some(a),
+                    Some((a, s)) if to && (between || a < v) => {
+                        all = format!("{s} {} {shown}", prev(1));
+                        low = Some(a);
+                    }
                     // "Two hundred".
-                    Some((a, s)) if v == 100.0 && digits.is_none() => {
+                    Some((a, s)) if v == 100.0 && !shown.starts_with('1') => {
                         num = Some((a * 100.0, format!("{s} {shown}")));
                         continue;
                     }
                     Some((_, s)) => w.unknown.push(s),
                     None => {}
                 }
-                num = Some((v, shown));
+                num = Some((v, all));
             }
             Some(x @ (Word::Hours | Word::Minutes)) => {
-                let v = match (num.take(), article) {
-                    (Some((v, _)), _) => Some(v),
-                    (None, true) => Some(1.0),
+                let v = match (num.take(), matches!(prev(1), "a" | "an" | "per" | "another")) {
+                    (Some((v, s)), _) => Some((v, s)),
+                    (None, true) => Some((1.0, prev(1).into())),
                     _ => None,
                 };
-                if let Some(v) = v.filter(|v| *v > 0.0) {
-                    let all = v * if x == Word::Hours { 3600.0 } else { 60.0 };
-                    w.over |= all > LONGEST as f64;
-                    let secs = all.min(LONGEST as f64) as u32;
-                    if songs && side.is_some() && secs <= EACH {
-                        add(&mut w, each_of(side, secs), no, false, false);
-                        (low, side, no, songs) = (None, None, false, false);
-                        continue;
+                let said = side.take();
+                let over = said.as_ref().map(|s| s.0);
+                match v.filter(|v| v.0 > 0.0) {
+                    // "Not 2 hours" doesn't say how long.
+                    Some((_, s)) if no && over.is_none() => w.unknown.push(format!("not {s} {shown}")),
+                    Some((v, s)) => {
+                        let of = if x == Word::Hours { 3600.0 } else { 60.0 };
+                        let all = low.filter(|a| *a < v).map_or(v, |a| (a + v) / 2.0) * of;
+                        w.over |= all > LONGEST as f64;
+                        let secs = all.min(LONGEST as f64) as u32;
+                        let each = t.get(i + 1).is_some_and(|x| x.is(Word::Songs)) && low.is_none() && over.is_none();
+                        if songs && over.is_some() && secs <= EACH {
+                            add(&mut w, each_of(over, secs), false, false, false);
+                            songs = false;
+                        } else if each && secs <= EACH {
+                            // "3 minute songs".
+                            add(&mut w, Is::Each(secs.saturating_sub(30), secs + 30), false, false, false);
+                        } else {
+                            if let Some((_, a)) = said.filter(|s| s.0) {
+                                w.taken.push((format!("{a} {s} {shown}"), long(secs)));
+                            } else if low.is_some() {
+                                w.taken.push((format!("{s} {shown}"), long(secs)));
+                            }
+                            before = Some((w.secs, w.most, over, secs));
+                            w.most = over == Some(false);
+                            // "1 hour 30 minutes" is one length.
+                            w.secs = Some(if x == Word::Minutes && unit == Some(Word::Hours) { w.secs.unwrap_or(0) + secs } else { secs }.min(LONGEST));
+                            unit = Some(x);
+                        }
                     }
-                    before = Some((w.secs, w.most, side, secs));
-                    w.most = side == Some(false);
-                    // "1 hour 30 minutes" is one length.
-                    w.secs = Some(if x == Word::Minutes && unit == Some(Word::Hours) { w.secs.unwrap_or(0) + secs } else { secs }.min(LONGEST));
-                    unit = Some(x);
-                } else {
-                    w.unknown.push(shown);
+                    None => w.unknown.push(shown),
                 }
-                (low, side, no) = (None, None, false);
+                (low, no) = (None, false);
             }
             Some(Word::Songs) => {
                 if let Some((v, s)) = num.take() {
-                    if v >= 1.0 { (w.songs, w.over) = (Some((v as usize).min(MOST)), w.over || v > MOST as f64) } else { w.unknown.push(s) }
+                    if no {
+                        w.unknown.push(format!("not {s} {shown}"));
+                    } else if v >= 1.0 {
+                        let v = low.filter(|a| *a < v).map_or(v, |a| (a + v) / 2.0);
+                        (w.songs, w.over) = (Some((v as usize).min(MOST)), w.over || v > MOST as f64);
+                        if let Some((_, a)) = &side {
+                            w.taken.push((format!("{a} {s} {shown}"), count(v as usize, "song")));
+                        } else if low.is_some() {
+                            w.taken.push((format!("{s} {shown}"), count(v as usize, "song")));
+                        }
+                    } else {
+                        w.unknown.push(s);
+                    }
                     (low, side, no) = (None, None, false);
+                } else if one && matches!(x.word.as_str(), "song" | "track" | "tune") {
+                    w.songs = w.songs.or(Some(1));
                 }
             }
             Some(Word::Beats) => {
                 if let Some((v, s)) = num.take() {
                     let v = v.min(999.0) as u32;
-                    let range = match (low.take(), side.take()) {
+                    let range = match (low.take(), side.take().map(|s| s.0)) {
                         _ if v < 20 => None,
                         (Some(a), _) => Some((a as u32, v)),
                         (_, Some(true)) => Some((v, u32::MAX)),
@@ -694,40 +985,29 @@ pub fn read(line: &str, artists: &Artists) -> Wish {
                     (was, no, or) = (no, false, false);
                 }
             }
-            Some(Word::By | Word::From | Word::Fill) => {
-                // Between two things, "and" ends what "not" began.
-                if b[i - 1].word == "and" && !no {
-                    was = false;
-                }
-            }
-            None => {
-                // It goes with the word nobody knows: "no drums, calm" and "no drums calm" are both calm.
-                let mut s = if no { format!("no {shown}") } else { shown };
-                let by = i >= 2 && t.all.get(b[i - 2].word.as_str()) == Some(&Word::By);
-                if by {
-                    // The whole of a name that isn't there.
-                    while let Some(x) = b.get(i).filter(|x| !x.word.is_empty() && x.by.is_none() && x.word.parse::<f64>().is_err() && !t.all.contains_key(x.word.as_str())) {
-                        s = format!("{s} {}", x.shown);
-                        i += 1;
-                    }
-                    s = format!("by {s}");
-                }
-                w.unknown.push(s);
-                (was, no, or, very) = (false, false, false, false);
+            // "An hour long."
+            Some(Word::Long) if matches!(unit, Some(Word::Hours | Word::Minutes)) => {}
+            Some(Word::By | Word::From | Word::Fill | Word::Too | Word::No | Word::Unsure) => {}
+            None | Some(Word::Long) => {
+                lost(&mut w, &mut num, &mut side, &mut no);
+                w.unknown.push(if x.not || (or && was) { format!("no {shown}") } else { shown });
+                (was, or, very) = (false, false, false);
             }
         }
-        if !matches!(what, Some(Word::Hours | Word::Minutes | Word::Number(_) | Word::Half | Word::Fill)) {
+        if !matches!(what, Some(Word::Hours | Word::Minutes | Word::Number(_) | Word::Half | Word::Fill | Word::Long)) {
             unit = None;
         }
-        songs = matches!(what, Some(Word::Songs)) || (songs && matches!(what, Some(Word::Over | Word::Under | Word::Number(_) | Word::Half | Word::Fill | Word::No)));
+        one = match what {
+            Some(Word::Fill) => matches!(x.word.as_str(), "a" | "an" | "another"),
+            Some(Word::Is(..) | Word::Very | Word::Too) => one,
+            _ => false,
+        };
+        let nothing = x.is(Word::No) && x.word == "nothing";
+        songs = nothing || matches!(what, Some(Word::Songs)) || (songs && matches!(what, Some(Word::Over | Word::Under | Word::Number(_) | Word::Half | Word::Fill | Word::No | Word::Each)));
     }
-    if let (Some((v, _)), Some(Word::Hours)) = (&num, unit) {
-        if *v < 60.0 {
-            w.secs = w.secs.map(|s| s + (*v * 60.0) as u32);
-            num = None;
-        }
-    }
-    lost(&mut w, &mut num);
+    // Wanted and not wanted at once.
+    let both: Vec<String> = w.yes.iter().flatten().filter(|y| w.no.contains(&y.0)).map(|y| y.0.told(false).split(" (").next().unwrap_or_default().into()).collect();
+    both.into_iter().for_each(|b| if !w.unclear.contains(&b) { w.unclear.push(b) });
     let mut seen = HashSet::new();
     w.unknown.retain(|u| seen.insert(u.to_lowercase()));
     w.secs = w.secs.map(|s| s.min(LONGEST));
@@ -787,6 +1067,10 @@ impl Wish {
     }
 }
 
+fn clock(secs: u32) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
 fn count(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
@@ -820,10 +1104,17 @@ pub fn answer(line: &str, songs: &[Track], of: impl Fn(&Track) -> Option<Mood>, 
     let w = read(line, &Artists::of(songs.iter().copied()));
     let mut a = Answer { line: line.trim().into(), ..Answer::default() };
     let mut note = |s: String, bad: bool| a.notes.push((s, bad));
+    if !w.unclear.is_empty() {
+        note(format!("It isn't clear how {} is meant. Say it another way, for example \"calm, not sad, no singing\".", w.unclear.iter().map(|u| format!("\"{u}\"")).collect::<Vec<_>>().join(" and ")), true);
+        return a;
+    }
     if w.empty() {
-        note("Nothing of this was understood.".into(), true);
+        note(if w.unknown.is_empty() { "Nothing of this was understood.".into() } else { format!("Nothing of this was understood: {}.", w.unknown.iter().take(12).map(|u| format!("\"{u}\"")).collect::<Vec<_>>().join(", ")) }, true);
     } else {
         note(format!("Understood: {}.", w.told()), false);
+    }
+    for (was, is) in &w.taken {
+        note(format!("\"{was}\" is taken as {is}."), false);
     }
     for (was, is) in &w.read_as {
         note(format!("This is a guess: \"{was}\" means {is}."), false);
@@ -953,9 +1244,16 @@ mod tests {
         Artists::of(t.iter())
     }
 
+    fn unclear(w: &Wish) -> bool {
+        !w.unclear.is_empty()
+    }
+
     /// What was understood, in short.
     fn told(line: &str) -> String {
         let w = read(line, &artists());
+        if unclear(&w) {
+            return "??".into();
+        }
         let name = |is: &Is| match is {
             Is::By(n, _) => format!("by {n}"),
             Is::Tempo(a, b) => format!("{a}-{}", if *b == u32::MAX { "up".into() } else { b.to_string() }),
@@ -1014,9 +1312,9 @@ mod tests {
     fn not_turns_things_around() {
         all(&[
             ("not sad", "no sad"), ("no singing", "no sung"), ("without singing", "no sung"), ("not instrumental", "sung"), ("don't want singing", "no sung"), ("don’t play anything loud", "no lively"),
-            ("not sad or slow", "no sad, no slow"), ("neither sad nor slow", "no sad, no slow"), ("not sad, slow", "no sad, slow"), ("not sad and slow", "no sad, slow"), ("not too fast", "no fast"), ("not very loud", "no lively"), ("not sad but calm", "calm, no sad"),
+            ("not sad or slow", "no sad, no slow"), ("neither sad nor slow", "no sad, no slow"), ("not sad, slow", "no sad, slow"), ("not sad and slow", "??"), ("not too fast", "no fast"), ("not very loud", "no lively"), ("not sad but calm", "calm, no sad"),
             ("no singing calm", "calm, no sung"), ("calm not sad no singing", "calm, no sad, no sung"), ("happy without nirvana", "happy, no by nirvana"), ("not by daft punk", "no by daftpunk"), ("not from youtube", "no on YouTube"), ("less singing", "no sung"), ("little singing", "no sung"), ("not much singing", "no sung"), ("a little slow", "slow"),
-            ("no drums, calm", "calm, ?no drums"), ("no drums calm", "calm, ?no drums"), ("no doubt", "by nodoubt"),
+            ("no drums, calm", "calm, ?no drums"), ("no drums calm", "??"), ("no doubt", "by nodoubt"),
         ]);
     }
 
@@ -1031,7 +1329,7 @@ mod tests {
 
     #[test]
     fn typing_errors_are_read_and_said() {
-        all(&[("clam down music", "calm"), ("camlm", "calm"), ("clalm 2 huors", "calm, 120 min"), ("instumental", "no sung"), ("enregtic", "lively"), ("energtic", "lively"), ("without signing", "no sung"), ("relaxng", "calm"), ("spotfy", "on Spotify"), ("melancoly", "sad"), ("20 sonsg", "20 songs")]);
+        all(&[("clam down music", "calm, ?down"), ("camlm", "calm"), ("clalm 2 huors", "calm, 120 min"), ("instumental", "no sung"), ("enregtic", "lively"), ("energtic", "lively"), ("without signing", "no sung"), ("relaxng", "calm"), ("spotfy", "on Spotify"), ("melancoly", "sad"), ("20 sonsg", "20 songs")]);
         let w = read("instumental by nirvanna", &artists());
         assert_eq!(w.read_as, [("instumental".to_string(), "instrumental".to_string()), ("nirvanna".into(), "nirvana".into())]);
         // Other words are not bent into ones it knows.
@@ -1040,7 +1338,7 @@ mod tests {
 
     #[test]
     fn nonsense_is_said_to_be_nonsense() {
-        all(&[("purple monkey dishwasher", "?purple, ?monkey, ?dishwasher"), ("asdf qwer", "?asdf, ?qwer"), ("calm purple 2 hours", "calm, 120 min, ?purple"), ("🎵🎵", "?🎵🎵"), ("no no no not", ""), ("or or and", ""), ("hours", "?hours"), ("half", "?half")]);
+        all(&[("purple monkey dishwasher", "?purple, ?monkey, ?dishwasher"), ("asdf qwer", "?asdf, ?qwer"), ("calm purple 2 hours", "calm, 120 min, ?purple"), ("🎵🎵", "?🎵🎵"), ("no no no not", "?no, ?not"), ("or or and", ""), ("hours", "?hours"), ("half", "?half")]);
         // Anything typed gives some answer.
         let mut n = 5u64;
         let bits = ["calm", "no", "not", "2", "1.5", "hours", "h", "songs", ",", ".", "or", "and", "by", "nirvana", "half", "a", "bpm", "to", "between", "over", "the", "xyz", "é", "100", "-", "夜", "\u{1}", "little", "singing", "from"];
@@ -1168,6 +1466,50 @@ mod tests {
         let a = got("songs under 4 minutes, 1 hour", &mine, mood, 1);
         assert!(a.tracks.iter().all(|t| t.secs > 0 && t.secs <= 240) && a.tracks.len() > 10, "{:?}", a.notes);
         all(&[("10 songs, 3 minutes each", "each 0-180, 10 songs"), ("long songs", "each 360-up"), ("songs over 6 minutes", "each 360-up"), ("songs under 2 hours", "120 min")]);
+    }
+
+    /// Every word for a mood with every word that negates, in many sentences: it is the right sense or it is asked about, never the opposite.
+    #[test]
+    fn no_mood_is_ever_read_as_its_opposite() {
+        let of = |f: fn(&Word) -> bool| KNOWN.iter().filter(|k| f(&k.1)).flat_map(|k| k.0.split('|').map(|w| (w, k.1))).collect::<Vec<_>>();
+        let moods: Vec<(&str, Is, bool)> = of(|w| matches!(w, Word::Is(..))).into_iter().filter_map(|(w, x)| if let Word::Is(k, turned) = x { Some((w, k.is(), turned)) } else { None }).collect();
+        let no = of(|w| *w == Word::No);
+        assert!(moods.len() > 120 && no.len() > 30);
+        // @ is the negating word, # the mood.
+        let against = ["@ #", "@ # songs", "I want @ # music", "@ #, 2 hours", "2 hours @ #", "@ something #", "@ any # songs please", "@ so #", "@ very # songs", "# songs @", "#, @ thanks", "# songs I @", "@ purple # songs", "@, #", "@ no #", "@ dark, # or purple songs", "@ # or nirvana", "@ nirvana, muse or #", "@ nirvana and # songs", "@ nirvana or #", "@ really, really # ones", "@ 2 hours of #"];
+        let pairs = ["@ %, # or % songs", "@ % or #", "@ % and # songs", "@ % # songs", "@ %, # songs", "@ %, % and # songs"];
+        let for_it = ["#", "# songs", "very #", "2 hours of #", "I love # songs", "please play something #", "@ purple, #", "@ nirvana, 2 hours, #", "#, 20 songs, @ nirvana", "why not #"];
+        let (mut wrong, mut asked, mut all) = (Vec::new(), 0, 0);
+        // All of them take minutes, so each word meets each other word in a quarter of the forms. MOOD_ALL looks at all.
+        let every = std::env::var_os("MOOD_ALL").is_some();
+        let some = |n: usize| move |f: &(usize, &&str)| every || (f.0 + n) % 4 == 0;
+        let mut look = |line: String, is: &Is, want_no: bool| {
+            let w = read(&line, &artists());
+            all += 1;
+            if unclear(&w) {
+                asked += 1;
+            } else if if want_no { w.yes.iter().flatten().any(|y| y.0 == *is) } else { w.no.contains(is) } {
+                wrong.push(format!("{line} => {}", told(&line)));
+            }
+        };
+        for (i, (m, is, turned)) in moods.iter().enumerate() {
+            // "Can't sleep" is a word of its own.
+            for (j, (n, _)) in no.iter().enumerate().filter(|(_, n)| !table().all.contains_key(format!("{} {m}", n.0).as_str())) {
+                against.iter().enumerate().filter(some(i + j)).for_each(|(_, f)| look(f.replace('@', n).replace('#', m), is, !turned));
+                for_it.iter().enumerate().filter(some(i + j)).for_each(|(_, f)| look(f.replace('@', n).replace('#', m), is, *turned));
+                for o in ["sad", "fast"].iter().filter(|o| moods.iter().any(|x| x.0 == **o && x.1 != *is)) {
+                    pairs.iter().enumerate().filter(some(i + j)).for_each(|(_, f)| look(f.replace('@', n).replace('%', o).replace('#', m), is, !turned));
+                }
+            }
+            for f in ["less than #", "more than #", "not just #", "not only # songs", "under #", "too #"] {
+                look(f.replace('#', m), is, !turned);
+                look(f.replace('#', m), is, *turned);
+            }
+        }
+        println!("{all} lines, {asked} asked about, {} the wrong way", wrong.len());
+        // Not by asking about everything.
+        assert!(asked * 10 < all * 6, "{asked} of {all}");
+        assert!(wrong.is_empty(), "{} of {all}, such as\n{}", wrong.len(), wrong.iter().step_by((wrong.len() / 60).max(1)).cloned().collect::<Vec<_>>().join("\n"));
     }
 
     const PHRASES: &str = include_str!("phrases.txt");

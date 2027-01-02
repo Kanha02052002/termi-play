@@ -5,13 +5,14 @@ use crate::model::{Service, Track};
 use crate::{energy, store, win};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 mod beat;
 mod ear;
 pub mod words;
+pub mod mark;
 use ear::Ear;
 
 const FILE: &str = "moods.json";
@@ -83,6 +84,12 @@ fn key(t: &Track) -> u64 {
     t.service.name().bytes().chain([0]).chain(t.id.bytes()).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
+/// Whether the file of the song that plays next may be read before it plays. This is the only place that says so: `listen` is the switch "Listen ahead", `mixing` that of mixing on the beat.
+/// Who switched "Listen ahead" off wants nothing read ahead. Mains and the drive are asked when it is read.
+pub fn may_read_next(listen: Option<bool>, mixing: bool) -> bool {
+    listen.unwrap_or(mixing)
+}
+
 // ---- what is kept ----
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -136,7 +143,36 @@ struct Book {
 #[derive(Default, Serialize, Deserialize)]
 struct Written {
     #[serde(default)]
-    songs: Vec<(String, [u32; 17])>,
+    songs: Vec<(String, Row)>,
+}
+
+/// Another version may write fewer numbers, or more, and other things behind them: those missing are 0, those behind are left out.
+#[derive(Serialize)]
+#[serde(transparent)]
+struct Row([u32; 17]);
+
+impl<'de> Deserialize<'de> for Row {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Row, D::Error> {
+        struct Numbers;
+        impl<'de> serde::de::Visitor<'de> for Numbers {
+            type Value = Row;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list of numbers")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut s: A) -> Result<Row, A::Error> {
+                let mut row = [0; 17];
+                for v in &mut row {
+                    match s.next_element()? {
+                        Some(n) => *v = n,
+                        None => return Ok(Row(row)),
+                    }
+                }
+                while s.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(Row(row))
+            }
+        }
+        d.deserialize_seq(Numbers)
+    }
 }
 
 impl From<Book> for Written {
@@ -149,10 +185,10 @@ impl From<Book> for Written {
         let sure = |x: f32| (x.clamp(0.0, 1.0) * 100.0) as u32;
         Written { songs: v.into_iter().map(|(k, s)| {
             let (m, a, b) = (s.mood, s.first, s.last);
-            (format!("{k:016x}"), [
+            (format!("{k:016x}"), Row([
                 fine(m.bpm, 1e5), fine(m.beat_at, 1e4), part(m.energy), part(m.voice), sure(m.sure), part(m.clear), s.heard, s.start as u32 + 2 * s.whole as u32, s.words,
                 fine(a.bpm, 1e3), fine(a.beat_at, 1e4), sure(a.sure), fine(b.bpm, 1e3), fine(b.beat_at, 1e4), sure(b.sure), s.other as u32, (s.other >> 32) as u32,
-            ])
+            ]))
         }).collect() }
     }
 }
@@ -162,7 +198,7 @@ impl From<Written> for Book {
         let mut b = Book::default();
         let part = |x: u32| x.min(100) as f32 / 100.0;
         let over = w.songs.len().saturating_sub(SONGS);
-        for (k, v) in w.songs.into_iter().skip(over) {
+        for (k, Row(v)) in w.songs.into_iter().skip(over) {
             let Ok(k) = u64::from_str_radix(&k, 16) else { continue };
             let mood = Mood { bpm: (v[0] as f64 / 1e5).min(400.0), beat_at: v[1] as f64 / 1e4, energy: part(v[2]), voice: part(v[3]), sure: part(v[4]), clear: part(v[5]) };
             let place = |i: usize| Place { bpm: (v[i] as f64 / 1e3).min(400.0), beat_at: v[i + 1] as f64 / 1e4, sure: part(v[i + 2]) };
@@ -337,6 +373,8 @@ pub struct Progress {
     all: AtomicUsize,
     left: AtomicUsize,
     missed: AtomicUsize,
+    /// The song that plays next may be read.
+    next: AtomicBool,
 }
 
 impl Progress {
@@ -355,6 +393,20 @@ impl Progress {
         let s = [State::Off, State::Busy, State::Battery, State::Other, State::Full, State::Done][self.state.load(Relaxed).min(5) as usize];
         let (all, missed) = (self.all.load(Relaxed), self.missed.load(Relaxed));
         (s, all.saturating_sub(self.left.load(Relaxed) + missed), all, missed)
+    }
+}
+
+/// The song that plays next, to be read before it does.
+pub struct Next {
+    pub item: Item,
+    may: Arc<Progress>,
+    mains: fn() -> bool,
+}
+
+impl Next {
+    /// Whether it may be read at this moment: nobody switched that off meanwhile, the PC isn't on its battery, and the file is really here. Asks the disk.
+    pub fn now(&self) -> bool {
+        self.may.next.load(Relaxed) && (self.mains)() && win::fixed(&self.item.file)
     }
 }
 
@@ -539,6 +591,20 @@ impl Moods {
         let first = if items.is_empty() { State::Done } else { State::Busy };
         p.set(first);
         Todo { items, room: AHEAD.saturating_sub(i.book.songs.len()), progress: p.clone(), first, turn: None, mains: win::mains }
+    }
+
+    /// What the switches say about the song that plays next. To be told at the start and when one of them changes.
+    pub fn read_next(&self, listen: Option<bool>, mixing: bool) {
+        self.1.next.store(may_read_next(listen, mixing), Relaxed);
+    }
+
+    pub fn next_too(&self) -> bool {
+        self.1.next.load(Relaxed)
+    }
+
+    /// The song that plays next, for the reader. None when it isn't to be read.
+    pub fn next(&self, t: &Track, file: &Path) -> Option<Next> {
+        self.1.next.load(Relaxed).then(|| Next { item: self.item(t, file.into()), may: self.1.clone(), mains: win::mains })
     }
 
     /// Nothing more is read.
