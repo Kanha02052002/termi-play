@@ -80,6 +80,8 @@ pub struct Settings {
     pub beat: bool,
     /// Quiet and loud songs sound equally loud.
     pub even: bool,
+    /// When the songs of offline playlists are saved.
+    pub offline: crate::keep::Rules,
 }
 
 /// How the YouTube page is used.
@@ -103,7 +105,7 @@ impl Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), karaoke: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), focus: Default::default(), ambient: String::new(), hearing: Default::default(), tube: Tube::default(), room_name: String::new(), room_late: 0, closed_apple: false, listen: None, beat: true, even: true }
+        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), karaoke: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), focus: Default::default(), ambient: String::new(), hearing: Default::default(), tube: Tube::default(), room_name: String::new(), room_late: 0, closed_apple: false, listen: None, beat: true, even: true, offline: Default::default() }
     }
 }
 
@@ -124,6 +126,9 @@ impl Settings {
         }
         if self.even == kept.even {
             self.even = file.even;
+        }
+        if self.offline == kept.offline {
+            self.offline = file.offline;
         }
         let was = self.hearing.clone();
         if self.hearing == kept.hearing {
@@ -164,6 +169,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// Every song in it, without those of the work.
+    pub fn tracks(&self) -> impl Iterator<Item = &Track> {
+        self.added.iter().map(|e| &e.track).chain(self.context.iter().flat_map(|c| &c.list.tracks)).chain(&self.now).chain(self.left.iter().map(|l| &l.1))
+    }
+
     /// Nothing has changed since `o`, so it needn't be written again. Lists are only looked at by where they lie: a changed one is another one.
     pub fn same(&self, o: &Session) -> bool {
         let list = |a: &Context, b: &Context| Arc::ptr_eq(&a.list, &b.list) && Arc::ptr_eq(&a.order, &b.order) && a.pos == b.pos;
@@ -237,6 +247,12 @@ pub fn current<T: DeserializeOwned>(name: &str) -> Result<Option<T>, String> {
     }
 }
 
+/// What is in this file, which is left as it is. None when it isn't there, and an error when nobody can say.
+pub fn look<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, ()> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    bytes(path).map_err(drop)?.map(|b| read(name, &b).ok_or(())).transpose()
+}
+
 /// A virus scanner or a backup may hold a file for a moment.
 fn bytes(p: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let mut left = 4;
@@ -259,7 +275,12 @@ fn load_from<T: DeserializeOwned + Default>(path: &Path) -> T {
 /// Keep a file that can't be read, so nothing is lost for good.
 fn aside(path: &Path) -> bool {
     let to = (1..100).map(|n| path.with_extension(if n == 1 { "damaged".into() } else { format!("damaged{n}") })).find(|p| !p.exists());
-    to.is_some_and(|to| std::fs::rename(path, to).is_ok())
+    to.is_some_and(|to| {
+        let done = std::fs::rename(path, &to).is_ok();
+        // When it was found, not when it was written: who looks at it later wants to know what was saved since.
+        let _ = std::fs::OpenOptions::new().write(true).open(&to).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        done
+    })
 }
 
 fn parse<T: DeserializeOwned + Default>(path: &Path, b: &[u8]) -> T {

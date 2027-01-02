@@ -12,6 +12,7 @@ mod focus;
 mod history;
 mod hearing;
 mod karaoke;
+mod keep;
 mod limiter;
 mod link;
 mod local;
@@ -24,6 +25,7 @@ mod net;
 mod playlist;
 mod practice;
 mod queue;
+mod recycle;
 mod remote;
 mod repair;
 mod save;
@@ -228,6 +230,7 @@ fn run() -> Result<(), String> {
     app.artists = ui::app::follow::Artists::new(store::load(follow::FILE));
     app.artists.zone = win::zone();
     app.linked = [Service::Spotify, Service::YouTube].map(link::linked);
+    app.offline_start(keep::load());
     (app.apple.can, app.apple.kept) = (apple::ready(), apple::has_login());
     app.restore(store::load::<Session>("session.json"));
     let mut rounds = focus::Keeper::new(store::data_dir());
@@ -309,6 +312,9 @@ fn run() -> Result<(), String> {
     follow::keep(main.app.follow_close());
     main.engine.out.energy().save();
     main.engine.out.even().save();
+    if let Some(o) = main.app.offline_last() {
+        keep::work(o, std::path::Path::new(""));
+    }
     mood::all().save();
     Ok(())
 }
@@ -1115,7 +1121,23 @@ impl Main {
                 };
                 let _ = tx.send(Msg::App(Event::Similar(t, r)));
             }),
-            Cmd::Download(n, t, list) => self.download(n, t, list),
+            Cmd::Download(n, t, list) => self.download(n, t, list, self.app.set.saving.clone()),
+            // A file with the same name may be another song, so it is never taken for this one or replaced.
+            Cmd::Offline(keep::Order::Save(n, t, list)) => self.download(n, t, list, save::Saving { exists: save::Exists::Both, behind: true, ..self.app.set.saving.clone() }),
+            Cmd::Offline(keep::Order::Here(id, file)) => {
+                if self.app.set.saving.play_saved {
+                    self.engine.files.insert(id.to_string(), file.to_path_buf());
+                }
+            }
+            Cmd::Offline(keep::Order::Slow(on)) => save::SLOW.store(on, Relaxed),
+            Cmd::Offline(o) => {
+                let folder = save::folder(&self.app.set.saving);
+                self.aside(move |tx| {
+                    if let Some(n) = keep::work(o, &folder) {
+                        let _ = tx.send(Msg::App(Event::Offline(Box::new(n))));
+                    }
+                });
+            }
             Cmd::StopDownload(n) => {
                 self.stopped.lock().unwrap().insert(n);
                 if let Some(s) = &self.saver {
@@ -1228,14 +1250,18 @@ impl Main {
         self.engine.files = self.app.downloads.iter().filter(|d| on && d.1.is_file()).map(|(t, p)| (t.id.to_string(), p.clone())).collect();
     }
 
-    fn download(&mut self, n: u64, t: Track, list: String) {
+    fn download(&mut self, n: u64, t: Track, list: String, how: save::Saving) {
         let tx = Mutex::new(self.tx.clone());
         let saver = self.saver.get_or_insert_with(|| {
             Arc::new(save::Saver::new(move |n, s| {
-                let _ = tx.lock().unwrap().send(Msg::App(Event::Download(n, s)));
+                let tx = tx.lock().unwrap();
+                if let save::State::Done(p) = &s {
+                    // What the file is like is noted before anything else can change it.
+                    let _ = tx.send(Msg::App(Event::Offline(Box::new(keep::News::Saved(n, keep::Saved::of(p))))));
+                }
+                let _ = tx.send(Msg::App(Event::Download(n, s)));
             }))
         }).clone();
-        let how = self.app.set.saving.clone();
         if !how.lyrics {
             return saver.add(n, t, list, how, None);
         }
@@ -1245,13 +1271,7 @@ impl Main {
             let (tx, rx) = channel::<(u64, Track, String, save::Saving)>();
             std::thread::spawn(move || {
                 for (n, t, list, how) in rx {
-                    if stopped.lock().unwrap().contains(&n) {
-                        continue;
-                    }
-                    let words = lyrics::find(&t.title, &t.artist, t.secs).ok().and_then(|l| lyrics::lrc(&l));
-                    if !stopped.lock().unwrap().contains(&n) {
-                        saver.add(n, t, list, how, words);
-                    }
+                    saver.add_with(n, t, list, how, || stopped.lock().unwrap().contains(&n), |t| lyrics::find(&t.title, &t.artist, t.secs).ok().and_then(|l| lyrics::lrc(&l)));
                 }
             });
             tx

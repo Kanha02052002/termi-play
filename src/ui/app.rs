@@ -16,6 +16,7 @@ mod describe;
 mod mix;
 mod even;
 pub mod follow;
+pub mod offline;
 use crate::explore;
 use crate::history::{self, History};
 use crate::link;
@@ -77,6 +78,8 @@ pub enum Act {
     Page(Page),
     /// A line of the lyrics.
     Line(usize),
+    /// The switch over the songs of a list.
+    Offline,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -200,6 +203,7 @@ pub enum Cmd {
     Even,
     /// Followed artists: their file, and questions about them.
     Follow(crate::follow::Order),
+    Offline(crate::keep::Order),
 }
 
 #[derive(Clone, Debug)]
@@ -263,6 +267,7 @@ pub enum Event {
     /// It has.
     Mixed(Track),
     Follow(crate::follow::News),
+    Offline(Box<crate::keep::News>),
 }
 
 /// The pages of the middle pane.
@@ -320,6 +325,8 @@ pub enum SetRow {
     Listen,
     Beat,
     Even,
+    Battery,
+    Metered,
 }
 
 /// A song held by the mouse.
@@ -377,6 +384,9 @@ pub enum Mode {
     Artists,
     /// Which artist is meant.
     Which,
+    /// Keep a list offline.
+    Offline,
+    OfflineTitles,
 }
 
 /// What the line at the top asks for when it isn't a search.
@@ -530,6 +540,7 @@ pub enum Job {
     Tube(tube::TubeJob),
     Described(Wanted),
     Follow(follow::FollowJob),
+    Offline(offline::OfflineJob),
 }
 
 /// What to do with a description.
@@ -880,6 +891,7 @@ pub struct App {
     rounds: focus::Rounds,
     mixing: mix::Mixing,
     pub artists: follow::Artists,
+    offline: offline::Offline,
 }
 
 fn count(n: usize, one: &str) -> String {
@@ -1047,6 +1059,7 @@ impl App {
             rounds: Default::default(),
             mixing: Default::default(),
             artists: Default::default(),
+            offline: Default::default(),
             set,
             library,
             apple: Default::default(),
@@ -1270,6 +1283,8 @@ impl App {
                 Mode::Focus => self.focus_rows(),
                 Mode::Artists => self.follow_rows(),
                 Mode::Which => self.which_rows(),
+                Mode::Offline => self.offline_rows(),
+                Mode::OfflineTitles => self.offline_titles(),
             }),
         }
     }
@@ -1706,6 +1721,7 @@ impl App {
             Row::Blank,
             Row::Head("DOWNLOAD".into(), String::new()),
             Row::Do(Job::SaveList, "Save every song to this PC".into(), None),
+            self.offline_row(),
             Row::Blank,
             Row::Head("EXPORT TO A FILE".into(), String::new()),
             Row::Do(Job::Export(Format::Json), "TermiPlay file (.json), keeps everything".into(), None),
@@ -2185,6 +2201,7 @@ impl App {
             Some(Step::Unfollowed(a)) => self.follow_back(a),
             Some(Step::Brought(made, added)) => {
                 made.iter().for_each(|id| drop(self.own.remove(*id)));
+                made.iter().for_each(|id| self.offline_removed(*id));
                 added.iter().for_each(|(id, songs)| self.own.take_out(*id, songs));
                 self.own_changed();
                 self.say("What you brought in is out again.");
@@ -2486,6 +2503,10 @@ impl App {
         self.start_all = None;
         let (id, name) = (self.shelves[i].id.clone(), self.shelves[i].name.clone());
         let kept = self.kept_list(&id);
+        if kept.is_some() && self.offline_from_web(&id.key()) {
+            // What is known is shown at once, and what is new follows.
+            self.cmds.push(Cmd::Load(id.clone()));
+        }
         let playing = self.queue.context.as_ref().map(|c| c.list.clone()).filter(|l| l.from == id.key() && !l.tracks.is_empty() && id != ListId::Saved);
         self.loading = None;
         if let Some(tracks) = kept {
@@ -2512,12 +2533,13 @@ impl App {
             ListId::Own(o) => self.own.get(*o).map(|p| p.tracks.clone()).unwrap_or_default(),
             ListId::Downloads => self.downloads.iter().map(|d| d.0.clone()).collect(),
             ListId::Local => self.music.iter().map(track_of).collect(),
-            _ => return None,
+            _ => return self.offline_stored(&id.key()),
         })
     }
 
     /// A list on this PC changed while it may be open.
     fn refresh(&mut self, id: ListId) {
+        self.offline_changed();
         if self.shelves[self.open].id == id {
             if let Some(tracks) = self.kept_list(&id) {
                 let list = self.shared(List { from: id.key(), name: self.list.name.clone(), tracks });
@@ -2546,7 +2568,7 @@ impl App {
                 all.extend(self.shelves.drain(..).filter(|f| f.service == Some(one) && !f.guest).collect::<Vec<_>>());
             }
             // Playlists added by link stay, whoever is signed in.
-            for (id, name) in &self.library.playlists {
+            for (id, name) in self.library.playlists.iter().chain(&self.offline_shelves()) {
                 let id = apple::kept_id(id);
                 if apple::service_of(&id) == one && !all.iter().any(|f| f.id == id) {
                     all.push(Shelf { id, name: name.clone(), service: Some(one), guest: false });
@@ -2756,6 +2778,7 @@ impl App {
     }
 
     fn show_own_now(&mut self) {
+        self.offline_changed();
         let open = self.shelves.get(self.open).map(|f| f.id.clone());
         self.shelves.retain(|f| !matches!(f.id, ListId::Own(_)));
         let own: Vec<Shelf> = self.own.all.iter().map(|p| Shelf { id: ListId::Own(p.id), name: p.name.clone(), service: None, guest: false }).collect();
@@ -2905,6 +2928,7 @@ impl App {
             }
             Job::DeleteList => {
                 if let Some((at, p)) = self.own_open().map(|p| p.id).and_then(|id| self.own.remove(id)) {
+                    self.offline_removed(p.id);
                     self.close_all();
                     self.say(format!("Deleted {}. Press u to undo.", cut(&p.name, 40)));
                     self.undo.push(Step::List(at, p));
@@ -3470,6 +3494,7 @@ impl App {
                     self.say(format!("{} is out of the history.", cut(&t.title, 40)));
                 }
                 Some((t, From::List(_))) if self.mode == Mode::List && self.shelves[self.open].id == ListId::Downloads => {
+                    self.offline_off(&t);
                     self.downloads.retain(|d| d.0 != t);
                     self.refresh(ListId::Downloads);
                     self.cmds.push(Cmd::SaveDownloads);
@@ -3581,6 +3606,7 @@ impl App {
             Act::Focus(p) => self.go(p),
             Act::Page(p) => self.show_page(p),
             Act::Line(i) => self.go_to_line(i),
+            Act::Offline => self.offline_job(offline::OfflineJob::Page),
             Act::Cancel => self.cancel(),
             Act::Seek => {
                 if let Some(s) = self.now().map(|t| t.secs as f64) {
@@ -3836,6 +3862,7 @@ impl App {
                 }
             }
             Event::Loaded(id, r) => {
+                self.offline_loaded(&id, &r);
                 let (mine, others) = std::mem::take(&mut self.copying).into_iter().partition(|c| c.id == id);
                 self.copying = others;
                 for c in Vec::from(mine) {
@@ -4135,6 +4162,7 @@ impl App {
         }
         self.focus_tick();
         self.follow_tick();
+        self.offline_step();
         if let Some(a) = self.asked {
             let (text, link) = (self.text.trim().to_string(), self.is_link());
             let ask = !text.is_empty() && (!link || self.link_song().is_some());

@@ -240,23 +240,47 @@ pub fn playlist(id: &str, cookies: Option<&Cookies>) -> Result<List, String> {
         let tracks = panel(body)?;
         return if tracks.is_empty() { Err("YouTube couldn't make this mix.".into()) } else { Ok(List { from: String::new(), name: "YouTube mix".into(), tracks }) };
     }
-    let mut v = ask("browse", json!({"browseId": format!("VL{id}")}), cookies)?;
+    let v = ask("browse", json!({"browseId": format!("VL{id}")}), cookies)?;
+    let (name, tracks, cut) = whole(v, |t| ask("browse", json!({"continuation": t}), cookies))?;
+    Ok(List { from: if !cut { "" } else if tracks.len() >= MAX_LIST { LONG } else { CUT }.into(), name, tracks })
+}
+
+/// Stands in `from` of a playlist that may have more songs than came.
+pub const CUT: &str = "cut short";
+/// The same for one that has more songs than are ever read.
+pub const LONG: &str = "too long";
+
+/// How many songs the head of a playlist speaks of, such as "120 songs".
+fn told(v: &Value) -> Option<usize> {
+    ["musicResponsiveHeaderRenderer", "musicDetailHeaderRenderer"].iter().flat_map(|k| all(v, k)).find_map(|h| {
+        let says = text(&h["secondSubtitle"]);
+        says.split(" \u{2022} ").find_map(|p| p.strip_suffix(" songs").or(p.strip_suffix(" song")).or(p.strip_suffix(" tracks")).or(p.strip_suffix(" track"))?.replace(',', "").parse().ok())
+    })
+}
+
+/// The name and the songs of a playlist, page after page, and whether some may be missing. `more` gets the page behind a token.
+fn whole(mut v: Value, mut more: impl FnMut(&str) -> Result<Value, String>) -> Result<(String, Vec<Track>, bool), String> {
     let name = ["musicResponsiveHeaderRenderer", "musicDetailHeaderRenderer"].iter().find_map(|k| all(&v, k).first().map(|h| text(&h["title"]))).filter(|n| !n.is_empty()).unwrap_or_else(|| "YouTube playlist".into());
+    let (all_of_it, mut cut) = (told(&v), false);
     let mut tracks = songs(&v);
     while let Some(t) = next_page(&v).filter(|_| tracks.len() < MAX_LIST) {
-        v = ask("browse", json!({"continuation": t}), cookies)?;
-        let more = songs(&v);
-        if more.is_empty() {
+        v = more(&t)?;
+        let new = songs(&v);
+        if new.is_empty() {
+            // After the last song this is usual. Otherwise a page is missing.
+            cut = all_of_it.is_none();
             break;
         }
-        tracks.extend(more);
+        tracks.extend(new);
     }
     if tracks.is_empty() {
         return Err("This playlist is empty, private or doesn't exist.".into());
     }
+    // YouTube also counts songs that can't be played, so this alone doesn't say that a page is missing.
+    cut |= all_of_it.is_some_and(|n| tracks.len() < n) || tracks.len() > MAX_LIST || tracks.len() == MAX_LIST && all_of_it.is_none() && next_page(&v).is_some();
     tracks.truncate(MAX_LIST);
     tracks.shrink_to_fit();
-    Ok(List { from: String::new(), name, tracks })
+    Ok((name, tracks, cut))
 }
 
 /// The account's playlists: (id, name). Liked music comes first.
@@ -776,6 +800,25 @@ mod tests {
             assert_eq!(no_page(status), Ok(false), "{status}");
         }
         assert!(no_page(429).is_err() && no_page(503).is_err());
+    }
+
+    #[test]
+    fn a_playlist_that_was_cut_short_is_not_taken_for_whole() {
+        let song = |id: &str| json!({"musicResponsiveListItemRenderer": {"playlistItemData": {"videoId": id}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "T"}]}}}, {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "A"}]}}}]}});
+        let page = |says: &str| json!({"musicResponsiveHeaderRenderer": {"title": {"runs": [{"text": "L"}]}, "secondSubtitle": {"runs": [{"text": says}, {"text": " \u{2022} "}, {"text": "1 hour"}]}}, "all": [song("aaaaaaaaaaa"), song("bbbbbbbbbbb")], "continuationCommand": {"token": "x"}});
+        let end = |first, next: Value| whole(first, |_| Ok(next.clone())).map(|(_, t, cut)| (t.len(), cut));
+        assert_eq!(end(page("3 songs"), json!({})), Ok((2, true)), "an empty page where a song was to come");
+        assert_eq!(end(page(""), json!({})), Ok((2, true)));
+        assert_eq!(end(page("2 songs"), json!({})), Ok((2, false)), "what comes after the last song may be empty");
+        assert_eq!(end(page("3 songs"), json!({"all": [song("ccccccccccc")]})), Ok((3, false)));
+        let last = |says| {
+            let mut p = page(says);
+            p.as_object_mut().unwrap().remove("continuationCommand");
+            whole(p, |_| panic!("there is no other page")).map(|(_, t, cut)| (t.len(), cut))
+        };
+        assert_eq!(last("300 songs"), Ok((2, true)), "fewer than YouTube names");
+        assert_eq!((last("2 songs"), last("")), (Ok((2, false)), Ok((2, false))));
+        assert!(whole(page("3 songs"), |_| Err("No connection.".into())).is_err());
     }
 
     #[test]

@@ -42,12 +42,19 @@ pub fn far(file: &Path) -> bool {
     there(file) || std::fs::canonicalize(file).is_ok_and(|p| there(&p))
 }
 
+/// Whether only the name of a file is here and its bytes are with OneDrive or the like.
+pub fn online_only(file: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    std::fs::metadata(file).is_ok_and(|m| m.file_attributes() & ONLINE_ONLY != 0)
+}
+
+const ONLINE_ONLY: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
+
 /// Whether a file is really here, on a drive that is built in: not on a stick, and not only online. May ask the disk.
 pub fn fixed(file: &Path) -> bool {
     use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
     const FIXED: u32 = 3;
-    const ONLINE_ONLY: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
     if far(file) {
         return false;
     }

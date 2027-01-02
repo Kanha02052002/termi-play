@@ -4,7 +4,7 @@ use crate::youtube::{self, Link};
 use std::io::{Error, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
@@ -24,6 +24,24 @@ const RENEW: f64 = 1800.0;
 const NEAR: f64 = 1e-5;
 /// A jump begins so many seconds sooner, as the first packet after it can be faded or silent. They are left out again.
 const LEAD: f64 = 0.1;
+
+/// How many pieces the player waits for right now. Songs that are saved by themselves leave the connection to it meanwhile.
+pub static ASKED: AtomicUsize = AtomicUsize::new(0);
+
+struct Asked;
+
+impl Asked {
+    fn new() -> Asked {
+        ASKED.fetch_add(1, Relaxed);
+        Asked
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        ASKED.fetch_sub(1, Relaxed);
+    }
+}
 
 /// Fetches bytes from..=to of a link.
 type Get = fn(&str, u64, u64) -> Result<Vec<u8>, String>;
@@ -84,6 +102,7 @@ impl Web {
                 }
             }
         }
+        let _asked = Asked::new();
         let to = (from + self.step - 1).min(self.len - 1);
         let end = Instant::now() + RETRY;
         let mut wait = 300;
@@ -119,7 +138,10 @@ impl Web {
         }
         let (tx, rx) = sync_channel(1);
         let (get, url, to) = (self.get, self.link.lock().unwrap().url.clone(), (from + self.step - 1).min(self.len - 1));
-        if std::thread::Builder::new().stack_size(256 * 1024).spawn(move || drop(tx.send(get(&url, from, to)))).is_ok() {
+        if std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
+            let _asked = Asked::new();
+            drop(tx.send(get(&url, from, to)))
+        }).is_ok() {
             n.next = Some((from, rx));
         }
     }
