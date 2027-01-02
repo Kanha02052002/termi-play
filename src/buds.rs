@@ -3,9 +3,13 @@
 //! into a `State` and wishes into bytes, so all of it can be tested without earphones.
 #![allow(dead_code)] // Until the connection and the page use it.
 
+#[cfg(not(alone))]
+pub mod air;
 pub mod apple;
 pub mod nothing;
 pub mod oppo;
+#[cfg(not(alone))]
+pub mod podpc;
 pub mod samsung;
 pub mod sony;
 
