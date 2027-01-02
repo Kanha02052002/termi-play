@@ -16,30 +16,10 @@ Facts only (numbers, layouts, what a message meant), no code:
 - LibrePods, https://github.com/librepods-org/librepods, GPL-3.0: model numbers.
 - AppleDB, https://github.com/littlebyteorg/appledb, MIT License, Copyright (c) 2022 emiyl: model numbers ("Device1,8212" is 0x2014).
 
-### The MIT License of BatteryTray
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
 ## Baseus
 
 baseus-desktop (MIT, Copyright (c) 2026 baseus_rebuild contributors; github.com/elaxptr/baseus-desktop): numbers, recorded messages, and the four curves
-of the BP1 Ultra, which are taken over as they are; the text of the MIT License under "Apple AirPods and Beats" holds for them too, with this copyright
+of the BP1 Ultra, which are taken over as they are; the text of the MIT licence at the end of this file holds for them too, with this copyright
 line. bp1pro-linux (MIT, Copyright (c) 2026 ryann-g; github.com/ryann-g/bp1pro-linux): noise cancelling
 and in-ear detection of the BP1 Pro.
 
@@ -93,15 +73,6 @@ after them. Facts from PairFree (GPL-3.0): numbers of the settings, Google's pre
 - [jbl-ctl](https://github.com/mauricioprado00/jbl-ctl), MIT, Copyright (c) 2026 Mauricio Prado: layouts.
 - Facts only: [PairFree](https://github.com/Omega-Destroyer/PairFree), GPL-3.0: models, what each can do, and messages that JblTray recorded.
 
-## Nothing and CMF
-
-- kde-headphones, MIT, Copyright (c) 2026 Rodion Adamenok: recorded messages and requests used in the tests, models.
-- RePods (efficient-owl/repods), MIT, Copyright (c) 2026 RePods contributors: messages recorded from the maker's own app.
-- omarchy-nothing-ear (r-witz), MIT, Copyright (c) 2026 Raphaël Witz.
-- cmf-buds-pro-2 (iwtga), CC0: measured on CMF Buds Pro 2.
-- Amplura-Windows (Saurabh1616), MIT, Copyright (c) 2026 amarsakore.
-- Facts only: Gadgetbridge (AGPL-3.0, with recorded messages), ear-web (radiance-project, AGPL-3.0), nikiomori/nothing-x-macos (GPL-3.0), swift-nothing-ear (GPL-3.0), MR-1124/Nothing-Ear-PC (AGPL-3.0), romangobb/nothing-buds-windows (no licence file).
-
 ## Nothing and CMF (`nothing.rs`)
 
 Only facts and recorded messages were taken; the code was written for TermiPlay.
@@ -112,15 +83,6 @@ Only facts and recorded messages were taken; the code was written for TermiPlay.
 - cmf-buds-pro-2 (iwtga), CC0: measured on CMF Buds Pro 2.
 - Amplura-Windows (Saurabh1616), MIT, Copyright (c) 2026 amarsakore.
 - Facts only: Gadgetbridge (AGPL-3.0, with recorded messages), ear-web (radiance-project, AGPL-3.0), nikiomori/nothing-x-macos (GPL-3.0), swift-nothing-ear (GPL-3.0), MR-1124/Nothing-Ear-PC (AGPL-3.0), romangobb/nothing-buds-windows (no licence file).
-
-## OnePlus, OPPO and realme
-
-- MacMelody (Omraj09), MIT, Copyright (c) 2026 Omraj Sawant: measured on OnePlus Buds 3 and Nord Buds 4 Pro.
-- oneplus-buds-omarchy (GazzasaurusRex), MIT, Copyright (c) 2026 Gaz: measured on OnePlus Buds Pro, Buds Pro 2, Buds 4 and Nord Buds 3 Pro.
-- OPPO-Earbuds-Mac-Controller (Zeno-cc), MIT, Copyright (c) 2026 Aniket Budhwani: measured on OPPO Enco Air5 Pro, Enco Free4 and realme Buds T500 Pro.
-- Amplura-Windows (Saurabh1616), MIT, Copyright (c) 2026 amarsakore: the second list of models.
-- BudsPop (reedtang666), MIT, Copyright (c) 2026 BudsPop Contributors; realme-buds-t200 (cobaltcub), realme-buds-control (madesh-ops), realme-buds-mac (kalki-kgp) and NordBudsWidget (akashlr92), all MIT.
-- Facts only: QuickBuds (spizganed, GPL-3.0): the first list of models, what owners of each model tried, and recorded messages; Gadgetbridge (AGPL-3.0): recorded messages.
 
 ## OnePlus, OPPO and realme (`oppo.rs`)
 
@@ -190,6 +152,12 @@ Facts from PairFree (GPL-3.0), which has recordings that agree.
 technics-az100-windows-app (MIT, Copyright (c) 2026 technics-az100 contributors; github.com/benk7557/technics-az100-windows-app): numbers and
 recorded messages of an AZ100. Facts from PairFree (GPL-3.0) and TechnicsPods (no licence): the other models.
 
+## Xiaomi and Redmi
+
+- [Komimi](https://github.com/muirbil/Komimi), MIT, Copyright (c) 2026 equi: layouts, measured on Redmi Buds 6 Lite, and recorded messages used in the tests. It names ElectronicCats/jieli-ble-badge-research for the background.
+- [redmi-buds-linux](https://github.com/creeperkafasi/redmi-buds-linux), MIT, Copyright (c) 2026 Deniz Tunç: a recorded message used in the tests. Its login, which it worked out from Xiaomi's program, is left out.
+- Facts only: [PairFree](https://github.com/Omega-Destroyer/PairFree), GPL-3.0, and [MiBudsClient](https://github.com/CesurPolat/MiBudsClient), GPL-3.0.
+
 ## The MIT licence
 
 For the projects above that are under it, each with its own copyright line:
@@ -211,9 +179,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-## Xiaomi and Redmi
-
-- [Komimi](https://github.com/muirbil/Komimi), MIT, Copyright (c) 2026 equi: layouts, measured on Redmi Buds 6 Lite, and recorded messages used in the tests. It names ElectronicCats/jieli-ble-badge-research for the background.
-- [redmi-buds-linux](https://github.com/creeperkafasi/redmi-buds-linux), MIT, Copyright (c) 2026 Deniz Tunç: a recorded message used in the tests. Its login, which it worked out from Xiaomi's program, is left out.
-- Facts only: [PairFree](https://github.com/Omega-Destroyer/PairFree), GPL-3.0, and [MiBudsClient](https://github.com/CesurPolat/MiBudsClient), GPL-3.0.
