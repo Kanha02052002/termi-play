@@ -304,7 +304,7 @@ mod tests {
     fn the_next_track_of_an_album_goes_on_as_it_is() {
         let file = |n: u32, album: &str| local::Song { path: format!("C:\\m\\{album}{n}.mp3").into(), title: "".into(), artist: "".into(), album: album.into(), number: n, secs: 200, size: 0, changed: 0 };
         let mut a = near_end();
-        a.music = vec![file(1, "x"), file(2, "x"), file(3, "x"), file(2, "y"), file(1, ""), file(2, "")];
+        a.music = Arc::new(vec![file(1, "x"), file(2, "x"), file(3, "x"), file(2, "y"), file(1, ""), file(2, "")]);
         let of = |a: &App, i: usize| Track { service: Service::Local, id: a.music[i].path.to_str().unwrap().into(), ..song("", 200) };
         for (i, j, yes) in [(0, 1, true), (0, 2, false), (0, 3, false), (1, 0, false), (4, 5, false)] {
             assert_eq!(a.on_one_album(&of(&a, i), &of(&a, j)), yes, "{i} {j}");

@@ -3,10 +3,12 @@ use crate::model::Track;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use serde_json::Value;
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// The file is written again after every song, so it has to stay small.
 const SONGS: usize = 2000;
+/// Of so many more songs, played longer ago, only the plays are kept.
+const PAST: usize = 8000;
 /// Days of each song that are counted one by one; what is older is one total.
 const DAYS: usize = 90;
 const DAY: u64 = 24 * 60 * 60;
@@ -16,6 +18,12 @@ pub struct History {
     /// In the order they were last played, the latest at the end. A clock that is set back can't upset this.
     #[serde(default, deserialize_with = "songs")]
     songs: Vec<Song>,
+    /// Songs that are no longer in the list: a number that stands for the song, its plays, and the day of the last one. The one played longest ago first.
+    #[serde(default, deserialize_with = "past", skip_serializing_if = "Vec::is_empty")]
+    past: Vec<(u64, u32, u32)>,
+    /// The day from which on no play was forgotten; 0 when none ever was.
+    #[serde(default)]
+    since: Option<u32>,
     /// What changed here since the file was written last.
     #[serde(skip)]
     fresh: Vec<Change>,
@@ -49,6 +57,11 @@ impl Song {
         }
     }
 
+    /// The day of the last play.
+    fn last(&self) -> u32 {
+        self.days.last().map_or(0, |d| d.0)
+    }
+
     /// Plays from this day on, or all of them.
     fn plays(&self, from: Option<u32>) -> u32 {
         let older = if from.is_none() { self.older } else { 0 };
@@ -70,12 +83,12 @@ impl History {
     /// Another window wrote `theirs`: make the changes of this one there too, so nothing counts twice or gets lost.
     pub fn join(&mut self, theirs: History) {
         let fresh = std::mem::take(&mut self.fresh);
-        self.songs = theirs.songs;
+        (self.songs, self.past, self.since) = (theirs.songs, theirs.past, theirs.since.or(self.since));
         for c in &fresh {
             match c {
                 Change::Heard(t, now) => self.count(t, *now),
-                Change::Forget(t) => self.songs.retain(|s| s.track != *t),
-                Change::Clear => self.songs.clear(),
+                Change::Forget(t) => self.drop_song(t),
+                Change::Clear => self.empty(),
             }
         }
         self.fresh = fresh;
@@ -87,15 +100,46 @@ impl History {
     }
 
     fn count(&mut self, t: &Track, now: u64) {
+        // Before plays were kept for more songs, those of a full list may have been lost.
+        self.since.get_or_insert(if self.songs.len() >= SONGS { day(now) } else { 0 });
         let mut song = match self.songs.iter().position(|s| s.track == *t) {
             Some(i) => self.songs.remove(i),
-            None => Song { track: t.clone(), older: 0, days: Vec::new() },
+            None => {
+                let k = crate::mood::key(t);
+                let older = self.past.iter().position(|p| p.0 == k).map_or(0, |i| self.past.remove(i).1);
+                Song { track: t.clone(), older, days: Vec::new() }
+            }
         };
         song.track = t.clone();
         song.add(day(now), 1);
         self.songs.push(song);
         let over = self.songs.len().saturating_sub(SONGS);
-        self.songs.drain(..over);
+        self.past.extend(self.songs.drain(..over).map(|s| (crate::mood::key(&s.track), s.plays(None), s.last())));
+        let over = self.past.len().saturating_sub(PAST);
+        self.past.drain(..over);
+    }
+
+    /// Of every song that is known: its plays, the day of the last one, and a number that is larger the later that was.
+    pub fn plays(&self) -> HashMap<u64, (u32, u32, u32)> {
+        let all = self.past.iter().copied().chain(self.songs.iter().map(|s| (crate::mood::key(&s.track), s.plays(None), s.last())));
+        all.zip(1..).map(|((k, plays, last), n)| (k, (plays, last, n))).collect()
+    }
+
+    /// Plays from before this day may be missing for songs that weren't among the last ones then. None when nothing is.
+    pub fn since(&self) -> Option<u32> {
+        self.since.filter(|d| *d > 0)
+    }
+
+    fn drop_song(&mut self, t: &Track) {
+        let k = crate::mood::key(t);
+        self.songs.retain(|s| s.track != *t);
+        self.past.retain(|p| p.0 != k);
+    }
+
+    fn empty(&mut self) {
+        self.songs.clear();
+        self.past.clear();
+        self.since = Some(0);
     }
 
     /// The songs played last, the latest first.
@@ -114,12 +158,12 @@ impl History {
 
     pub fn forget(&mut self, t: &Track) {
         self.fresh.push(Change::Forget(t.clone()));
-        self.songs.retain(|s| s.track != *t);
+        self.drop_song(t);
     }
 
     pub fn clear(&mut self) {
         self.fresh.push(Change::Clear);
-        self.songs.clear();
+        self.empty();
     }
 }
 
@@ -149,6 +193,12 @@ fn songs<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Song>, D::Error> {
     let mut songs: Vec<Song> = all.iter().rev().filter_map(song).filter(|s| seen.insert((s.track.service, s.track.id.clone()))).take(SONGS).collect();
     songs.reverse();
     Ok(songs)
+}
+
+/// What isn't three numbers costs only itself.
+fn past<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(u64, u32, u32)>, D::Error> {
+    let all = Vec::<Value>::deserialize(d).map_err(D::Error::custom)?;
+    Ok(all.into_iter().filter_map(|v| serde_json::from_value(v).ok()).take(PAST).collect())
 }
 
 /// None without the two values that say which song it is.
@@ -260,6 +310,53 @@ mod tests {
         assert_eq!(all.len(), SONGS);
         assert_eq!(ids(&all[..2]), ["new", "0"]);
         assert!(!all.contains(&t("1")) && all.contains(&t("2")));
+    }
+
+    #[test]
+    fn plays_of_songs_that_left_the_list_are_kept() {
+        let mut h = History::default();
+        let key = |id: &str| crate::mood::key(&t(id));
+        (0..3).for_each(|_| h.heard(&t("first"), 7 * DAY));
+        for i in 0..SONGS {
+            h.heard(&t(&i.to_string()), 9 * DAY);
+        }
+        assert!(!h.recent(usize::MAX).contains(&t("first")) && h.since().is_none());
+        let h2 = back(&h);
+        assert_eq!(h2.plays()[&key("first")], (3, 7, 1));
+        assert_eq!((h2.plays().len(), h2.plays()[&key("1999")].2), (SONGS + 1, SONGS as u32 + 1));
+        // Played again, it goes on counting; and another window does the same.
+        let mut other = back(&h);
+        h.written();
+        h.heard(&t("first"), 10 * DAY);
+        assert_eq!((h.plays()[&key("first")].0, h.past.len()), (4, 1));
+        other.written();
+        other.heard(&t("first"), 11 * DAY);
+        other.join(back(&h));
+        assert_eq!(other.plays()[&key("first")].0, 5);
+        // Who takes a song out of the history, or clears it, leaves nothing of it.
+        other.forget(&t("0"));
+        assert!(other.past.is_empty());
+        other.clear();
+        assert!(other.plays().is_empty());
+        for i in 0..SONGS + PAST + 5 {
+            other.count(&t(&i.to_string()), 1);
+        }
+        assert_eq!((other.songs.len(), other.past.len()), (SONGS, PAST));
+        println!("history file, full: {} KB", serde_json::to_vec(&other).unwrap().len() / 1024);
+    }
+
+    #[test]
+    fn a_full_list_of_before_says_since_when_it_counts() {
+        let mut h = History::default();
+        for i in 0..SONGS {
+            h.heard(&t(&i.to_string()), DAY);
+        }
+        h.since = None;
+        let mut h = back(&h);
+        h.heard(&t("new"), 50 * DAY);
+        assert_eq!(back(&h).since(), Some(50));
+        let odd = read(r#"{"songs":[],"past":[[1,2,3],"x",[1],[-1,0,0]],"since":4}"#);
+        assert_eq!((odd.past, odd.since), (vec![(1, 2, 3)], Some(4)));
     }
 
     #[test]
@@ -408,7 +505,7 @@ mod tests {
             older: 500,
             days: (0..DAYS as u32).map(|d| (20000 + d * 3, 1)).collect(),
         };
-        let h = History { songs: (0..SONGS).map(song).collect(), fresh: Vec::new() };
+        let h = History { songs: (0..SONGS).map(song).collect(), ..History::default() };
         let len = serde_json::to_vec(&h).unwrap().len();
         println!("full history: {len} bytes");
         assert!(len < 1_100_000, "{len}");

@@ -251,6 +251,7 @@ impl Draw<'_> {
             Mode::Offline => "Offline",
             Mode::OfflineTitles => "Titles",
             Mode::Scrobble => "Send what you play",
+            Mode::Smart(_) => "Smart playlist",
             _ => "",
         };
         // The pages side by side, where there is room for their names.
@@ -562,9 +563,11 @@ impl Draw<'_> {
                 if let Some(m) = &mark {
                     self.s.right(end - 3, y, m, ink(Dim));
                 }
-                self.s.text(from, y, room.saturating_sub(3 + mark.map_or(0, |m| width(&m) + 1)), &f.name, if open && !sel { ink(Fg).bold() } else { ink(if open { Fg } else { Dim }) });
+                self.s.text(from, y, room.saturating_sub(mark.map_or(if p == 1 && matches!(f.id, super::app::ListId::Smart(_)) { 7 } else { 3 }, |m| width(&m) + 4)), &f.name, if open && !sel { ink(Fg).bold() } else { ink(if open { Fg } else { Dim }) });
                 if playing {
                     self.icon(end - 2, y, Icon::Note, "on", ink(H3));
+                } else if p == 1 && matches!(f.id, super::app::ListId::Smart(_)) {
+                    self.s.right(end, y, "smart", ink(Dim));
                 }
             }
             Row::Fold(g) => {
@@ -646,15 +649,24 @@ impl Draw<'_> {
             Row::Set(e) => {
                 let (name, value, about) = a.setting(*e);
                 self.s.text(from, y, 14, name, ink(Fg));
+                // A rule can be taken out with the mouse.
+                let room = if matches!(e, SetRow::Smart(r) if r.rule().is_some()) {
+                    let n = if self.s.pics { 2 } else { 3 };
+                    self.icon(end - n, y, Icon::Cross, "cut", ink(Dim));
+                    self.s.hit(end - n - 1, y, n + 1, Act::Button(p, i));
+                    room.saturating_sub(5)
+                } else { room };
                 let at = from + 16;
+                // Words take more room than pictures, and here one more stands at the end.
+                let wide = if matches!(e, SetRow::Smart(_)) && !self.s.pics { 13 } else { 15 };
                 if App::steps(*e) {
                     let n = if self.s.pics { 2 } else { 4 };
                     self.icon(at, y, Icon::Left, "less", ink(Accent));
                     self.s.hit(at, y, n, Act::Step(i, -1));
                     let on = value != "off";
-                    self.s.text(at + n + 1, y, 13, &value, if sel { ink(Fg) } else { th.pen(if on { H3 } else { Dim }).on(bg).bold() });
-                    self.icon(at + n + 15, y, Icon::Right, "more", ink(Accent));
-                    self.s.hit(at + n + 15, y, n, Act::Step(i, 1));
+                    self.s.text(at + n + 1, y, wide - 2, &value, if sel { ink(Fg) } else { th.pen(if on { H3 } else { Dim }).on(bg).bold() });
+                    self.icon(at + n + wide, y, Icon::Right, "more", ink(Accent));
+                    self.s.hit(at + n + wide, y, n, Act::Step(i, 1));
                     let left = room.saturating_sub(2 * n + 33);
                     if width(about) <= left {
                         self.s.text(at + 2 * n + 17, y, left, about, ink(Dim));
@@ -1311,8 +1323,9 @@ impl Draw<'_> {
                     vec![("enter", what, Some(Enter), true), ("up/down", "move", None, true), esc]
                 }
                 (_, Mode::Practice) => vec![("left/right", "change", None, true), ("enter", "back to normal", Some(Enter), true), ("X", "repeat a part", Some(Char('X')), true), esc],
+                (_, Mode::Smart(_)) => a.smart_hints(r),
                 (_, Mode::Describe) if !song => vec![("enter", "choose", Some(Enter), true), ("W", "describe anew", Some(Char('W')), true), esc],
-                (_, m) => vec![("enter", "play", Some(Enter), song), ("a", "add", Some(Char('a')), song), ("A", "play next", Some(Char('A')), song), ("f", "keep", Some(Char('f')), song), ("d", "save", Some(Char('d')), song), ("o", "to playlist", Some(Char('o')), song), ("O", "copy, export", Some(Char('O')), m == Mode::List), if matches!(m, Mode::Search | Mode::Describe) { esc } else { tab }],
+                (_, m) => vec![("enter", "play", Some(Enter), song), ("a", "add", Some(Char('a')), song), ("A", "play next", Some(Char('A')), song), ("f", "keep", Some(Char('f')), song), ("d", "save", Some(Char('d')), song), ("o", "to playlist", Some(Char('o')), song), ("O", if m == Mode::List && a.smart_open().is_some() { "change rules" } else { "copy, export" }, Some(Char('O')), m == Mode::List), if matches!(m, Mode::Search | Mode::Describe) { esc } else { tab }],
             }
         };
         let end = if a.typing == Typing::No {

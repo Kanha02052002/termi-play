@@ -111,7 +111,7 @@ fn nothing_of_a_song_heard_in_private() {
 fn the_album_of_a_file_is_known() {
     let mut a = playing(200);
     let path = PathBuf::from("C:\\m\\x.flac");
-    a.music = vec![local::Song { path: path.clone(), title: "T".into(), artist: "A".into(), album: "The Album".into(), number: 1, secs: 200, size: 1, changed: 1 }];
+    a.music = Arc::new(vec![local::Song { path: path.clone(), title: "T".into(), artist: "A".into(), album: "The Album".into(), number: 1, secs: 200, size: 1, changed: 1 }]);
     let t = track_of(&a.music[0]);
     a.scrobble_start(&t, 0.0);
     a.scrobble.now.as_mut().unwrap().heard = 150.0;

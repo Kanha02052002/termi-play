@@ -34,7 +34,7 @@ impl App {
     }
 
     /// Only who uses this page has the songs on this PC listened to, and can switch that off again.
-    fn opened(&mut self) {
+    pub(super) fn opened(&mut self) {
         self.described.known = self.tastes.count();
         if self.set.listen.is_none() {
             self.set.listen = Some(true);
@@ -57,9 +57,18 @@ impl App {
 
     /// Every song that is the user's: saved, in playlists made here, on this PC, and played before.
     fn my_songs(&self) -> Vec<Track> {
-        let here = self.downloads.iter().map(|d| &d.0).chain(&self.library.saved).chain(self.own.all.iter().flat_map(|p| &p.tracks)).cloned();
-        let all = here.chain(self.music.iter().map(track_of)).chain(self.history.recent(usize::MAX));
-        all.filter(|t| !self.failed.contains(&t.id)).collect()
+        self.every_song().collect()
+    }
+
+    /// The same one by one: a song that isn't wanted takes no memory.
+    pub(super) fn every_song(&self) -> impl Iterator<Item = Track> + '_ {
+        let all = self.kept_songs().cloned().chain(self.music.iter().map(track_of)).chain(self.history.recent(usize::MAX));
+        all.filter(|t| !self.failed.contains(&t.id))
+    }
+
+    /// Those that were saved or put into a playlist, apart from the user's own files.
+    pub(super) fn kept_songs(&self) -> impl Iterator<Item = &Track> {
+        self.downloads.iter().map(|d| &d.0).chain(&self.library.saved).chain(self.own.all.iter().flat_map(|p| &p.tracks))
     }
 
     pub(super) fn answer_described(&mut self, a: Answer) {
@@ -120,7 +129,7 @@ impl App {
     }
 
     /// How far listening to the songs on this PC is.
-    fn listening(&self) -> Option<String> {
+    pub(super) fn listening(&self) -> Option<String> {
         let (state, known, all, missed) = self.tastes.1.now();
         if state == State::Off {
             let next = if self.tastes.next_too() { ", and to the one that plays next a little before it does" } else { "" };

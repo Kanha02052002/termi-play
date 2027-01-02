@@ -39,35 +39,49 @@ impl Is {
         !matches!(self, Is::By(..) | Is::On(_) | Is::Here | Is::Each(..))
     }
 
+    /// What it is called, and what is taken for it.
+    pub fn called(&self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
+            Is::Calm => ("calm", "soft, little going on"),
+            Is::Lively => ("lively", "loud, much going on"),
+            // Nobody can hear sadness in numbers, so it says what is taken for it.
+            Is::Sad => ("sad", "here: slow and soft"),
+            Is::Happy => ("happy", "here: lively and not slow"),
+            Is::Slow => ("slow", "under 95 beats a minute"),
+            Is::Medium => ("medium tempo", "90 to 125 beats a minute"),
+            Is::Fast => ("fast", "over 125 beats a minute"),
+            Is::Dance => ("for dancing", "lively, over 100 beats a minute"),
+            Is::Focus => ("for working", "not loud, little singing"),
+            _ => return None,
+        })
+    }
+
     /// How it is told apart, in words.
     fn told(&self, no: bool) -> String {
-        let (name, about) = match self {
-            Is::Calm => ("calm", " (soft, little going on)"),
-            Is::Lively => ("lively", " (loud, much going on)"),
-            // Nobody can hear sadness in numbers, so it says what is taken for it.
-            Is::Sad => ("sad", " (here: slow and soft)"),
-            Is::Happy => ("happy", " (here: lively and not slow)"),
-            Is::Slow => ("slow", " (under 95 beats a minute)"),
-            Is::Medium => ("medium tempo", " (90 to 125 beats a minute)"),
-            Is::Fast => ("fast", " (over 125 beats a minute)"),
-            Is::Dance => ("for dancing", " (lively, over 100 beats a minute)"),
-            Is::Focus => ("for working", " (not loud, little singing)"),
-            Is::Sung => return if no { "no singing".into() } else { "with singing".into() },
-            Is::Tempo(a, b) => return format!("{}{}", if no { "not " } else { "" }, match (*a, *b) {
+        if let Some((name, about)) = self.called() {
+            return format!("{}{name} ({about})", if no { "not " } else { "" });
+        }
+        match self {
+            Is::Tempo(a, b) => format!("{}{}", if no { "not " } else { "" }, match (*a, *b) {
                 (0, b) => format!("up to {b} beats a minute"),
                 (a, u32::MAX) => format!("{a} beats a minute or more"),
                 (a, b) => format!("{a} to {b} beats a minute"),
             }),
-            Is::By(_, name) => return format!("{} {name}", if no { "not by" } else { "by" }),
-            Is::On(s) => return format!("{} {}", if no { "not" } else { "only" }, s.name()),
-            Is::Here => return format!("{} on this PC", if no { "not" } else { "only" }),
-            Is::Each(a, b) => return format!("{}{}", if no { "not " } else { "" }, match (*a, *b) {
+            Is::By(_, name) => format!("{} {name}", if no { "not by" } else { "by" }),
+            Is::On(s) => format!("{} {}", if no { "not" } else { "only" }, s.name()),
+            Is::Here => format!("{} on this PC", if no { "not" } else { "only" }),
+            Is::Each(a, b) => format!("{}{}", if no { "not " } else { "" }, match (*a, *b) {
                 (0, b) => format!("each song under {}", long(b)),
                 (a, b) if b < u32::MAX => format!("each song {} to {}", clock(a), clock(b)),
                 (a, _) => format!("each song over {}", long(a)),
             }),
-        };
-        format!("{}{name}{about}", if no { "not " } else { "" })
+            _ => if no { "no singing" } else { "with singing" }.into(),
+        }
+    }
+
+    /// Whether a song that was listened to is like this.
+    pub fn suits(&self, m: &Mood) -> bool {
+        self.fits(m) >= 0.5
     }
 
     /// From 0, not at all, to 1, very much so; from 0.5 on it fits.

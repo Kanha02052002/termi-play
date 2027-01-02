@@ -60,7 +60,7 @@ mod tests {
     fn files_of_an_album_are_found_by_their_numbers() {
         let files = [("1", "One", 1), ("2", "One", 2), ("3", "One", 3), ("4", "Two", 4), ("5", "Two", 9), ("6", "", 10)];
         let mut a = app("local", files.iter().map(|f| song(Service::Local, f.0)).collect());
-        a.music = files.iter().map(|f| crate::local::Song { path: f.0.into(), title: f.0.into(), artist: String::new(), album: f.1.into(), number: f.2, secs: 200, size: 1, changed: 1 }).collect();
+        a.music = Arc::new(files.iter().map(|f| crate::local::Song { path: f.0.into(), title: f.0.into(), artist: String::new(), album: f.1.into(), number: f.2, secs: 200, size: 1, changed: 1 }).collect());
         let of = |id: &str| a.album(&song(Service::Local, id)).iter().map(|t| t.id.to_string()).collect::<Vec<_>>();
         assert_eq!((of("1"), of("3")), (vec!["1".into(), "2".into(), "3".into()], vec!["1".into(), "2".into(), "3".into()]));
         assert!(of("4").is_empty() && of("5").is_empty() && of("6").is_empty());

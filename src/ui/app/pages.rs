@@ -312,6 +312,7 @@ impl App {
             SetRow::Turns => ("New visualizer", match s.visualizer_turns.as_str() { "song" => "every song", "time" => "every 30 s", _ => "never" }.into(), "changes by itself"),
             SetRow::Ambient => ("Ambient light", self.ambient_set().into(), "the cover's colours around the edges: off, soft or full"),
             SetRow::Speed | SetRow::Pitch | SetRow::Loop => self.practice_row(r),
+            SetRow::Smart(r) => self.smart_setting(r),
             SetRow::Listen => ("Listen ahead", on(s.listen == Some(true)), "listen to the music on this PC in the background, to find songs by a description"),
             SetRow::Even => self.even_row(),
             SetRow::Battery | SetRow::Metered => self.offline_setting(r),
@@ -320,7 +321,7 @@ impl App {
 
     /// Whether left and right change it; the others are typed.
     pub fn steps(r: SetRow) -> bool {
-        !matches!(r, SetRow::Dir | SetRow::Name)
+        !matches!(r, SetRow::Dir | SetRow::Name | SetRow::Smart(smart::SmartRow::Words(_)))
     }
 
     pub(super) fn set_change(&mut self, r: SetRow, d: i32) {
@@ -360,6 +361,7 @@ impl App {
             SetRow::Focus(l) => s.focus.change(l, d),
             SetRow::Turns => s.visualizer_turns = turn(["never", "song", "time"], match s.visualizer_turns.as_str() { "song" => "song", "time" => "time", _ => "never" }, v).into(),
             SetRow::Ambient => return self.next_ambient(d),
+            SetRow::Smart(r) => return self.smart_change(r, d),
             SetRow::Listen => {
                 s.listen = Some(s.listen != Some(true));
                 self.cmds.push(Cmd::Learn);
@@ -521,7 +523,7 @@ impl App {
         self.listened += secs * self.pace();
         if !self.counted && history::counts(now.secs, self.listened) {
             self.counted = true;
-            self.history.heard(&now, self.clock);
+            self.history.heard(&now, crate::smart::local(self.clock));
             self.cmds.push(Cmd::SaveHistory);
             self.show_history();
         }
@@ -602,7 +604,7 @@ impl App {
     pub fn show_history(&mut self) {
         self.held(1, |a| {
             a.recent = a.history.recent(MANY);
-            a.most = a.history.most(MANY, Some(a.clock.saturating_sub(30 * DAY))).into_iter().map(|m| m.0).collect();
+            a.most = a.history.most(MANY, Some(crate::smart::local(a.clock).saturating_sub(30 * DAY))).into_iter().map(|m| m.0).collect();
         });
     }
 
@@ -730,7 +732,7 @@ impl App {
             Job::Folder => self.ask(Ask::Folder),
             Job::DropFolder(i) if i < self.set.folders.len() => {
                 let f = self.set.folders.remove(i);
-                self.music.retain(|s| !s.path.starts_with(&f));
+                Arc::make_mut(&mut self.music).retain(|s| !s.path.starts_with(&f));
                 self.refresh(ListId::Local);
                 self.cmds.extend([Cmd::Save, Cmd::Scan]);
                 self.say(format!("{} is no longer used. Its files stay where they are.", f.display()));
@@ -777,6 +779,7 @@ impl App {
             Job::Described(w) => self.described_job(w),
             Job::Offline(j) => self.offline_job(j),
             Job::Scrobble(j) => self.scrobble_job(j),
+            Job::Smart(j) => self.smart_job(j),
             _ => {}
         }
     }
@@ -1081,7 +1084,7 @@ impl App {
                 for s in &v {
                     self.failed.remove(&track_of(s).id);
                 }
-                (self.music, self.scanning) = (v, None);
+                (self.music, self.scanning) = (Arc::new(v), None);
                 self.refresh(ListId::Local);
                 self.cmds.push(Cmd::Learn);
                 if self.mode == Mode::Page(Page::Pc) {

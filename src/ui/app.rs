@@ -18,6 +18,7 @@ mod even;
 pub mod follow;
 pub mod offline;
 mod scrobble;
+pub mod smart;
 use crate::explore;
 use crate::history::{self, History};
 use crate::link;
@@ -95,6 +96,8 @@ pub enum ListId {
     Downloads,
     /// A public list, "apple:us/album/1", or one of the user's library, "apple:me/p.1".
     Apple(String),
+    /// A playlist made here that fills itself by rules.
+    Smart(u64),
 }
 
 impl ListId {
@@ -104,6 +107,7 @@ impl ListId {
             ListId::Local => "local".into(),
             ListId::Downloads => "downloads".into(),
             ListId::Own(n) => format!("own:{n}"),
+            ListId::Smart(n) => format!("smart:{n}"),
             ListId::Spotify(s) | ListId::YouTube(s) | ListId::Apple(s) => s.clone(),
         }
     }
@@ -331,6 +335,7 @@ pub enum SetRow {
     Even,
     Battery,
     Metered,
+    Smart(smart::SmartRow),
 }
 
 /// A song held by the mouse.
@@ -393,6 +398,8 @@ pub enum Mode {
     OfflineTitles,
     /// Sending what was played.
     Scrobble,
+    /// The rules of a smart playlist.
+    Smart(smart::View),
 }
 
 /// What the line at the top asks for when it isn't a search.
@@ -416,6 +423,7 @@ pub enum Ask {
     ScrobbleToken,
     ScrobbleKey,
     ScrobbleSecret,
+    Smart(smart::Words),
 }
 
 impl Ask {
@@ -440,6 +448,7 @@ impl Ask {
             Ask::ScrobbleToken => "Paste the token, then enter",
             Ask::ScrobbleKey => "Paste the API key, then enter",
             Ask::ScrobbleSecret => "Paste the shared secret, then enter",
+            Ask::Smart(w) => w.hint(),
         }
     }
 }
@@ -554,6 +563,7 @@ pub enum Job {
     Follow(follow::FollowJob),
     Offline(offline::OfflineJob),
     Scrobble(scrobble::ScrobbleJob),
+    Smart(smart::SmartJob),
 }
 
 /// What to do with a description.
@@ -668,6 +678,10 @@ enum Step {
     /// An artist that was followed, and one that no longer is.
     Followed(String),
     Unfollowed(Box<crate::follow::Artist>),
+    /// A smart playlist as it was, and its place.
+    Smart(usize, crate::smart::Smart),
+    /// A rule that was taken out of the smart playlist with this number, and its place.
+    Rule(u64, usize, crate::smart::Rule),
 }
 
 /// The list that is copied, where to, and the songs that go in with it.
@@ -689,7 +703,7 @@ pub struct Shelf {
 impl Shelf {
     /// A playlist whose songs can be copied into another one.
     fn reusable(&self) -> bool {
-        !self.guest && !matches!(self.id, ListId::Downloads | ListId::Local)
+        !self.guest && !matches!(self.id, ListId::Downloads | ListId::Local | ListId::Smart(_))
     }
 }
 
@@ -846,7 +860,7 @@ pub struct App {
     items_n: u64,
     /// Saved songs and their files.
     pub downloads: Vec<(Track, PathBuf)>,
-    pub music: Vec<local::Song>,
+    pub music: Arc<Vec<local::Song>>,
     /// Songs found so far while the music folders are looked through.
     scanning: Option<usize>,
     pub carry: Option<Carry>,
@@ -906,6 +920,7 @@ pub struct App {
     pub artists: follow::Artists,
     offline: offline::Offline,
     pub scrobble: scrobble::Scrobble,
+    smart: smart::Smarts,
 }
 
 fn count(n: usize, one: &str) -> String {
@@ -1008,7 +1023,7 @@ impl App {
             items: Vec::new(),
             items_n: 0,
             downloads: Vec::new(),
-            music: Vec::new(),
+            music: Arc::default(),
             scanning: None,
             carry: None,
             tube: Default::default(),
@@ -1075,6 +1090,7 @@ impl App {
             artists: Default::default(),
             offline: Default::default(),
             scrobble: Default::default(),
+            smart: Default::default(),
             set,
             library,
             apple: Default::default(),
@@ -1302,6 +1318,7 @@ impl App {
                 Mode::Offline => self.offline_rows(),
                 Mode::OfflineTitles => self.offline_titles(),
                 Mode::Scrobble => self.scrobble_rows(),
+                Mode::Smart(v) => self.smart_rows(v),
             }),
         }
     }
@@ -1323,9 +1340,9 @@ impl App {
     fn library_rows(&self) -> Vec<Row<'_>> {
         let mut o = vec![Row::Head("CREATE".into(), String::new()), Row::Do(Job::NewList, "New playlist".into(), None)];
         o.extend([Row::Do(Job::ReuseFor(None), "From a playlist I already have".into(), None), Row::Do(Job::FromQueue, "From the songs in Up next".into(), None)]);
-        o.extend([Row::Do(Job::ImportList, "Import a playlist from a file".into(), None), Row::Blank]);
+        o.extend([Row::Do(Job::ImportList, "Import a playlist from a file".into(), None), Row::Do(Job::Smart(smart::SmartJob::New), "Smart playlist: it fills itself by rules".into(), None), Row::Blank]);
         o.extend([Row::Head("ON THIS PC".into(), String::new()), Row::Shelf(0)]);
-        o.extend(self.shelves.iter().enumerate().filter(|(_, f)| matches!(f.id, ListId::Own(_))).map(|(i, _)| Row::Shelf(i)));
+        o.extend(self.shelves.iter().enumerate().filter(|(_, f)| matches!(f.id, ListId::Own(_) | ListId::Smart(_))).map(|(i, _)| Row::Shelf(i)));
         o.push(Row::Blank);
         for s in [Service::Spotify, Service::YouTube] {
             o.push(Row::Service(s, s.name().to_uppercase()));
@@ -1364,6 +1381,9 @@ impl App {
                 Row::Blank,
                 Row::Note("On any song, press o to put it in here. Press O to rename or delete this playlist.".into()),
             ];
+        }
+        if self.list.tracks.is_empty() && matches!(self.shelves[self.open].id, ListId::Smart(_)) {
+            return self.smart_empty();
         }
         if self.list.tracks.is_empty() && self.shelves[self.open].id == ListId::Downloads {
             return ["", "Nothing is saved yet.", "", "Press d on any YouTube song to save it to this PC.", "Press O on a playlist to save all of it."].iter().map(|s| Row::Note(s.to_string())).collect();
@@ -1725,11 +1745,12 @@ impl App {
     fn manage_rows(&self) -> Vec<Row<'_>> {
         let n = |s: Service| self.list.tracks.iter().filter(|t| t.service == s).count();
         let mut o = vec![Row::Blank, Row::Note(format!("{}: {} from Spotify, {} from YouTube, {}{} on this PC", cut(&self.list.name, 40), n(Service::Spotify), n(Service::YouTube), Some(n(Service::Apple)).filter(|n| *n > 0).map_or(String::new(), |n| format!("{n} from Apple Music, ")), n(Service::Local)))];
+        o.append(&mut self.smart_manage());
         if self.shelves[self.open].guest {
             o.extend([Row::Blank, Row::Do(Job::KeepList, "Keep it in my playlists".into(), None)]);
         }
         if !self.list.tracks.is_empty() {
-            o.extend([Row::Blank, Row::Head("USE IT AGAIN".into(), String::new()), Row::Do(Job::CopyList, "Make my own copy, to change as I like".into(), None), Row::Do(Job::PutAll, "Put all its songs into another playlist".into(), None)]);
+            o.extend([Row::Blank, Row::Head("USE IT AGAIN".into(), String::new()), Row::Do(Job::CopyList, if self.smart_open().is_some() { "Freeze it with the songs it has now" } else { "Make my own copy, to change as I like" }.into(), None), Row::Do(Job::PutAll, "Put all its songs into another playlist".into(), None)]);
         }
         if let Some(w) = &self.work {
             o.extend([Row::Warn(w.clone()), Row::Do(Job::StopWork, "Stop this".into(), None)]);
@@ -2217,6 +2238,8 @@ impl App {
             Some(Step::Swap(h, done)) => self.swap_back(h, done),
             Some(Step::Followed(id)) => self.follow_undone(id),
             Some(Step::Unfollowed(a)) => self.follow_back(a),
+            Some(Step::Smart(at, s)) => self.smart_back(at, s),
+            Some(Step::Rule(id, at, r)) => self.rule_back(id, at, r),
             Some(Step::Brought(made, added)) => {
                 made.iter().for_each(|id| drop(self.own.remove(*id)));
                 made.iter().for_each(|id| self.offline_removed(*id));
@@ -2520,7 +2543,7 @@ impl App {
         self.load_error = None;
         self.start_all = None;
         let (id, name) = (self.shelves[i].id.clone(), self.shelves[i].name.clone());
-        let kept = self.kept_list(&id);
+        let kept = self.kept_now(&id);
         if kept.is_some() && self.offline_from_web(&id.key()) {
             // What is known is shown at once, and what is new follows.
             self.cmds.push(Cmd::Load(id.clone()));
@@ -2534,7 +2557,9 @@ impl App {
         } else {
             self.list = Arc::new(List { from: id.key(), name, tracks: Vec::new() });
             self.loading = Some(id.clone());
-            self.cmds.push(Cmd::Load(id));
+            if !matches!(id, ListId::Smart(_)) {
+                self.cmds.push(Cmd::Load(id));
+            }
         }
         self.top();
     }
@@ -2551,6 +2576,7 @@ impl App {
             ListId::Own(o) => self.own.get(*o).map(|p| p.tracks.clone()).unwrap_or_default(),
             ListId::Downloads => self.downloads.iter().map(|d| d.0.clone()).collect(),
             ListId::Local => self.music.iter().map(track_of).collect(),
+            ListId::Smart(id) => self.smart_songs(*id),
             _ => return self.offline_stored(&id.key()),
         })
     }
@@ -2559,7 +2585,7 @@ impl App {
     fn refresh(&mut self, id: ListId) {
         self.offline_changed();
         if self.shelves[self.open].id == id {
-            if let Some(tracks) = self.kept_list(&id) {
+            if let Some(tracks) = self.kept_now(&id) {
                 let list = self.shared(List { from: id.key(), name: self.list.name.clone(), tracks });
                 return self.held(1, |a| a.list = list);
             }
@@ -2578,6 +2604,7 @@ impl App {
         let linked = self.shelves.get(self.open).filter(|f| f.guest || (f.name == "New playlist" && f.service.is_some())).map(|f| Shelf { id: f.id.clone(), name: f.name.clone(), service: f.service, guest: f.guest });
         let mut all = vec![Shelf { id: ListId::Saved, name: "Saved songs".into(), service: None, guest: false }];
         all.extend(self.own.all.iter().map(|p| Shelf { id: ListId::Own(p.id), name: p.name.clone(), service: None, guest: false }));
+        all.extend(self.smart_shelves());
         all.extend([(ListId::Downloads, "Downloads"), (ListId::Local, "My music")].map(|(id, n)| Shelf { id, name: n.into(), service: None, guest: false }));
         for one in [Service::Spotify, Service::YouTube, Service::Apple] {
             if one == s {
@@ -2620,7 +2647,7 @@ impl App {
                     Some(i) => {
                         self.open_list(i);
                         // Lists on this PC show what is in them now; the others what is playing.
-                        if self.kept_list(&self.shelves[i].id).is_none() {
+                        if !matches!(self.shelves[i].id, ListId::Smart(_)) && self.kept_list(&self.shelves[i].id).is_none() {
                             self.loading = None;
                             self.cmds.retain(|c| !matches!(c, Cmd::Load(_)));
                             self.list = l;
@@ -2628,7 +2655,7 @@ impl App {
                             return self.say(format!("{} is no longer in this list.", cut(&now.title, 40)));
                         }
                     }
-                    None if l.from.starts_with("own:") => return self.say(format!("The playlist {} comes from was deleted.", cut(&now.title, 40))),
+                    None if l.from.starts_with("own:") || l.from.starts_with("smart:") => return self.say(format!("The playlist {} comes from was deleted.", cut(&now.title, 40))),
                     None => return self.say(format!("The list {} comes from isn't in your library now.", cut(&now.title, 40))),
                 }
             } else {
@@ -2798,8 +2825,8 @@ impl App {
     fn show_own_now(&mut self) {
         self.offline_changed();
         let open = self.shelves.get(self.open).map(|f| f.id.clone());
-        self.shelves.retain(|f| !matches!(f.id, ListId::Own(_)));
-        let own: Vec<Shelf> = self.own.all.iter().map(|p| Shelf { id: ListId::Own(p.id), name: p.name.clone(), service: None, guest: false }).collect();
+        self.shelves.retain(|f| !matches!(f.id, ListId::Own(_) | ListId::Smart(_)));
+        let own: Vec<Shelf> = self.own.all.iter().map(|p| Shelf { id: ListId::Own(p.id), name: p.name.clone(), service: None, guest: false }).chain(self.smart_shelves()).collect();
         self.shelves.splice(1..1, own);
         match self.shelves.iter().position(|f| Some(&f.id) == open.as_ref()) {
             Some(i) => {
@@ -2891,6 +2918,7 @@ impl App {
             Ask::Describe => self.described_as(text),
             Ask::Artist => self.follow_named(text),
             Ask::ScrobbleToken | Ask::ScrobbleKey | Ask::ScrobbleSecret => self.scrobble_answer(a, text),
+            Ask::Smart(w) => self.smart_answer(w, text),
         }
     }
 
@@ -2931,8 +2959,9 @@ impl App {
             Job::SignIn(_) => self.overlay(Mode::Accounts),
             Job::CopyList => {
                 let p = self.as_playlist();
+                let name = self.copy_name(&p.name);
                 self.close_overlay();
-                self.make(&p.name, &p.tracks, 0);
+                self.make(&name, &p.tracks, 0);
             }
             Job::PutAll => {
                 let songs = self.list.tracks.clone();
@@ -3503,8 +3532,7 @@ impl App {
                     self.drop_item(i);
                 }
             }
-            Key::Char('x') | Key::Delete if self.leave_out() => {}
-            Key::Char('x') | Key::Delete if self.follow_drop() => {}
+            Key::Char('x') | Key::Delete if self.leave_out() || self.follow_drop() || self.smart_drop() => {}
             Key::Char('x') | Key::Delete => match self.song() {
                 Some((t, From::Recent(_) | From::Most(_))) => {
                     self.history.forget(&t);
@@ -3651,6 +3679,7 @@ impl App {
                         }
                     }
                     Act::Button(1, _) if self.follow_drop() => {}
+                    Act::Button(..) if self.smart_cut() => {}
                     Act::Button(..) => match self.song() {
                         Some((_, From::Added(u))) => self.remove(u),
                         Some((t, _)) => self.add(&t, false),
@@ -4061,7 +4090,7 @@ impl App {
         let secs = self.now().map_or(0, |t| t.secs).max(1);
         let line = if self.sounding() { ((self.w * self.dots) as u32).div_ceil(secs).clamp(1, 30) * if self.practice.speed > 100 { 2 } else { 1 } } else { 0 };
         let line = if self.breathing() { line.max(15) } else { line };
-        if self.pending.is_some() || self.waiting() { line.max(12) } else { line }
+        if self.pending.is_some() || self.waiting() || self.smart_busy() { line.max(12) } else { line }
     }
 
     pub fn sounding(&self) -> bool {
@@ -4186,6 +4215,7 @@ impl App {
         self.focus_tick();
         self.follow_tick();
         self.offline_step();
+        self.smart_tick();
         if let Some(a) = self.asked {
             let (text, link) = (self.text.trim().to_string(), self.is_link());
             let ask = !text.is_empty() && (!link || self.link_song().is_some());

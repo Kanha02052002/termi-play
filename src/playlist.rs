@@ -179,7 +179,7 @@ impl Playlists {
         Some(to)
     }
 
-    fn new_id(&self) -> u64 {
+    pub(crate) fn new_id(&self) -> u64 {
         // Two open windows must not give out the same number, so it holds the time and the process, not a count.
         let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64);
         let id = ((ms & 0xff_ffff_ffff) << 22) | (std::process::id() as u64 >> 2 & 0x3fff) << 8;
@@ -206,7 +206,7 @@ impl Playlists {
 }
 
 /// The name, with a number behind it when it is taken.
-fn numbered(name: &str, taken: impl Fn(&str) -> bool) -> String {
+pub(crate) fn numbered(name: &str, taken: impl Fn(&str) -> bool) -> String {
     let name = Some(tidy_name(name)).filter(|n| !n.is_empty()).unwrap_or_else(|| NEW_NAME.into());
     if !taken(&name) {
         return name;

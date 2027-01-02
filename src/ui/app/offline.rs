@@ -128,6 +128,7 @@ fn refusal(id: &ListId) -> Option<&'static str> {
         ListId::Spotify(_) => Some("Spotify's songs can't be saved, so this playlist can't be kept offline. Press O to make a copy with every song from YouTube; that one can."),
         ListId::Apple(_) => Some("Apple Music's songs can't be saved, so this playlist can't be kept offline. Press O to make a copy with every song from YouTube; that one can."),
         ListId::YouTube(i) if i.starts_with("RD") && !youtube::made_by_hand(i) => Some("A mix has other songs each time, so it can't be kept offline. Press O to make your own copy; that one can."),
+        ListId::Smart(_) => Some("A smart playlist changes by itself, so it can't be kept offline. Press O to freeze it; the playlist you get that way can."),
         _ => None,
     }
 }
