@@ -186,7 +186,9 @@ class Lens {
   // Exactly these columns and rows, as large as fits: no letter is cut in half.
   place() {
     if (!this.cam) return;
-    const { x, y, w, h } = this.cam, { clientWidth: a, clientHeight: b } = this.el, k = Math.min((a - 16) / (w * 10), (b - 16) / (h * 20)), c = this.view.canvas.style;
+    // As high as these rows need, with the names above it and the search field on one screen.
+    const { x, y, w, h } = this.cam, a = this.el.clientWidth, k = Math.min((a - 16) / (w * 10), (innerHeight - 240) / (h * 20)), b = h * 20 * k + 16, c = this.view.canvas.style;
+    this.el.style.height = `${b + 2}px`;
     c.transform = `translate(${(a - w * 10 * k) / 2}px, ${(b - h * 20 * k) / 2}px) scale(${k}) translate(${-x * 10}px, ${-y * 20}px)`;
     c.clipPath = `inset(${y * 20}px ${(W - x - w) * 10}px ${(H - y - h) * 20}px ${x * 10}px)`;
   }
@@ -198,6 +200,10 @@ class Lens {
   }
 }
 const tour = new Lens($('.walk .lens'));
+// The search field stands above its results, with the word that was typed.
+const field = new View($('.field'));
+field.crop([16, 0, 76, 1]);
+views.push(field);
 
 // ---- the large bars: they stand on the window, and lean towards the pointer ----
 
@@ -244,13 +250,10 @@ function drawMelt(p, force) {
   const c = melt.getContext('2d');
   c.setTransform(dpr, 0, 0, dpr, 0, 0);
   c.clearRect(0, 0, w, h);
-  const css = getComputedStyle(root), [bulk, mine, dim, fg] = ['--bulk', '--mine', '--dim', '--fg'].map(n => css.getPropertyValue(n).trim());
+  const css = getComputedStyle(root), [bulk, mine, dim] = ['--bulk', '--mine', '--dim'].map(n => css.getPropertyValue(n).trim());
   const cols = big ? 22 : 12, rows = Math.ceil(MANY / cols), bw = Math.min(w / cols, h / rows / 1.4), bh = bw * 1.4, gx = (w - bw * cols) / 2, gy = (h - bh * rows) / 2, gap = bw * .12;
   const place = i => [gx + i % cols * bw + gap / 2, gy + Math.floor(i / cols) * bh + gap / 2, bw - gap, bh - gap];
-  const outline = (x, y, a, b) => { c.strokeStyle = dim; c.lineWidth = 2; c.strokeRect(x + 1, y + 1, Math.max(0, a - 2), Math.max(0, b - 2)); };
-  c.font = `600 ${parseFloat(css.fontSize)}px "Albert Sans", sans-serif`;
-  c.textBaseline = 'top';
-  const say = (t, x, y) => { c.fillStyle = fg; c.fillText(t, x, y); };
+  const outline = (x, y, a, b, colour = dim, line = 2) => { c.strokeStyle = colour; c.lineWidth = line; c.strokeRect(x + line / 2, y + line / 2, Math.max(0, a - line), Math.max(0, b - line)); };
   const note = $('.key span');
   if (still()) {
     note.style.opacity = 1;
@@ -259,19 +262,15 @@ function drawMelt(p, force) {
     const k = big ? .78 : .68, s = bw * k, right = w;
     for (let i = 0; i < MANY; i++) { c.fillStyle = bulk; const [x, y, a, b] = place(i); c.fillRect((x - gx) * k, y, a * k, b); }
     for (let i = 0; i < FEW + ROUND; i++) {
-      const row = Math.floor(i / 4), at = [right - (4 - i % 4) * s, gy + row * bh + gap / 2 + (i < FEW ? 0 : bh), s - gap * k, bh - gap];
+      const row = Math.floor(i / 4), at = [right - (4 - i % 4) * s, gy + row * bh + gap / 2, s - gap * k, bh - gap];
       if (i < FEW) { c.fillStyle = mine; c.fillRect(...at); } else outline(...at);
     }
-    c.textAlign = 'right';
-    say('TermiPlay', right, gy + bh + 2);
-    ['the terminal', 'window'].forEach((t, i) => say(t, right, gy + 5 * bh + 4 + i * parseFloat(css.fontSize) * 1.25));
-    c.textAlign = 'left';
     return;
   }
   // The blocks start to come while the stage is still arriving.
   const r = proof.getBoundingClientRect(), early = innerHeight * .7, fill = clamp((68 - r.top + early) / (early + (r.height - innerHeight) * .15)) * MANY;
-  // One after the other: the heavy blocks go, the others take their colours, their names come and go, and only then they travel.
-  const drain = smooth((p - .16) / .25) * (MANY - FEW - ROUND), sort = smooth((p - .41) / .06), move = smooth((p - .46) / .05), names = smooth((p - .49) / .04) * (1 - smooth((p - .61) / .04)), flat = smooth((p - .65) / .14), open = smooth((p - .77) / .2);
+  // One after the other: the heavy blocks go and leave faint outlines, the others take their colours, and after a while they travel.
+  const drain = smooth((p - .16) / .25) * (MANY - FEW - ROUND), sort = smooth((p - .41) / .06), faint = .45 * (1 - smooth((p - .6) / .06)), flat = smooth((p - .65) / .14), open = smooth((p - .77) / .2);
   // The window they become. On phones it is the queue and the player below it, large enough to read.
   const wide = big ? W : 38, cell = big ? Math.min((w - 4) / W, (h - 4) / H / 2) : (w - 4) / wide, row = cell * 2, from = big ? 0 : 2, below = big ? 6 : 4, above = big ? 36 : Math.min(15, Math.floor((h - 4) / row) - below), high = above + below;
   const ww = wide * cell, wh = high * row, wx = (w - ww) / 2, wy = (h - wh) / 2, ly = wy + (above + .5) * row;
@@ -289,13 +288,13 @@ function drawMelt(p, force) {
   note.textContent = 'One block is 4 MB';
   // From the last to the first, so the four of TermiPlay lie above the others.
   for (let i = MANY; i--;) {
-    const stays = i < FEW + ROUND, size = clamp(fill - i) * (stays ? 1 : 1 - clamp(drain - (MANY - 1 - i)));
-    if (size <= 0) continue;
+    const stays = i < FEW + ROUND, gone = stays ? 0 : clamp(drain - (MANY - 1 - i)), size = clamp(fill - i) * (1 - gone);
     let [x, y, a, b] = place(i);
+    if (gone && faint) { c.globalAlpha = gone * faint; outline(x, y, a, b, bulk, 1); }
+    if (size <= 0) continue;
     const go = to => { [x, y, a, b] = [x, y, a, b].map((v, n) => v + (to[n] - v) * flat); };
     c.globalAlpha = 1;
     if (!stays) { c.fillStyle = bulk; c.fillRect(x, y + b * (1 - size) / 2, a, b * size); continue; }
-    if (i >= FEW && !big) { const to = place(i - FEW + 2 * cols); x += (to[0] - x) * move; y += (to[1] - y) * move; }
     if (i < FEW) {
       const th = Math.max(3, row / 5);
       go([wx + i * ww / FEW, ly - th / 2, ww / FEW + .5, th]);
@@ -311,11 +310,6 @@ function drawMelt(p, force) {
     c.fillStyle = bulk;
     c.fillRect(x, y, a, b * size);
     if (i < FEW) { c.globalAlpha = left * sort; c.fillStyle = mine; c.fillRect(x, y, a, b * size); }
-  }
-  c.globalAlpha = names;
-  if (c.globalAlpha > 0) {
-    say('TermiPlay', place(0)[0], gy + bh + 2);
-    if (big) say('the terminal window', place(FEW)[0], gy + bh + 2); else say('the terminal window', place(0)[0], gy + 3 * bh + 2);
   }
   c.globalAlpha = 1;
 }
@@ -450,6 +444,7 @@ let held = null;
 function enter(at) {
   step = at;
   steps.forEach((s, i) => { s.classList.toggle('now', s === at); dots[i].tabIndex = s === at ? 0 : -1; if (s === at) dots[i].setAttribute('aria-current', 'step'); else dots[i].removeAttribute('aria-current'); });
+  field.canvas.hidden = at.dataset.name !== 'Search';
   if (!narrow.matches) tour.aim(at);
 }
 function follow() {
@@ -492,7 +487,7 @@ function phone() {
 
 // ---- arriving, once ----
 
-const waiting = [...all('#tour h2, #themes h2, #install h2, #inspired h2'), ...all('.rest, .picks, .wide table, .credits, .line')];
+const waiting = [...all('#tour h2, #themes h2, #install h2, #inspired h2'), ...all('.rest, .picks, .credits, .line')];
 all('.rest > .lists li, .credits div').forEach(e => e.style.setProperty('--i', [...e.parentElement.children].indexOf(e)));
 const arrive = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) { e.target.classList.remove('wait'); arrive.unobserve(e.target); } }), { rootMargin: '1000000px 0px -18% 0px' });
 const watch = new IntersectionObserver(es => es.forEach(e => {
@@ -512,10 +507,11 @@ addEventListener('click', e => {
   const a = e.target.closest('a[href^="#"]'), goal = a && $(a.hash);
   if (!goal || a.classList.contains('skip') || e.ctrlKey || e.metaKey || e.shiftKey) return;
   e.preventDefault();
+  unfold(goal);
   if (location.hash !== a.hash) history.pushState(null, '', a.hash);
-  const y = a.hash === '#top' ? 0 : goal.getBoundingClientRect().top + scrollY - (goal.matches('section') ? 60 : $('.top').offsetHeight + 24), head = $('h1, h2', goal) || goal;
+  const y = a.hash === '#top' ? 0 : goal.getBoundingClientRect().top + scrollY - (goal.matches('section') ? 60 : $('.top').offsetHeight + 24), head = $(goal.matches('details') ? 'summary' : 'h1, h2', goal) || goal;
   if (calm.matches) scrollTo(0, y); else glide(y);
-  head.tabIndex = -1;
+  if (head.tabIndex < 0) head.tabIndex = -1;
   head.focus({ preventScroll: true });
 });
 
