@@ -3444,7 +3444,9 @@ dependencies = [
  "unicode-width",
  "ureq",
  "windows",
+ "windows-collections",
  "windows-core",
+ "windows-future",
  "windows-sys 0.61.2",
  "zune-jpeg",
 ]
