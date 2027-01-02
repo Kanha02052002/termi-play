@@ -28,24 +28,30 @@
 })();
 </script>
 <link rel="stylesheet" href="style.css">
-<!-- In this order: first.js makes the buttons work, and the drawing comes after it. -->
-<script src="first.js" defer></script>
-<script src="screens.js" defer></script>
-<script src="site.js" defer></script>
+<!-- first.js makes the buttons work and then gets the drawing. A file that doesn't come is asked for once more; without it, the page is as it is without scripts. -->
+<link rel="preload" href="screens.js" as="script">
+<link rel="preload" href="site.js" as="script">
+<script>
+function again(s) {
+  var e = document.createElement('script');
+  e.src = s.src + '?again';
+  e.onerror = function () { document.documentElement.classList.add('plain'); };
+  document.head.append(e);
+}
+</script>
+<script src="first.js" defer onerror="again(this)"></script>
 <!-- Without scripts, what only works with them is left out, and window.png stands in for the drawn window. -->
-<noscript><style>canvas, .stage, .tries, .copy, .round, .themes, #sections a[href="#themes"] { display: none !important; } .walk { grid-template-columns: minmax(0, 1fr); } .walk li { min-height: 0; padding: 1rem 0; } .walk ol { padding: 0; } .top nav { flex-wrap: wrap; }</style></noscript>
+<noscript><style>canvas, .stage, .tries, .copy, .round, .themes, #sections a[href="#themes"] { display: none !important; } .walk { grid-template-columns: minmax(0, 1fr); } .walk li:nth-child(n) { min-height: 0; padding: 1rem 0; } .walk ol { padding: 0; } .top nav { flex-wrap: wrap; }</style></noscript>
 </head>
 <body>
 <a class="skip" href="#main">Skip to the content</a>
 <header class="top">
   <a class="brand" href="#top" aria-label="TermiPlay, to the top"><img src="mark.svg" alt="" width="30" height="30"><span>TermiPlay</span></a>
   <nav id="sections" aria-label="Sections">
-    <a href="#problem">Problem</a>
-    <a href="#proof">Measured</a>
-    <a href="#tour">What you get</a>
+    <a href="#proof">Memory</a>
+    <a href="#tour">Features</a>
     <a href="#themes">Themes</a>
     <a href="#limits">Limits</a>
-    <a href="#inspired">Inspired by</a>
   </nav>
   <button class="menu" type="button" aria-expanded="false" aria-controls="sections">Sections</button>
   <button class="round pause" type="button" aria-label="Pause the moving pictures" title="Pause the moving pictures">
@@ -62,13 +68,13 @@
 <section class="hero" id="top">
   <div class="words">
     <h1>Spotify and YouTube in one small terminal player</h1>
-    <p>TermiPlay searches Spotify and YouTube and plays both in one queue, next to your own music files. It runs in the terminal, the text window Windows already has.</p>
+    <p>For people who listen while they work: TermiPlay searches Spotify and YouTube and plays both in one queue, next to your own music files. It runs in the terminal, the text window Windows already has.</p>
     <p class="premium">Spotify's own sound needs Spotify Premium. Without it, those songs play from YouTube. Not made or approved by Spotify or YouTube. <a href="#rules">Read the risk</a></p>
+    <p class="how">To install, paste this line into PowerShell:</p>
     <div class="line quick"><code>irm https://raw.githubusercontent.com/Kanha02052002/termi-play/main/setup.ps1 | iex</code><button type="button" class="copy">Copy</button></div>
-    <div class="next"><p class="cost"><b>Free and open source,</b> for 64-bit Windows. It installs from GitHub, without administrator rights.</p>
-      <div class="steps"><p role="status">Copy the line, then:</p>
-      <ol><li>Press the Windows key, type <kbd>PowerShell</kbd>, press <kbd>Enter</kbd>.</li><li>Paste with <kbd>Ctrl</kbd>+<kbd>V</kbd>.</li><li>Press <kbd>Enter</kbd>.</li></ol></div></div>
-    <p class="acts"><a class="main" href="#install">Install on Windows</a><button class="main send" type="button" hidden>Send myself the link</button><a class="more what" href="#by-hand">Install from a file</a><a class="more" href="https://github.com/Kanha02052002/termi-play">See the source</a></p>
+    <div class="doing"><ol><li><kbd>Windows</kbd> key, type <kbd>PowerShell</kbd>, <kbd>Enter</kbd></li><li>Paste: <kbd>Ctrl</kbd>+<kbd>V</kbd></li><li><kbd>Enter</kbd>, and wait a minute or two</li><li>Open TermiPlay from the Start menu</li></ol>
+      <p>It installs TermiPlay and up to two free helpers, and checks their downloads. <a href="https://github.com/Kanha02052002/termi-play/blob/main/setup.ps1">Read the script</a></p></div>
+    <div class="acts"><a class="main" href="#install">Install on Windows</a><button class="main send" type="button" hidden>Send myself the link</button><a class="more what" href="#by-hand">Install from a file</a><a class="more" href="https://github.com/Kanha02052002/termi-play">See the source</a><p class="cost"><b>Free and open source,</b> for 64-bit Windows, without administrator rights</p></div>
     <p class="other" hidden>This looks like another system. TermiPlay only works on Windows for now.</p>
     <p class="vh said" role="status" aria-live="polite"></p>
   </div>
@@ -101,18 +107,18 @@
   </div>
 </section>
 
-<section class="proof" id="proof" aria-label="Memory, measured">
+<section class="proof" id="proof" aria-label="Memory">
   <div class="hold">
     <div class="figures">
-      <p class="them"><b>467 MB</b> Chrome, one YouTube tab <small>In a browser that is open anyway, one more tab adds less.</small></p>
-      <p class="us"><b>62 MB</b> <span><i></i>15 TermiPlay</span> <span><i class="its"></i>+ 47 its window</span></p>
+      <p class="them"><b>467 MB</b> Chrome, one YouTube tab <small>One more tab in an open browser should add less. We didn't measure that.</small></p>
+      <p class="us"><b>62 MB</b> <span><i></i>15 TermiPlay</span> <span><i class="its"></i>+ 47 its window</span> <small>While playing. For a few seconds while it looks up a song, up to about 120.</small></p>
     </div>
-    <canvas class="melt" role="img" aria-label="Of 117 blocks of 4 megabytes for Chrome, faint outlines stay behind, and 16 blocks are left: 4 solid ones for TermiPlay and 12 outlined ones for the terminal window around it. The four become the progress line of the player, and the outlined ones become the frame of its window."></canvas>
+    <canvas class="melt" role="img" aria-label="Of 117 blocks of 4 megabytes for Chrome, faint outlines stay behind, and 16 blocks are left: 4 solid ones for TermiPlay and 12 outlined ones for the terminal window around it. The four become the progress line of the player, and the outlined ones become the frame around it."></canvas>
     <p class="key"><span>One block is 4 MB</span></p>
   </div>
 </section>
 <section class="method" aria-label="How it was measured">
-  <p class="lead">A YouTube song starts after 3 to 6 seconds, and at 100% volume nothing crackles.</p>
+  <p class="lead">A YouTube song starts after 3 to 6 seconds.</p>
   <p>Same song, same PC, 2 January 2027.</p>
   <details class="how-measured" id="measured"><summary>How it was measured</summary>
   <table>
@@ -120,7 +126,7 @@
       <tr><th scope="row">Chrome, one YouTube tab</th><td>467 MB</td><td>The lowest; it went up to 583. Chrome 159, running without a window for the test, with the video playing. A fresh profile and no other tabs.</td></tr>
       <tr><th scope="row">TermiPlay, the same song</th><td>15 MB</td><td>The highest; it went down to 11.</td></tr>
       <tr><th scope="row">The terminal window</th><td>47 MB</td><td>About. Windows Terminal with four tabs, open for a day. Yours can need less or more, and a new window can need more too.</td></tr>
-      <tr><th scope="row">TermiPlay, while it looks a song up</th><td>72 MB</td><td>The most, with its helper, for a few seconds. About 88 on a PC without Python.</td></tr>
+      <tr><th scope="row">TermiPlay, while it looks a song up</th><td>72 MB</td><td>The most, with its helper, for a few seconds; it was 67 at the least. With the window that makes about 120. On a PC without Python it is about 88, and 135 with the window.</td></tr>
     </tbody>
   </table>
   <p>Only memory of their own is counted, the kind Task Manager shows. With memory it shares with other programs, TermiPlay has about 43 MB right after a song starts and about 12 MB half a minute later, when Windows has taken back what it doesn't use.</p>
@@ -136,13 +142,13 @@
       <div class="lens"><canvas class="screen" data-screen="4" data-cell="20" role="img" aria-label="A close view of the part of TermiPlay described beside it"></canvas></div>
     </div>
     <ol>
-      <li data-name="Search" data-to="4" data-view="37,2,76,23" data-near="16,0,43,1 37,2,43,17"><h3>One search for both</h3><p>Type a song or paste a link. Spotify, YouTube and your saved songs answer on one page, each song with its logo.</p></li>
-      <li data-name="Playlists" data-to="3" data-view="37,2,76,16" data-near="37,2,36,16"><h3>Playlists that mix services</h3><p>A Spotify song can sit right after a YouTube one, and your own files fit in too. Bring your Spotify playlists, also without Premium: copy one in the Spotify app, or drop in a file with all of them.</p></li>
+      <li data-name="Search" data-to="4" data-view="37,4,76,21" data-near="16,0,43,1 37,4,43,15"><h3>One search for both</h3><p>Type a song or paste a link. Spotify, YouTube and your saved songs answer on one page, each song with its logo.</p></li>
+      <li data-name="Playlists" data-to="3" data-view="37,4,76,14" data-near="37,4,36,14"><h3>Playlists that mix services</h3><p>A Spotify song can sit right after a YouTube one, and your own files fit in too. Bring your Spotify playlists, also without Premium: copy one in the Spotify app, or drop in a file with all of them.</p></li>
       <li data-name="Karaoke" data-to="2" data-view="37,2,46,16" data-near="37,1,40,18" class="swap"><h3>Karaoke and practice</h3><p>The singer gets quieter, and the lyrics open in the middle. To learn a part, mark where it starts and ends, and it repeats, slower or higher if you like.</p>
         <div class="tries" role="radiogroup" aria-label="Karaoke or practice"><button type="button" role="radio" aria-checked="true" data-to="2" data-view="37,2,46,16" data-near="37,1,40,18">Karaoke</button><button type="button" role="radio" aria-checked="false" tabindex="-1" data-to="13" data-view="37,2,76,9" data-near="37,2,39,5">Practice</button></div></li>
-      <li data-name="Describe" data-to="14" data-view="37,2,76,19" data-near="37,4,38,1 37,8,38,13"><h3>Describe what you want to hear</h3><p>Type, in English, “calm, no singing, 25 minutes”. TermiPlay makes a queue from the songs you have played. It knows mood, tempo and length, but not kinds of music such as rock. Whether somebody sings is often a guess.</p></li>
+      <li data-name="Describe" data-to="14" data-view="37,2,76,21" data-near="37,4,38,1 37,9,38,14"><h3>Describe what you want to hear</h3><p>Type, in English, “calm, slow, 25 minutes”. TermiPlay makes a queue from the songs you have played. It knows mood, tempo and length, but not kinds of music such as rock. Whether somebody sings is often a guess.</p></li>
       <li data-name="My room" data-to="1" data-view="37,2,76,29" data-near="52,20,48,11"><h3>Put the sound around you</h3><p>Twelve ready-made surround modes, from a small room to a cathedral. Or My room: a map with your head in the middle. Drag the voice, left, right and bass to where you want them, and let them circle or swing.</p></li>
-      <li data-name="Visualizers" data-to="0" data-view="114,2,46,17" data-near="114,3,46,12" class="swap"><h3>Something to watch</h3><p>Twenty-four visualizers follow the drums and the voice, and a new one can come with every song. Below them the lyrics move with the song; click a line to jump there.</p>
+      <li data-name="Visualizers" data-to="0" data-view="114,2,46,13" data-near="114,3,46,12" class="swap"><h3>Something to watch</h3><p>Twenty-four visualizers follow the drums and the voice, and a new one can come with every song. Below them the lyrics move with the song; click a line to jump there.</p>
         <div class="tries" role="radiogroup" aria-label="Visualizers"><button type="button" role="radio" aria-checked="true" data-to="0">Bars</button><button type="button" role="radio" aria-checked="false" tabindex="-1" data-to="6">Sunburst</button><button type="button" role="radio" aria-checked="false" tabindex="-1" data-to="7">Skyline</button><button type="button" role="radio" aria-checked="false" tabindex="-1" data-to="8">Fire</button><button type="button" role="radio" aria-checked="false" tabindex="-1" data-to="9">Ridges</button><button type="button" role="radio" aria-checked="false" tabindex="-1" data-to="10">Globe</button><button type="button" role="radio" aria-checked="false" tabindex="-1" data-to="11">Sea</button><button type="button" role="radio" aria-checked="false" tabindex="-1" data-to="12">Sunset</button></div></li>
     </ol>
   </div>
@@ -151,11 +157,12 @@
     <div class="lists">
       <div><h4>Sound</h4>
         <ul>
-          <li>One volume for everything, up to 200%, with loud moments held back before they break up</li>
+          <li>One volume for everything, up to 200%; above 100% a limiter holds loud moments back</li>
           <li>An equalizer with ten bands, ready-made settings, balance and stereo width</li>
         </ul></div>
       <div><h4>Songs and playlists</h4>
         <ul>
+          <li>Your own MP3, FLAC, M4A, AAC, OGG and WAV files</li>
           <li>All of YouTube as sound: search videos, channels and playlists, and follow channels without an account</li>
           <li>Open Apple Music's public lists or your exported library, and hear the songs from YouTube or Spotify</li>
         </ul></div>
@@ -170,7 +177,7 @@
           <li>No telemetry</li>
         </ul></div>
     </div>
-    <details><summary>Everything it does</summary>
+    <details><summary>12 more features</summary>
     <div class="lists">
       <div><h4>Sound</h4>
         <ul>
@@ -179,7 +186,6 @@
         </ul></div>
       <div><h4>Songs and playlists</h4>
         <ul>
-          <li>Play your own MP3, FLAC, M4A, AAC, OGG and WAV files</li>
           <li>Save YouTube songs you have the right to keep, with cover and lyrics</li>
           <li>Find the best version of a song, and replace songs that no longer play</li>
           <li>Explore new songs, charts and moods</li>
@@ -219,7 +225,7 @@
     </dl>
     <dl>
         <dt id="trying">Still being tried</dt><dd><ul><li>Listen together, also its Bluetooth link: not yet between two real PCs</li><li>The signed-in pages of All of YouTube: not yet with a real account</li></ul></dd>
-        <dt>It needs more memory at times</dt><dd>While it looks a song up, for a few seconds: <a href="#measured">how much</a>.</dd>
+        <dt>It needs more memory at times</dt><dd>For a few seconds, while it looks up a song: up to about 120&nbsp;MB with its window. <a href="#measured">How it was measured</a></dd>
         <dt>Windows only, for now</dt><dd>A Mac version is being worked on and isn't ready.</dd>
     </dl>
   </div>
@@ -233,7 +239,7 @@
     <dl>
         <dt>Karaoke leaves a part of the voice</dt><dd>It needs a song with the voice in the middle. Other instruments in the middle get quieter too, and mono songs stay as they are.</dd>
         <dt>Mixing on the beat often isn't possible</dt><dd>Both songs need a clear beat and close speeds, and TermiPlay must have heard them before or find them on this PC. Otherwise you get the ordinary fade.</dd>
-        <dt>Pictures need the right terminal</dt><dd>Covers and icons show in Windows Terminal. Older consoles get words instead, and Hindi text can look oddly spaced.</dd>
+        <dt>Pictures need the right terminal</dt><dd>Covers and icons show in Windows Terminal. Older consoles get words instead.</dd>
     </dl>
   </div></details>
 </section>
@@ -246,7 +252,7 @@
     <details class="pc" open><summary>What you'll do on your PC</summary>
     <div class="line"><code>irm https://raw.githubusercontent.com/Kanha02052002/termi-play/main/setup.ps1 | iex</code><button type="button" class="copy">Copy</button></div>
     <div class="after">
-      <section class="doing" aria-label="What to do"><div class="steps"><p role="status">Copy the line, then:</p>
+      <section class="doing" aria-label="What to do"><div class="steps"><p>Copy the line, then:</p>
         <ol><li>Press the Windows key, type <kbd>PowerShell</kbd>, press <kbd>Enter</kbd>.</li><li>Paste with <kbd>Ctrl</kbd>+<kbd>V</kbd>.</li><li>Press <kbd>Enter</kbd>. It takes a minute or two.</li></ol></div>
         <p>To remove it, type <code>termi-play uninstall</code>.</p></section>
       <section aria-labelledby="first"><h3 id="first">Your first song</h3>
@@ -284,7 +290,9 @@
     </details>
   </div>
 </section>
+</main>
 
+<footer>
 <section class="inspired" id="inspired">
   <h2>Inspired by, and built on</h2>
   <dl class="credits">
@@ -298,11 +306,10 @@
       <div><dt><a href="https://sponsor.ajay.app">SponsorBlock</a></dt><dd>People marking where the talking starts, so the music doesn't stop.</dd></div>
   </dl>
 </section>
-</main>
-
-<footer>
+<div class="end">
   <p>Made by <a href="https://github.com/Kanha02052002">Kanha02052002</a>, who wanted one player instead of two. Everything else is in <a href="https://github.com/Kanha02052002/termi-play#readme">the guide</a>. Spotify, YouTube and the other names belong to their owners.</p>
   <a class="main" href="#install">Install TermiPlay</a>
+</div>
 </footer>
 </body>
 </html>

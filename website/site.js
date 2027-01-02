@@ -16,13 +16,10 @@ const unpack = screens => { for (const s of screens) if (s) s.cells = spread(s.r
 for (const g of S.groups) unpack(g.screens);
 // Only the first screen came with the page. The others come when it stands.
 function more() {
-  const e = document.createElement('script');
-  e.src = 'screens-more.js';
-  e.onload = () => {
+  get('screens-more.js', () => {
     S.groups.forEach((g, i) => { unpack(MORE_SCREENS[i]); g.screens.push(...MORE_SCREENS[i]); });
     for (const v of views) if (v.which) v.paint(v.look || look);
-  };
-  document.head.append(e);
+  }, () => root.classList.add('few'));
 }
 
 // A theme as the program has it: the pens of every cell, and its colours by role.
@@ -189,6 +186,9 @@ class Lens {
     // As high as these rows need, with the names above it and the search field on one screen.
     const { x, y, w, h } = this.cam, a = this.el.clientWidth, k = Math.min((a - 16) / (w * 10), (innerHeight - 240) / (h * 20)), b = h * 20 * k + 16, c = this.view.canvas.style;
     this.el.style.height = `${b + 2}px`;
+    // In the middle of the screen, as its text is, and never under the top line.
+    const stage = this.el.parentElement, tall = b + 2 + this.el.offsetTop - stage.firstElementChild.offsetTop;
+    stage.style.top = `${Math.max(88, (innerHeight + 68 - tall) / 2)}px`;
     c.transform = `translate(${(a - w * 10 * k) / 2}px, ${(b - h * 20 * k) / 2}px) scale(${k}) translate(${-x * 10}px, ${-y * 20}px)`;
     c.clipPath = `inset(${y * 20}px ${(W - x - w) * 10}px ${(H - y - h) * 20}px ${x * 10}px)`;
   }
@@ -271,17 +271,17 @@ function drawMelt(p, force) {
   const r = proof.getBoundingClientRect(), early = innerHeight * .7, fill = clamp((68 - r.top + early) / (early + (r.height - innerHeight) * .15)) * MANY;
   // One after the other: the heavy blocks go and leave faint outlines, the others take their colours, and after a while they travel.
   const drain = smooth((p - .16) / .25) * (MANY - FEW - ROUND), sort = smooth((p - .41) / .06), faint = .45 * (1 - smooth((p - .6) / .06)), flat = smooth((p - .65) / .14), open = smooth((p - .77) / .2);
-  // The window they become. On phones it is the queue and the player below it, large enough to read.
-  const wide = big ? W : 38, cell = big ? Math.min((w - 4) / W, (h - 4) / H / 2) : (w - 4) / wide, row = cell * 2, from = big ? 0 : 2, below = big ? 6 : 4, above = big ? 36 : Math.min(15, Math.floor((h - 4) / row) - below), high = above + below;
-  const ww = wide * cell, wh = high * row, wx = (w - ww) / 2, wy = (h - wh) / 2, ly = wy + (above + .5) * row;
+  // The player's bar they become, large enough to read: its left part, from the progress line down.
+  const wide = big ? 97 : 38, cell = Math.min((w - 4) / wide, (h - 4) / 9), row = cell * 2, high = 4.4;
+  const ww = wide * cell, wh = high * row, wx = (w - ww) / 2, wy = (h - wh) / 2, ly = wy + row / 2;
   if (open > 0) {
-    // Whole rows at a time, outwards from the line.
-    const up = Math.round(above * open), down = Math.round(below * open), { cw, ch } = hero;
-    const draw = (y, n, to, cols = wide) => { if (n > 0) c.drawImage(hero.canvas, 0, y * ch, cols * cw, n * ch, wx, wy + to * row, cols * cell, n * row); };
-    draw(from + above - up, up, above - up, big ? W : 37);
-    draw(36, big ? down : Math.min(3, down), above);
-    // The player's last row, as far as its words fit.
-    if (!big && down > 3) draw(39, 1, above + 3, 27);
+    const { cw, ch } = hero, show = Math.round(4 * open);
+    c.fillStyle = look.roles[0];
+    c.fillRect(wx, wy, ww, wh * open);
+    const draw = (y, n, cols) => { if (n > 0) c.drawImage(hero.canvas, 0, y * ch, cols * cw, n * ch, wx, wy + (y - 36) * row, cols * cell, n * row); };
+    // On phones the last row goes as far as its words fit.
+    draw(36, big ? show : Math.min(3, show), wide);
+    if (!big && show > 3) draw(39, 1, 27);
   }
   const left = 1 - smooth((open - .1) / .3);
   note.style.opacity = left;
