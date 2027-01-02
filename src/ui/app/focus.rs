@@ -583,6 +583,7 @@ impl App {
         (self.lyrics, self.lit_was, self.faded) = (None, None, None);
         self.talk.clear();
         self.all_talk.clear();
+        self.practice.part = None;
     }
 
     // ---- closing and opening the program ----

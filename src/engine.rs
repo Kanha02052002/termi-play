@@ -350,6 +350,20 @@ impl Engine {
         }
     }
 
+    /// Start, end or let go the part that is repeated.
+    pub fn mark(&mut self, m: crate::practice::Mark) {
+        if let Some(at) = self.out.mark(m) {
+            self.seek(at);
+        }
+    }
+
+    /// Repeat this part, which was marked before.
+    pub fn set_part(&mut self, from: f64, to: Option<f64>) {
+        if let Some(at) = self.out.set_part(from, to) {
+            self.seek(at);
+        }
+    }
+
     /// The sound of the playing song broke off.
     pub fn broke(&mut self, turn: u64, e: String, gone: bool) {
         if turn == self.turn {
@@ -358,6 +372,12 @@ impl Engine {
                 self.news.push(News::Failed(t.clone(), e, gone));
             }
             self.quiet();
+            // A part that is repeated comes from memory and would go on for ever, and one that was let go up to its end.
+            if self.out.repeats() || matches!(self.out.part(), Some((_, Some(_)))) {
+                self.turn = self.out.start(self.out.position());
+            } else {
+                self.out.mark(crate::practice::Mark::Off);
+            }
         }
     }
 
@@ -383,6 +403,9 @@ impl Engine {
     /// Look at the speakers now and then.
     pub fn watch(&mut self) {
         youtube::rest();
+        if let Some(at) = self.out.tidy() {
+            self.seek(at);
+        }
         if self.last.is_some() && !self.out.fading() {
             let p = self.last.take().unwrap();
             self.end(p);
@@ -437,6 +460,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::RATE;
 
     /// Needs the network: cargo test -- --ignored
     #[test]
@@ -447,6 +471,43 @@ mod tests {
             let id = elsewhere(&t).unwrap();
             println!("{title}: {:?}", youtube::one(&id).map(|v| format!("{} by {}, {} s", v[0].title, v[0].artist, v[0].secs)));
         }
+    }
+
+    /// A part that came from memory would go on for ever, and the key for it asks for a song that plays.
+    #[test]
+    fn a_song_that_breaks_off_lets_its_part_go() {
+        use crate::practice::Mark;
+        let (tx, _all) = channel();
+        let mut e = Engine::new(tx, Equalizer::default(), Surround::default(), 50);
+        let t = Track { service: Service::YouTube, id: "x".into(), title: "x".into(), artist: "x".into(), secs: 200, cover: None };
+        for ended in [true, false] {
+            let (to, _jumps) = channel();
+            e.turn = e.out.start(10.0);
+            e.now = Some((t.clone(), Player::YouTube(to, Arc::default())));
+            e.mark(Mark::Start);
+            if ended {
+                e.mark(Mark::End);
+            }
+            assert!(e.out.part().is_some());
+            e.broke(e.turn, "the connection".into(), false);
+            assert!(e.out.part().is_none() && !e.playing());
+            assert!((e.out.position() - 10.0).abs() < 0.01, "the place is kept for another try");
+        }
+        // One that was let go and would be played up to its end.
+        let (mut d, mut tone, mut out) = (crate::dsp::Dsp::new(RATE), crate::hearing::Tone::new(&e.out.desk()), vec![0.0; 8820]);
+        let (to, _jumps) = channel();
+        e.turn = e.out.start(10.0);
+        e.now = Some((t.clone(), Player::YouTube(to, Arc::default())));
+        assert!(e.out.feed().push(e.turn, &[0.1; 88200]));
+        e.mark(Mark::Start);
+        e.out.pull(&mut d, &mut tone, &mut out);
+        e.mark(Mark::End);
+        e.mark(Mark::Off);
+        assert!(e.out.repeats());
+        e.broke(e.turn, "the connection".into(), false);
+        assert!(!e.out.repeats());
+        e.out.pull(&mut d, &mut tone, &mut out);
+        assert!(out[2000..].iter().all(|x| *x == 0.0), "it is silent");
     }
 
     #[test]

@@ -292,8 +292,6 @@ impl Moment {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Move {
     Stay,
-    /// Play this many times as fast.
-    Pace(f32),
     /// Go to this place.
     Jump(f64),
     /// Jumps lead nowhere near. It stays as it is until the next song.
@@ -304,6 +302,11 @@ pub enum Move {
 const FAR: f64 = 0.3;
 /// Milliseconds between two jumps; twice as many after every jump that led to the wrong place.
 const REST: f64 = 3000.0;
+/// Closer than FAR it plays up to 2% faster or slower. That begins when it is NEAR or more apart, and ends when it is right.
+const NEAR: f64 = 0.015;
+const RIGHT: f64 = 0.004;
+/// Seconds over which the measured places are evened out: one alone can be 10 ms beside the truth.
+const EVEN: f64 = 1.0;
 /// So many such jumps, and it is enough.
 const TRIES: u32 = 3;
 /// Milliseconds until the sound has to go on after a jump, and after a start.
@@ -330,9 +333,11 @@ pub struct Keeper {
     /// Jumps in a row that led to the wrong place.
     wrong: u32,
     enough: bool,
-    /// The next step goes as near as it can.
-    tuned: bool,
-    paced: bool,
+    /// How much faster than normal it plays now: 0 is exactly as the song is.
+    fine: f64,
+    /// How far ahead of the room it is, evened out, and when that was looked at.
+    off: Option<f64>,
+    seen: f64,
 }
 
 impl Keeper {
@@ -361,23 +366,39 @@ impl Keeper {
                 }
             }
         }
-        if off.abs() > if self.tuned { 0.015 } else { FAR } {
+        if off.abs() > FAR {
+            self.plain();
             if self.enough || t < self.rest {
                 return Move::Stay;
             }
             self.way = Some(Way { since: t, want, low: f64::MAX, jump: true });
-            (self.jumped, self.rest, self.paced, self.tuned) = (Some(t), t + REST, false, false);
+            (self.jumped, self.rest) = (Some(t), t + REST);
             return Move::Jump((want + self.late).max(0.0));
         }
         if t > self.rest + 10_000.0 {
             self.wrong = 0;
         }
-        // At most 2% faster or slower, and back to normal when it is close.
-        if off.abs() > if self.paced { 0.01 } else { 0.03 } {
-            self.paced = true;
-            return Move::Pace((1.0 - off / 5.0).clamp(0.98, 1.02) as f32);
-        }
-        if std::mem::take(&mut self.paced) { Move::Pace(1.0) } else { Move::Stay }
+        let secs = ((t - std::mem::replace(&mut self.seen, t)) / 1000.0).clamp(0.0, 1.0);
+        // What the speed has changed since is known, so only the rest is evened out and nothing lags behind.
+        let e = self.off.map_or(off, |e| {
+            let e = e + self.fine * secs;
+            e + (off - e) * (1.0 - (-secs / EVEN).exp())
+        });
+        self.off = Some(e);
+        let enough = if self.fine == 0.0 { NEAR } else { RIGHT };
+        self.fine = if e.abs() < enough { 0.0 } else { (-e / 2.0).clamp(-0.02, 0.02) };
+        // In steps, so that the player isn't told something new all the time.
+        self.fine = (self.fine * 1000.0).round() / 1000.0;
+        Move::Stay
+    }
+
+    /// How many times as fast it should play now: 0.98 to 1.02, and exactly 1 when all is well.
+    pub fn pace(&self) -> f64 {
+        1.0 + self.fine
+    }
+
+    fn plain(&mut self) {
+        (self.fine, self.off) = (0.0, None);
     }
 
     /// Another song starts here.
@@ -387,13 +408,13 @@ impl Keeper {
 
     /// Somebody set by ear how late the speakers are, and wants to hear it.
     pub fn tune(&mut self) {
-        self.soon();
-        self.tuned = true;
+        self.plain();
     }
 
     /// A pause, or the end of one. However often that happens, jumps keep their distance.
     pub fn pause(&mut self) {
-        (self.way, self.paced) = (None, false);
+        self.way = None;
+        self.plain();
     }
 
     /// The user did something here, so the next jump needn't wait long.
@@ -684,9 +705,11 @@ mod tests {
                     (at, stuck) = (to - l.min(0.0), l.max(0.0));
                     r.jumps += 1;
                 }
-                Move::Pace(p) if can => pace = p as f64,
                 Move::Enough => r.enough = true,
-                _ => {}
+                Move::Stay => {}
+            }
+            if can {
+                pace = k.pace();
             }
         }
         r.off = at - want;
@@ -699,11 +722,34 @@ mod tests {
             for start in [0.0, 49.5, 80.0] {
                 for can in [false, true] {
                     let r = run(|_| late, can, start);
-                    assert!(r.off.abs() <= if can { 0.05 } else { FAR } && (1..=2).contains(&r.jumps) && !r.enough, "late {late} from {start}, speed {can}: {} after {}", r.off, r.jumps);
+                    assert!(r.off.abs() <= if can { NEAR } else { FAR } && (1..=2).contains(&r.jumps) && !r.enough, "late {late} from {start}, speed {can}: {} after {}", r.off, r.jumps);
                 }
             }
         }
         assert_eq!(run(|_| 0.0, false, 50.2).jumps, 0, "near enough without a jump");
+    }
+
+    /// Measured places are up to 10 ms beside the truth. Once it is near, the speed stays alone.
+    #[test]
+    fn a_small_gap_closes_without_a_jump_and_without_hunting() {
+        for start in [0.2, -0.2, 0.29, 0.05, 0.0] {
+            let (mut k, mut r, mut off, mut near, mut turns) = (Keeper::default(), Dice(5), start, 0.0, Vec::new());
+            for i in 0..20_000 {
+                let (t, was) = (i as f64 * 30.0, k.pace());
+                let noise = r.up_to(2001) as f64 / 100_000.0 - 0.01;
+                assert_eq!(k.step(50.0 + t / 1000.0, 50.0 + t / 1000.0 + off + noise, t), Move::Stay, "no jump");
+                assert!((0.98..=1.02).contains(&k.pace()));
+                off += (k.pace() - 1.0) * 0.03;
+                if off.abs() > 0.05 {
+                    near = t;
+                }
+                if (was == 1.0) != (k.pace() == 1.0) {
+                    turns.push(t);
+                }
+            }
+            assert!(near < 13_000.0 && off.abs() < 0.015 && k.pace() == 1.0, "{start}: {off}, {near}");
+            assert!(turns.len() <= 2 && turns.iter().all(|t| *t < 30_000.0), "{start}: {turns:?}");
+        }
     }
 
     #[test]

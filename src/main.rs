@@ -18,6 +18,7 @@ mod media;
 mod model;
 mod net;
 mod playlist;
+mod practice;
 mod queue;
 mod remote;
 mod repair;
@@ -540,7 +541,10 @@ impl Main {
         let mut drawn = Instant::now() - CLOSEST;
         loop {
             // Sleep until something happens or the next frame is due.
-            let first = match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+            let wait = due.saturating_duration_since(Instant::now());
+            // A long part has to jump back at its end.
+            let wait = self.engine.out.until_again().map_or(wait, |s| wait.min(Duration::from_secs_f64(s.max(0.004))));
+            let first = match rx.recv_timeout(wait) {
                 Ok(m) => Some(m),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -562,6 +566,9 @@ impl Main {
             }
             if self.engine.playing() && self.app.pending.is_none() {
                 self.app.at = self.engine.out.position();
+                self.app.practice.part = self.engine.out.part();
+            } else if !self.engine.playing() {
+                self.app.practice.part = None;
             }
             self.together();
             if (self.app.stage_seen() || self.app.glowing()) && self.app.sounding() && self.app.set.effects != "off" {
@@ -661,7 +668,7 @@ impl Main {
 
             if let Some(p) = &self.panel {
                 let a = &self.app;
-                p.show(a.now().filter(|_| self.engine.playing()).map(|t| media::Now { title: &t.title, artist: &t.artist, cover: t.cover.as_deref(), secs: t.secs as f64, at: a.at, playing: a.means_to_play() }).as_ref());
+                p.show(a.now().filter(|_| self.engine.playing()).map(|t| media::Now { title: &t.title, artist: &t.artist, cover: t.cover.as_deref(), secs: t.secs as f64, at: a.at, playing: a.means_to_play(), rate: a.pace() }).as_ref());
             }
             let fps = self.app.rate();
             pace.step("media keys");
@@ -696,7 +703,7 @@ impl Main {
                     if fps < 12 { next.min(now + Duration::from_secs_f64(self.app.focus_due() / 1000.0)) } else { next }
                 } else {
                     // Wake when the clock on screen changes.
-                    let tick = if self.app.sounding() { 1000.0 - (self.app.at.fract() * 1000.0) } else { 1000.0 };
+                    let tick = if self.app.sounding() { (1000.0 - self.app.at.fract() * 1000.0) / self.app.pace() } else { 1000.0 };
                     now + Duration::from_secs_f64(self.app.due().min(tick + 5.0) / 1000.0)
                 };
             }
@@ -822,6 +829,10 @@ impl Main {
                 }
             }
             Cmd::Volume(v) => self.engine.out.set_volume(v),
+            Cmd::Mark(m) => self.engine.mark(m),
+            Cmd::Pace(speed, pitch) => self.engine.out.set_pace(speed as f64 / 100.0, pitch as f64),
+            Cmd::Part(from, to) => self.engine.set_part(from, to),
+            Cmd::Fine(f) => self.engine.out.set_fine(f),
             Cmd::Equalizer => self.engine.set_equalizer(&self.app.set.equalizer.clone()),
             Cmd::Warm => self.aside(|_| youtube::warm()),
             Cmd::Hint(seq, text) => self.aside(move |tx| {

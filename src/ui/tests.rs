@@ -141,7 +141,7 @@ fn nothing_breaks_or_moves_over_many_actions() {
 }
 
 fn many_actions(pics: bool, w: usize, h: usize) {
-    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGPB/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}RNyC";
+    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGPB/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}RNyXXXYC";
     let mut a = app();
     // Half of the runs show all of YouTube on its page.
     a.set.tube.all = pics;

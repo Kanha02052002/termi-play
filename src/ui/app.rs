@@ -7,6 +7,7 @@ mod hearing;
 mod mend;
 mod pages;
 pub mod together;
+mod practice;
 mod focus;
 use crate::bring;
 pub mod tube;
@@ -167,6 +168,14 @@ pub enum Cmd {
     Hearing,
     /// Get the speakers ready for the tones.
     HearingTest,
+    /// Start, end or let go a repeated part, here.
+    Mark(crate::practice::Mark),
+    /// Speed in percent, pitch in half steps.
+    Pace(i32, i32),
+    /// A part that is repeated again after a room, in seconds.
+    Part(f64, Option<f64>),
+    /// A little faster or slower than that, to stay beside the room. 1 is normal.
+    Fine(f64),
     /// Nothing plays or gets ready any more.
     Stop,
     /// A page of all of YouTube, or what comes after this key.
@@ -275,6 +284,9 @@ pub enum SetRow {
     Effects,
     Turns,
     Ambient,
+    Speed,
+    Pitch,
+    Loop,
     Focus(crate::focus::Length),
 }
 
@@ -323,6 +335,8 @@ pub enum Mode {
     /// The copies of a song, best first.
     Best,
     Hearing,
+    /// Speed, pitch and a repeated part.
+    Practice,
     /// Work and breaks in turns.
     Focus,
 }
@@ -792,6 +806,7 @@ pub struct App {
     /// The colours of the cover, and the light around the edges.
     pub ambient: super::ambient::Ambient,
     pub hear: Hear,
+    pub practice: practice::Practice,
     /// The focus timer, and what it did to the music.
     rounds: focus::Rounds,
 }
@@ -955,6 +970,7 @@ impl App {
             karaoke_opened: false,
             over: false,
             hear: Hear::default(),
+            practice: Default::default(),
             rounds: Default::default(),
             set,
             library,
@@ -1173,6 +1189,7 @@ impl App {
                 Mode::Broken => self.broken_rows(),
                 Mode::Best => self.best_rows(),
                 Mode::Hearing => self.hear_rows(),
+                Mode::Practice => self.practice_rows(),
                 Mode::Focus => self.focus_rows(),
             }),
         }
@@ -1865,7 +1882,7 @@ impl App {
     /// The song that is heard fades out when the next one starts.
     fn fade_over(&mut self) {
         if let (true, false, false, Some(now)) = (self.loaded, self.paused, self.over, self.now()) {
-            let left = if now.secs > 0 { (now.secs as f64 - self.at).max(0.0) } else { f64::MAX };
+            let left = if now.secs > 0 { (now.secs as f64 - self.at).max(0.0) / self.pace() } else { f64::MAX };
             self.cmds.push(Cmd::Fade((self.set.switch as f64).min(left) as f32));
         }
     }
@@ -2543,6 +2560,7 @@ impl App {
             Do::Sur(r) => self.surround_change(r, 1, None),
             Do::Find => self.open_search(),
             Do::Open(s, i) => self.open_guest(s, i),
+            Do::Set(r @ (SetRow::Speed | SetRow::Pitch | SetRow::Loop)) => self.practice_reset(r),
             Do::Set(r) => self.set_change(r, 1),
             Do::Tube(r) => self.tube_enter(r),
             Do::Saved(Some((t, Some(list)))) => self.save_songs(vec![t], &list),
@@ -3210,6 +3228,9 @@ impl App {
             Key::Char('O') => self.overlay(Mode::Manage),
             Key::Char('C') => self.show_together(),
             Key::Char('B') => self.find_best(),
+            Key::Char('X') => self.loop_key(),
+            Key::Char('Y') if self.as_it_is() => {}
+            Key::Char('Y') => self.overlay(Mode::Practice),
             Key::Char('N') => self.overlay(Mode::Focus),
             Key::Char('o') => match self.song() {
                 Some((t, _)) => {
@@ -3538,6 +3559,8 @@ impl App {
                 self.over = false;
                 self.paused = p.hold;
                 self.at = p.at;
+                self.practice.part = None;
+                self.part_again(&t);
                 self.misses = 0;
                 self.changed = self.t;
                 if p.hold {
@@ -3569,6 +3592,7 @@ impl App {
                     if self.now() == Some(&t) && self.loaded {
                         self.loaded = false;
                         self.paused = true;
+                        self.practice.part = None;
                         self.warn(format!("{why} Press space to try again."));
                     }
                     return;
@@ -3833,7 +3857,7 @@ impl App {
         }
         // The progress line moves one dot at a time.
         let secs = self.now().map_or(0, |t| t.secs).max(1);
-        let line = if self.sounding() { ((self.w * self.dots) as u32).div_ceil(secs).clamp(1, 30) } else { 0 };
+        let line = if self.sounding() { ((self.w * self.dots) as u32).div_ceil(secs).clamp(1, 30) * if self.practice.speed > 100 { 2 } else { 1 } } else { 0 };
         let line = if self.breathing() { line.max(15) } else { line };
         if self.pending.is_some() || self.waiting() { line.max(12) } else { line }
     }
@@ -3939,7 +3963,7 @@ impl App {
         }
         self.vol = near(self.vol, self.vol_goal(), 0.6, 80.0);
         if self.sounding() {
-            self.shown += ms / 1000.0;
+            self.shown += ms / 1000.0 * self.pace();
         }
         self.along(ms);
         let d = self.at - self.shown;
@@ -4000,7 +4024,7 @@ impl App {
         if self.pending.is_some() {
             return;
         }
-        let near_end = self.sounding() && self.now().is_some_and(|t| t.secs as f64 - self.at < 30.0);
+        let near_end = self.sounding() && self.now().is_some_and(|t| (t.secs as f64 - self.at) / self.pace() < 30.0);
         let want = match &self.rest {
             Some((t, since)) if !near_end => {
                 if self.t - since < self.rest_wait() {
@@ -4025,7 +4049,7 @@ impl App {
         let ask = self.asked.map_or(1000.0, |a| a + if self.hinted { SEARCH_WAIT } else { HINT_WAIT } - self.t);
         let rest = self.rest.as_ref().map_or(1000.0, |r| r.1 + self.rest_wait() - self.t);
         let line = match &self.lyrics {
-            Some(Lyrics::Timed(v)) if self.sounding() => v.iter().find(|l| l.at as f64 > self.at).map_or(1000.0, |l| (l.at as f64 - self.at) * 1000.0 + 5.0),
+            Some(Lyrics::Timed(v)) if self.sounding() => v.iter().find(|l| l.at as f64 > self.at).map_or(1000.0, |l| (l.at as f64 - self.at) * 1000.0 / self.pace() + 5.0),
             _ => 1000.0,
         };
         note.min(self.room_due()).min(self.focus_due()).min(ask).min(line).min(if rest > 0.0 { rest } else { 1000.0 }).clamp(10.0, 1000.0)
@@ -4072,6 +4096,8 @@ const HELP_A: &[(&str, &str)] = &[
     ("E  S", "equalizer, surround sound"),
     ("y", "karaoke: turn the singer down"),
     ("T", "stop after this song, or a sleep timer"),
+    ("X", "repeat a part: start, end, off"),
+    ("Y", "speed and pitch"),
     ("s  r", "shuffle, repeat"),
     ("in E", "hearing profile, for each ear"),
     ("N", "focus: work and breaks in turns"),

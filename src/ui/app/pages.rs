@@ -271,7 +271,7 @@ impl App {
         let mut o = vec![head("PLAYING")];
         o.extend([Fade, Switch, Endless, Skip, Lyrics].map(Row::Set));
         o.push(press('N', "Focus: work and breaks in turns"));
-        o.extend([press('E', "Equalizer"), press('S', "Surround sound"), press('y', if self.set.karaoke.on { "Turn karaoke off" } else { "Karaoke" }), Row::Set(Singer), Row::Blank, head("DOWNLOADS")]);
+        o.extend([press('E', "Equalizer"), press('S', "Surround sound"), press('y', if self.set.karaoke.on { "Turn karaoke off" } else { "Karaoke" }), Row::Set(Singer), press('Y', "Speed, pitch and repeating a part"), Row::Blank, head("DOWNLOADS")]);
         o.extend([Dir, Name, Folders, AtOnce, Exists, PlaySaved, Tags, Cover, Words].map(Row::Set));
         o.extend([Row::Blank, head("LOOK")]);
         o.extend([Density, Effects, Turns, Ambient].map(Row::Set));
@@ -304,6 +304,7 @@ impl App {
             SetRow::Focus(l) => s.focus.line(l),
             SetRow::Turns => ("New visualizer", match s.visualizer_turns.as_str() { "song" => "every song", "time" => "every 30 s", _ => "never" }.into(), "changes by itself"),
             SetRow::Ambient => ("Ambient light", self.ambient_set().into(), "the cover's colours around the edges: off, soft or full"),
+            SetRow::Speed | SetRow::Pitch | SetRow::Loop => self.practice_row(r),
         }
     }
 
@@ -343,6 +344,7 @@ impl App {
             SetRow::Words => s.saving.lyrics = !s.saving.lyrics,
             SetRow::Density => return self.job(Job::Density),
             SetRow::Effects => return self.next_effects(),
+            SetRow::Speed | SetRow::Pitch | SetRow::Loop => return self.practice_change(r, d),
             SetRow::Focus(l) => s.focus.change(l, d),
             SetRow::Turns => s.visualizer_turns = turn(["never", "song", "time"], match s.visualizer_turns.as_str() { "song" => "song", "time" => "time", _ => "never" }, v).into(),
             SetRow::Ambient => return self.next_ambient(d),
@@ -487,14 +489,15 @@ impl App {
             return;
         }
         let Some(now) = self.now().cloned() else { return };
-        self.listened += ms / 1000.0;
+        self.listened += ms / 1000.0 * self.pace();
         if !self.counted && history::counts(now.secs, self.listened) {
             self.counted = true;
             self.history.heard(&now, self.clock);
             self.cmds.push(Cmd::SaveHistory);
             self.show_history();
         }
-        if self.pending.is_some() || self.follows() {
+        // Whoever has marked where a part starts wants to hear the rest up to its end.
+        if self.pending.is_some() || self.follows() || self.looping() || matches!(self.practice.part, Some((_, None))) {
             return;
         }
         if self.set.skip {
@@ -509,7 +512,7 @@ impl App {
                 return self.say("Skipped a part without music.");
             }
         }
-        let left = now.secs as f64 - self.at;
+        let left = (now.secs as f64 - self.at) / self.pace();
         if now.secs == 0 || self.queue.repeat == Repeat::Song || self.sleep == Some(Sleep::AfterSong) {
             return;
         }

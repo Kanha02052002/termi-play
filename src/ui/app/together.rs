@@ -131,6 +131,8 @@ pub struct Together {
     tries: u8,
     missed: bool,
     keeper: Keeper,
+    /// The speed that the player was told, when it isn't normal.
+    fine: Option<f64>,
     /// The place it was put to while it is paused.
     parked: Option<f64>,
     /// When the room last let the music go on here.
@@ -204,6 +206,7 @@ impl App {
             self.together.on_at = None;
             if to {
                 // At once: a hearing test begins right after this.
+                self.nudge(1.0);
                 if let Some(p) = &mut self.pending {
                     p.hold = true;
                 }
@@ -218,10 +221,12 @@ impl App {
         self.follows()
     }
 
-    /// Play a little faster or slower: 1.0 is normal. False when this player can't, and then it only jumps.
-    /// The practice feature's stretching goes in here.
-    fn nudge(&mut self, _times: f32) -> bool {
-        false
+    /// Play a little faster or slower, with the same pitch: 1 is normal.
+    fn nudge(&mut self, times: f64) {
+        let to = (times != 1.0).then_some(times);
+        if std::mem::replace(&mut self.together.fine, to) != to {
+            self.cmds.push(Cmd::Fine(times));
+        }
     }
 
     fn order(&mut self, o: Order) {
@@ -418,9 +423,7 @@ impl App {
                 let d = if n == Near::Earlier { SHIFT } else { -SHIFT };
                 self.set.room_late = self.set.room_late.saturating_add(d).clamp(-MOST, MOST);
                 self.cmds.push(Cmd::Save);
-                if !self.nudge(1.0) {
-                    self.together.keeper.tune();
-                }
+                self.together.keeper.tune();
             }
             Near::Leave => {
                 let m = match self.together.part {
@@ -478,7 +481,8 @@ impl App {
         match e {
             News::Open(code, at) => {
                 (self.together.part, self.together.code, self.together.at) = (Part::Host, code, at);
-                self.say("The room is open. Tell the others its code.");
+                let more = self.practice_away();
+                self.say(format!("The room is open. Tell the others its code.{more}"));
             }
             News::Where(at) => self.together.at = at,
             News::Newest(l) => l.take().into_iter().for_each(|e| self.together_news(n, e)),
@@ -489,7 +493,8 @@ impl App {
             }
             News::In => {
                 self.together.part = Part::Guest;
-                self.say("You are in the room.");
+                let more = self.practice_away();
+                self.say(format!("You are in the room.{more}"));
             }
             News::People(v, you) => (self.together.names, self.together.you) = (v, you),
             News::Joined(name) => {
@@ -746,6 +751,9 @@ impl App {
         if std::mem::take(&mut self.ended) {
             self.together.away = true;
         }
+        if self.together.begun != Some(m.turn) || m.song.is_none() || self.pending.is_some() || !self.loaded || self.paused || !m.playing || self.together.away {
+            self.nudge(1.0);
+        }
         let Some(song) = &m.song else {
             self.together.begun = None;
             return self.hush_song();
@@ -795,7 +803,7 @@ impl App {
         let end = self.now().map_or(0, |t| t.secs) as f64;
         // This version is shorter, or nearly over.
         if (end > 0.0 && want >= end - 1.5) || self.together.away {
-            return;
+            return self.nudge(1.0);
         }
         if !play {
             // Once is enough: what the speakers say about a place they don't play yet may differ.
@@ -806,10 +814,11 @@ impl App {
             return;
         }
         self.together.parked = None;
-        match self.together.keeper.step(want, at, self.t) {
+        let to = self.together.keeper.step(want, at, self.t);
+        self.nudge(self.together.keeper.pace());
+        match to {
             Move::Enough => self.say("Jumps take too long here to stay close to the room. It stays a little apart until the next song."),
             Move::Jump(to) => self.seek(to),
-            Move::Pace(p) => _ = self.nudge(p),
             Move::Stay => {}
         }
     }
@@ -870,17 +879,26 @@ impl App {
         self.together.left.extend(left.into_iter().filter(|l| l.2.is_finite() && l.2 > 0.0));
     }
 
+    /// The song that plays on after a room is the one from before it, or another one.
+    fn same_song_again(&mut self) {
+        if let Some(t) = self.now().cloned().filter(|_| self.loaded && self.pending.is_none()) {
+            self.part_again(&t);
+        }
+    }
+
     /// Out of any room. The guest's own queue is back, and the song that is heard plays on before it. True when there is music.
     fn leave_room(&mut self) -> bool {
+        self.nudge(1.0);
         let g = std::mem::take(&mut self.together);
         if g.part != Part::Alone {
             self.cmds.push(Cmd::Together(g.n, Order::Leave));
         }
         self.together = Together { n: g.n + 1, radio: g.radio, copy: g.copy, left: g.left, ..Together::default() };
-        self.nudge(1.0);
+        self.practice_back();
         let Some(k) = g.kept else {
             if matches!(g.part, Part::Host | Part::Guest) {
                 self.focus_after_room();
+                self.same_song_again();
             }
             self.fix(1);
             return self.means_to_play();
@@ -901,6 +919,10 @@ impl App {
         if let Some(t) = heard {
             let (added, context) = (std::mem::take(&mut self.queue.added), self.queue.context.take());
             self.queue.restore(added, context, Some(t.clone()));
+            // The room may play the very song that was interrupted.
+            if own.as_ref() == Some(&t) {
+                self.same_song_again();
+            }
             // The song that was interrupted comes right after this one.
             if let Some(o) = own.filter(|o| !k.ended && *o != t) {
                 let uid = self.queue.put(&o, true);
@@ -1505,7 +1527,7 @@ mod tests {
         a.together_job(Near::Earlier);
         far(&mut a, 2000.0);
         assert_eq!(a.set.room_late, 20);
-        assert!(a.cmds.contains(&Cmd::Save) && a.cmds.iter().any(|c| matches!(c, Cmd::Seek(_))), "it is heard at once");
+        assert!(a.cmds.contains(&Cmd::Save) && a.cmds.iter().any(|c| matches!(c, Cmd::Fine(f) if *f > 1.0)) && !a.cmds.iter().any(|c| matches!(c, Cmd::Seek(_))), "it begins at once");
         (0..200).for_each(|_| a.together_job(Near::Later));
         assert_eq!(a.set.room_late, -MOST);
     }
@@ -1828,5 +1850,136 @@ mod tests {
         a.key(Key::Char(' '));
         live(&mut a, 2.0);
         assert!(a.sounding());
+    }
+
+    // ---- the same speed, and practising ----
+
+    /// The room and the guest go on for so many seconds, and the guest is so far ahead. Gives that at the end, the last speed and the jumps.
+    fn beside(a: &mut App, secs: f64, mut off: f64) -> (f64, f64, usize) {
+        let m = a.together.moment.clone().unwrap();
+        let (from, mut pace, mut jumps) = (Instant::now(), a.together.fine.unwrap_or(1.0), 0);
+        for i in 0..(secs / 0.03) as u64 {
+            let now = from + Duration::from_millis(i * 30);
+            a.advance(30.0, &[0.0; BANDS]);
+            a.together_step(now, Some(m.place(now) + off));
+            for c in std::mem::take(&mut a.cmds) {
+                match c {
+                    Cmd::Fine(f) => pace = f,
+                    Cmd::Seek(_) => jumps += 1,
+                    _ => {}
+                }
+            }
+            off += (pace - 1.0) * 0.03;
+        }
+        (off, pace, jumps)
+    }
+
+    #[test]
+    fn a_small_gap_closes_without_a_jump() {
+        for gap in [0.2, -0.2] {
+            let mut a = guest();
+            let (off, pace, jumps) = beside(&mut a, 9.0, gap);
+            assert!(off.abs() < 0.05 && pace != 1.0 && jumps == 0, "{off} {pace} {jumps}");
+            let (off, pace, jumps) = beside(&mut a, 20.0, off);
+            assert!(off.abs() < 0.015 && pace == 1.0 && jumps == 0, "{off} {pace} {jumps}");
+            // By ear: two steps earlier, and it gets there without a jump, too.
+            a.together_job(Near::Earlier);
+            a.together_job(Near::Earlier);
+            let (now, pace, jumps) = beside(&mut a, 20.0, off);
+            assert!((now - off - 0.04).abs() < 0.02 && pace == 1.0 && jumps == 0, "{off} {now} {pace} {jumps}");
+        }
+    }
+
+    #[test]
+    fn the_speed_is_normal_after_a_pause_a_jump_a_new_song_and_the_room() {
+        let what: [fn(&mut App); 5] = [
+            |a| a.key(Key::Char(' ')),
+            |a| news(a, News::Now(Moment { playing: false, ..moment(1, 70, 60.0, &[71]) })),
+            |a| news(a, News::Now(moment(1, 70, 150.0, &[71]))),
+            |a| news(a, News::Now(moment(2, 71, 0.0, &[]))),
+            |a| a.together_job(Near::Leave),
+        ];
+        for (i, f) in what.into_iter().enumerate() {
+            let mut a = guest();
+            assert!(beside(&mut a, 2.0, 0.2).1 < 1.0);
+            f(&mut a);
+            a.advance(900.0, &[0.0; BANDS]);
+            a.together_step(Instant::now(), Some(62.0));
+            let last = a.cmds.iter().filter_map(|c| if let Cmd::Fine(f) = c { Some(*f) } else { None }).last();
+            assert_eq!(last, Some(1.0), "{i}");
+            let at = |f: fn(&Cmd) -> bool| a.cmds.iter().position(f);
+            if let Some(n) = at(|c| matches!(c, Cmd::Seek(_) | Cmd::Start(..))) {
+                assert!(at(|c| matches!(c, Cmd::Fine(_))).unwrap() < n, "{i}: before the jump");
+            }
+        }
+    }
+
+    fn practising() -> App {
+        let mut a = app();
+        (a.practice.speed, a.practice.pitch, a.practice.part) = (80, 2, Some((30.0, Some(40.0))));
+        a
+    }
+
+    fn as_recorded(a: &App) -> bool {
+        (a.practice.speed, a.practice.pitch, a.practice.part) == (100, 0, None)
+    }
+
+    fn parts(a: &App) -> usize {
+        a.cmds.iter().filter(|c| matches!(c, Cmd::Part(a, Some(b)) if (*a, *b) == (30.0, 40.0))).count()
+    }
+
+    #[test]
+    fn a_guests_practice_waits_for_the_end_of_the_room() {
+        let mut a = practising();
+        join(&mut a);
+        assert!(as_recorded(&a) && a.msg.contains("comes back"), "{}", a.msg);
+        assert!(a.cmds.contains(&Cmd::Pace(100, 0)) && a.cmds.contains(&Cmd::Mark(crate::practice::Mark::Off)));
+        news(&mut a, News::Now(moment(1, 70, 60.0, &[71, 72])));
+        assert_eq!(live(&mut a, 2.0).0, [(70, 60)]);
+        for k in ['X', 'Y'] {
+            a.hush();
+            a.key(Key::Char(k));
+            assert!(a.msg == "In a room everybody hears the song as it is." && a.mode != Mode::Practice && as_recorded(&a) && a.cmds.is_empty(), "{k}: {}", a.msg);
+        }
+        a.practice_change(SetRow::Speed, 1);
+        a.practice_reset(SetRow::Loop);
+        assert!(as_recorded(&a) && a.cmds.is_empty(), "nor on a page that was open already");
+        let s = a.session();
+        assert_eq!((s.now, s.at, s.added.len()), (Some(t(2)), 33.0, 1));
+        a.together_job(Near::Leave);
+        assert_eq!((a.practice.speed, a.practice.pitch, a.practice.part), (80, 2, None), "the room's song has no part");
+        assert!(a.cmds.contains(&Cmd::Pace(80, 2)) && parts(&a) == 0);
+        // The own song goes on at its place, and repeats its part.
+        a.cmds.clear();
+        a.key(Key::Char('n'));
+        assert_eq!(starts(&a), [(2, 33)]);
+        a.hear(Event::Started(t(2)));
+        assert_eq!((a.practice.part, parts(&a), added(&a)), (Some((30.0, Some(40.0))), 1, vec![50]));
+        // Only this once.
+        a.cmds.clear();
+        a.hear(Event::Started(t(2)));
+        assert_eq!(parts(&a), 0);
+    }
+
+    #[test]
+    fn a_hosts_practice_waits_for_the_end_of_the_room() {
+        for same in [true, false] {
+            let mut a = practising();
+            a.together_job(Near::Open);
+            news(&mut a, News::Open("X".into(), vec![]));
+            assert!(as_recorded(&a) && a.msg.contains("comes back"), "{}", a.msg);
+            a.key(Key::Char('X'));
+            assert!(as_recorded(&a) && a.msg.contains("as it is"), "{}", a.msg);
+            if !same {
+                a.key(Key::Char('n'));
+                live(&mut a, 1.0);
+            }
+            a.cmds.clear();
+            a.together_job(Near::Leave);
+            assert_eq!((a.practice.speed, a.practice.pitch, a.practice.part.is_some(), parts(&a)), (80, 2, same, usize::from(same)));
+        }
+        // Without any of it nothing is said about it.
+        let a = host();
+        assert!(!a.msg.contains("comes back"), "{}", a.msg);
     }
 }
