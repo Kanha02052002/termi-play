@@ -66,7 +66,14 @@ details p { max-width: 62ch; }
 .words .quick { max-width: 57rem; margin: 1.3rem 0 .4rem; }
 .quick code { font-size: .8em; }
 .words .premium { max-width: none; margin-top: .7rem; font-weight: 700; }
-.words .how { max-width: 57rem; margin: .8rem 0 0; font-size: 1rem; }
+.words .how { max-width: 57rem; margin: .5rem 0 0; font-size: 1rem; }
+.steps { display: flex; flex-wrap: wrap; gap: .3rem 1.4rem; margin: .8rem 0; }
+/* As wide as its longest words, so nothing moves when it changes. */
+.steps p { min-width: 12.5rem; margin: 0; font-weight: 700; }
+.steps ol { display: flex; flex-wrap: wrap; gap: .3rem 1.4rem; margin: 0; padding: 0; list-style-position: inside; }
+.steps li::marker { color: var(--key); font-weight: 700; }
+.words .steps { font-size: 1rem; }
+.install .steps, .install .steps ol { display: grid; }
 .acts a.main { display: none; }
 .words .cost { margin: .9rem 0 0; font-size: 1rem; color: var(--dim); }
 .words .cost b { color: var(--fg); }
@@ -247,7 +254,8 @@ html:not(.js) .melt, html:not(.js) .key { display: none; }
 .after dt { font-weight: 700; }
 .after dd { margin: 0; }
 .after dd a { display: inline-flex; align-items: center; min-height: 44px; }
-.long { display: block; padding: .7rem 1rem; background: var(--pane); overflow-wrap: anywhere; }
+.long span { white-space: nowrap; }
+.long { display: block; margin: .4rem 0; padding: .7rem 1rem; background: var(--pane); overflow-wrap: anywhere; }
 .keys dt { float: left; min-width: 5.5rem; }
 .after li::marker { color: var(--key); font-weight: 700; }
 .touch { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; }
@@ -306,7 +314,7 @@ footer a { display: inline-flex; align-items: center; min-height: 44px; }
   .one h3 { min-height: 2.6em; }
   .js:not(.still) .proof { height: 210vh; }
   .walk { grid-template-columns: minmax(0, 1fr); gap: 0; margin-top: 1.5rem; }
-  .quick, .what, .how { display: none; }
+  .quick, .what, .how, .words .steps { display: none; }
   .acts a.main { display: inline-flex; }
   .walk li { min-height: 0; padding-bottom: 2.8rem; }
   .js .walk li { color: var(--fg); }

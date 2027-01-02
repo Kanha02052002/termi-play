@@ -65,7 +65,9 @@
     <p>For people who listen while they work. TermiPlay searches Spotify and YouTube, and plays both in one queue, next to your own music files. It runs inside the terminal, the text window Windows already has. While a song plays it needs about 15&nbsp;MB of memory of its own, plus the terminal window.</p>
     <p class="premium">Spotify's own sound needs Spotify Premium. Without it, those songs play from YouTube.</p>
     <div class="line quick"><code>irm https://raw.githubusercontent.com/Kanha02052002/termi-play/main/setup.ps1 | iex</code><button type="button" class="copy">Copy</button></div>
-    <p class="how">Press the Windows key, type <kbd>PowerShell</kbd>, press <kbd>Enter</kbd>, paste. The line downloads TermiPlay from GitHub, checks it and installs it. To remove it, type <code>termi-play uninstall</code>.</p>
+    <div class="steps"><p role="status">Copy the line, then:</p>
+      <ol><li>Press the Windows key, type <kbd>PowerShell</kbd>, press <kbd>Enter</kbd>.</li><li>Paste with <kbd>Ctrl</kbd>+<kbd>V</kbd>.</li><li>Press <kbd>Enter</kbd>.</li></ol></div>
+    <p class="how">The line downloads TermiPlay from GitHub, checks it and installs it. To remove it, type <code>termi-play uninstall</code>.</p>
     <p class="acts"><a class="main" href="#install">Install on Windows</a><button class="main send" type="button" hidden>Send myself the link</button><a class="more what" href="#by-hand">Install without pasting</a><a class="more" href="https://github.com/Kanha02052002/termi-play">See the source</a></p>
     <p class="cost"><b>Free and open source.</b> Works on 64-bit Windows, without administrator rights.</p>
     <p class="other" hidden>This looks like another system. TermiPlay only works on Windows for now.</p>
@@ -266,13 +268,13 @@
   <div class="box">
     <h2>One line in PowerShell</h2>
     <p class="touch" hidden>TermiPlay runs on a PC, so open this page there. <button class="main send" type="button">Send myself the link</button></p>
-    <p>Press the Windows key, type <kbd>PowerShell</kbd>, press <kbd>Enter</kbd> and paste this:</p>
     <div class="line"><code>irm https://raw.githubusercontent.com/Kanha02052002/termi-play/main/setup.ps1 | iex</code><button type="button" class="copy">Copy</button></div>
-    <p class="vh done" role="status" aria-live="polite"></p>
+    <div class="steps"><p role="status">Copy the line, then:</p>
+      <ol><li>Press the Windows key, type <kbd>PowerShell</kbd>, press <kbd>Enter</kbd>.</li><li>Paste with <kbd>Ctrl</kbd>+<kbd>V</kbd>.</li><li>Press <kbd>Enter</kbd>.</li></ol></div>
     <p>It downloads TermiPlay from GitHub, checks it and installs it. That takes a minute or two. To remove it, type <code>termi-play uninstall</code>.</p>
     <dl class="facts">
       <div><dt>What you get with it</dt><dd>It also brings yt-dlp, which finds the YouTube songs, and Python if you have none, which makes yt-dlp faster. The line runs a script; <a href="https://github.com/Kanha02052002/termi-play/blob/main/setup.ps1">you can read it first</a>. After removing TermiPlay, your playlists and settings stay in <code>%APPDATA%\termi-play</code>.</dd></div>
-      <div><dt id="by-hand">Rather not paste?</dt><dd>Get <code>install.ps1</code> from <a href="https://github.com/Kanha02052002/termi-play/releases/latest">the release page</a>. In your Downloads folder, right-click it and choose Run with PowerShell. It downloads, checks and installs TermiPlay too. Or <a href="https://github.com/Kanha02052002/termi-play#build">build it yourself</a>.
+      <div><dt id="by-hand">Rather not paste?</dt><dd>Get <code>install.ps1</code> from <a href="https://github.com/Kanha02052002/termi-play/releases/latest">the release page</a>. Open your Downloads folder, click the address bar at its top, type this and press <kbd>Enter</kbd>: <code class="long"><span>powershell</span> <span>-NoExit</span> <span>-ExecutionPolicy Bypass</span> <span>-File install.ps1</span></code> It does the same, and the window stays open, so you can read how it went. If TermiPlay isn't in the Start menu then, use the line above. “Run with PowerShell” in the right-click menu often doesn't work: Windows refuses downloaded scripts unless you allow them, as this does for that one window. Or <a href="https://github.com/Kanha02052002/termi-play#build">build it yourself</a>.
         <details><summary>The .exe, and “Windows protected your PC”</summary><p>The same page has <code>termi-play-windows-x64.exe</code>. It opens without being installed, but YouTube songs need yt-dlp, which the installer brings.</p><p>When you open it, Windows may say “Windows protected your PC” and “Unknown publisher”. That means the program has no paid certificate, so Windows doesn't know who made it. It doesn't mean that something bad was found. If the file is from our release page and you want to open it, choose “More info”, then “Run anyway”.</p></details></dd></div>
     </dl>
     <div class="after">

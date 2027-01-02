@@ -7,6 +7,22 @@ Installs TermiPlay for your Windows user. No administrator rights are needed.
 param([switch]$Uninstall, [int]$Wait = 0)
 
 $ErrorActionPreference = 'Stop'
+
+# Started from Explorer, the window belongs to this script alone and closes with it, so it waits for Enter there.
+# Nowhere else: setup.ps1, a build server and other scripts are not Explorer, and an open terminal doesn't name the file.
+function Test-OwnWindow([string]$Parent, [string]$Line, [string]$File) {
+    $Parent -eq 'explorer' -and $File -and $Line -match [regex]::Escape([IO.Path]::GetFileName($File)) -and $Line -notmatch '\s"?-noe'
+}
+$own = $false
+try {
+    $parent = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID").ParentProcessId
+    $own = Test-OwnWindow (Get-Process -Id $parent).ProcessName ([Environment]::CommandLine) $PSCommandPath
+} catch { }
+trap {
+    if ($own) { Write-Host "`n$_" -ForegroundColor Red; Read-Host "`nPress Enter to close this window" | Out-Null }
+    break
+}
+
 $repo = 'Kanha02052002/termi-play'
 $asset = 'termi-play-windows-x64.exe'
 $dir = Join-Path $env:LOCALAPPDATA 'Programs\termi-play'
@@ -240,3 +256,4 @@ $open = if ($menu) { 'Open TermiPlay from the Start menu, or type termi-play.' }
 if ($terminal) { $open += ' The TermiPlay icon appears on its tab after all Windows Terminal windows were closed once.' }
 if ($ready) { Write-Host "`nDone. $open A new terminal window knows the command too." }
 else { Write-Host "`nTermiPlay is installed, but a download above didn't finish. Run: termi-play update" }
+if ($own) { Read-Host "`nPress Enter to close this window" | Out-Null }
