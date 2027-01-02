@@ -104,7 +104,7 @@ fn beats_meet_within_six_percent() {
                 let near = |q: f64| (t / q - (t / q).round()).abs() * q;
                 assert!(near(pa.min(pb / speed)) < 1e-3 && (k % 2 == 1 && pb < pa * 0.7 || near(pa) < 1e-3), "{a} {b}: beat {k} at {t}");
             }
-            assert!(start + len <= 179.5 && start <= 180.0 - fade && start > 150.0, "{p:?}");
+            assert!(start + len <= 179.5 && start + len > 179.49 - pa && start > 150.0, "{p:?}");
             assert!((len - fade.min(8.0)).abs() <= (fade / 2.0).max(pa * 2.0) + pa, "{fade} s became {len}");
             assert!(len <= 8.0 && (len - first / speed) / pa < 16.001, "{a} {b}, {fade} s: {len}");
             assert!(p.hand < p.len && p.wide <= p.hand && p.back as f64 / R <= 32.0 * pa + 1e-3);
@@ -122,7 +122,8 @@ fn both_are_on_the_beat_for_no_longer_than_a_slightly_wrong_tempo_allows() {
             let p = plan(150.0, late(bpm, 0.137, 180.0, 0.9), 180, place(bpm, first, 0.9), 200, fade).unwrap_or_else(|| panic!("{bpm} {fade}"));
             let beats = (p.len as f64 / R - first) * bpm / 60.0;
             assert!(p.len as f64 / R <= 8.0 && (1.99..16.01).contains(&beats) && (beats - beats.round()).abs() < 0.01, "{bpm} {fade} {first}: {beats} beats, {p:?}");
-            assert!(p.start as f64 / R <= 180.0 - fade, "the ordinary fade could still come");
+            let end = (p.start + p.len as u64) as f64 / R;
+            assert!((179.49 - 60.0 / bpm..=179.501).contains(&end), "{bpm} {fade} {first}: the song before is gone at {end}");
         }
     }
 }
@@ -403,6 +404,42 @@ fn a_tempo_that_is_a_little_wrong_keeps_the_hits_together_to_the_end() {
     }
     println!("worst {worst:.1} ms");
     assert!(worst <= 30.0, "{worst}");
+}
+
+/// However long a change was chosen, the song before is heard up to its end: in a change on the beat, and in the ordinary fade after a refusal.
+#[test]
+fn the_song_before_is_heard_to_its_end() {
+    for fade in [12.0, 8.0, 2.0] {
+        for fits in [true, false] {
+            // Refused, because the next song has another tempo than was thought.
+            let (one, two) = (drums(120.0, 0.137, LONG), drums(if fits { 124.0 } else { 125.5 }, 0.2, 60.0));
+            let mut s = Sim::new();
+            s.plays(&one.side(0), FROM);
+            let p = plan(FROM, late(120.0, 0.137, LONG, 0.9), LONG as u32, place(124.0, 0.2, 0.9), 60, fade).unwrap();
+            let turn = s.o.cue(p).unwrap();
+            s.deck(turn, two.side(1));
+            while s.o.fits().is_none() {
+                assert!(s.o.position() < LONG - 1.0);
+                s.go(0.01);
+            }
+            assert_eq!(s.o.fits(), Some(fits), "{fade}");
+            let left = LONG - s.o.position();
+            if !fits {
+                // What the program does then: the ordinary fade, as long as was chosen or as is left.
+                // Never less than the change on the beat would have had.
+                assert!(s.o.uncue(turn) && left >= f64::min(fade, p.len as f64 / R + ROUND), "{fade}: {left} s are left for it");
+                println!("{fade} s, refused: the ordinary fade has {:.2} s", left.min(fade));
+                s.decks.pop();
+                s.go((left - fade).max(0.0));
+                let t = s.o.start_over(0.0, left.min(fade) as f32);
+                s.deck(t, two.side(1));
+            }
+            s.go(left + 1.0);
+            let last = |side: usize| s.heard().iter().skip(side).step_by(2).rposition(|v| v.abs() > 0.001).unwrap() as f64 / R + FROM;
+            println!("{fade} s, {}: the song before is heard up to {:.2} s before its end", if fits { "on the beat" } else { "refused" }, LONG - last(0));
+            assert!(LONG - last(0) < if fits { 1.3 } else { 0.6 }, "{fade} {fits}: silent {:.2} s before its end", LONG - last(0));
+        }
+    }
 }
 
 #[test]

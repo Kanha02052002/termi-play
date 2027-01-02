@@ -72,8 +72,8 @@ pub fn plan(now: f64, a: Place, long: u32, b: Place, next: u32, fade: f64) -> Op
     // The next song begins at its very start, so that its first beat meets one of the playing song.
     let lead = (b.beat_at % pb) / speed;
     let len = lead + n * pa;
-    // Never later than the ordinary fade would begin: should anything speak against it until then, that one comes in time.
-    let latest = long as f64 - fade.max(len + ROUND);
+    // Both are heard together to the end of the playing song. Should anything speak against it until then, the ordinary fade takes what is left.
+    let latest = long as f64 - len - ROUND;
     let k = ((latest + lead - a.beat_at) / pa).floor();
     let start = a.beat_at + k * pa - lead;
     // The beats are only known for the last 30 seconds.
