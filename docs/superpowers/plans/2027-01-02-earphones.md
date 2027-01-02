@@ -29,6 +29,18 @@
 - **D** `apple.rs`, with `src/buds/air.rs` for listening by Bluetooth LE only while AirPods are the output; decide the AirPods in use from strangers' ones, or show nothing. Say plainly whether any way to ANC exists without a driver. No driver is installed.
 - Each with real recorded messages from the sources as tests, every cut and every flipped bit tried, and messages cut in pieces.
 
+## Added on the same day: "AirPods --- look over github for free public repo; and we need more features too"
+What was found: an ordinary program can't open AirPods' channel (L2CAP PSM 0x1001). Open drivers need Windows' test mode or Secure Boot off; AirPodsControlTool borrows the radio for WSL2 (about 900 MB, sound stops 12-15 s for each switch). PodPC (MIT, github.com/jallkay/PodPC) does it with drivers signed by Microsoft, and has commands: `PodPC anc|transparency|adaptive|off`. It is young (December 2026), unsigned, moves the radio to another driver, and has open reports of a keyboard that lost its pairing and of trouble between iPhone and iPad.
+Ruling: TermiPlay never installs or downloads any of it. When the user has installed PodPC, TermiPlay offers AirPods' noise control through its commands. Without it, the page says in plain words that this is possible, what it changes on the PC and its risks, and leaves the choice.
+- **Task D also:** `src/buds/podpc.rs`, and `worn` from the Bluetooth LE message.
+- **Task E, after A:** works for every brand, without a driver:
+  1. Pause when an earphone is taken out, go on when it is back (only if this pause was ours). For brands that tell `worn`.
+  2. When wireless or wired headphones go away, the music pauses instead of playing from the speakers. Switch, on by default.
+  3. Connect and disconnect paired earphones from the page.
+  4. Volume, equalizer and surround are remembered for each output.
+  5. About how long the battery lasts, from its own fall, only when it is known well enough.
+  6. One key goes to the next noise mode.
+
 ## Review focus
 1. Could any message sent do harm on a model it wasn't meant for?
 2. Phone connected at the same time; earphones taken away, in the case, battery empty, PC asleep.

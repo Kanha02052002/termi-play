@@ -54,6 +54,8 @@ pub struct State {
     pub case: Option<Charge>,
     /// Headphones with a single battery.
     pub whole: Option<Charge>,
+    /// Left and right: whether each is in the ear.
+    pub worn: Option<[bool; 2]>,
     pub controls: Vec<Control>,
 }
 
