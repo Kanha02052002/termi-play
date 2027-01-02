@@ -168,7 +168,7 @@ fn model(name: &str, services: &[u128]) -> Option<(Model, Vec<u128>)> {
 /// unknown number is not asked at all.
 pub fn find(name: &str, services: &[u128]) -> Option<Box<dyn Talk>> {
     let (model, services) = model(name, services)?;
-    Some(Box::new(Soundcore { model, services, buf: Vec::new(), block: Vec::new() }))
+    Some(Box::new(Soundcore { model, services, buf: Vec::new(), block: Vec::new(), orders: Vec::new() }))
 }
 
 struct Soundcore {
@@ -177,6 +177,8 @@ struct Soundcore {
     buf: Vec<u8>,
     /// The noise settings as they are, or as they were just asked to be: they are always sent all together.
     block: Vec<u8>,
+    /// What was switched and isn't confirmed yet: each is read back once.
+    orders: Vec<[u8; 2]>,
 }
 
 fn sum(b: &[u8]) -> u8 {
@@ -207,9 +209,17 @@ fn control(s: &mut State, what: What, choices: Vec<&'static str>, now: Option<us
     s.controls.sort_by_key(|c| c.what);
 }
 
+/// What they say about it is unknown: then the old one isn't true any more either.
+fn unknown(s: &mut State, what: What) {
+    if let Some(c) = s.controls.iter_mut().find(|c| c.what == what) {
+        c.now = None;
+    }
+}
+
 fn switch(s: &mut State, what: What, b: Option<&u8>) {
-    if let Some(b @ 0..=1) = b {
-        control(s, what, vec!["Off", "On"], Some(*b as usize));
+    match b {
+        Some(b @ 0..=1) => control(s, what, vec!["Off", "On"], Some(*b as usize)),
+        _ => unknown(s, what),
     }
 }
 
@@ -228,8 +238,9 @@ impl Soundcore {
     }
 
     fn noise(&mut self, b: &[u8], s: &mut State) {
-        if b.len() != self.model.noise.1 || b.is_empty() || b[0] > 2 {
-            return;
+        if b.len() != self.model.noise.1 || b.is_empty() {
+            unknown(s, What::Noise);
+            return unknown(s, What::Strength);
         }
         self.block = b.to_vec();
         if let Some(wind) = self.block.get_mut(4) {
@@ -261,9 +272,9 @@ impl Soundcore {
         }
         s.model = Some(format!("Soundcore {}", m.names[0]));
         match m.parts {
-            One => put(&mut s.whole, percent(b[0], m.steps), match b[1] { 0 => Some(false), 1 => Some(true), _ => None }),
+            One => put(&mut s.whole, percent(b[0], m.steps), Some(b[1] == 1)),
             _ => {
-                let charging = |i: usize| (m.parts == Pair && b[i] <= 1).then(|| b[i] == 1);
+                let charging = |i: usize| (m.parts == Pair).then(|| b[i] == 1);
                 // An earphone that isn't connected to the other one still has its last level in here, but everything else is FF.
                 let away = |mine: usize, other: usize| m.parts == Pair && b[1] == 0 && b[mine] == 0xff && b[other] != 0xff;
                 put(&mut s.left, percent(b[2], m.steps).filter(|_| !away(4, 5)), charging(4));
@@ -290,7 +301,7 @@ impl Soundcore {
         }
     }
 
-    /// True: they confirmed a change, so ask how it is now.
+    /// True: they confirmed a change of ours, so ask how it is now.
     fn hear(&mut self, what: [u8; 2], b: &[u8], s: &mut State) -> bool {
         let pair = self.model.parts != One;
         match (what, b) {
@@ -300,20 +311,25 @@ impl Soundcore {
                 put(&mut s.right, percent(*r, self.model.steps), None);
             }
             ([1, 3], [n]) if !pair => put(&mut s.whole, percent(*n, self.model.steps), None),
-            ([1, 4], [l @ 0..=1, r @ 0..=1, ..]) if pair => {
+            ([1, 4], [l, r, ..]) if pair => {
                 for (c, on) in [(&mut s.left, l), (&mut s.right, r)] {
                     if let Some(c) = c {
                         c.charging = *on == 1;
                     }
                 }
             }
-            ([1, 4], [n @ 0..=1]) if !pair => {
+            ([1, 4], [n]) if !pair => {
                 if let Some(c) = &mut s.whole {
                     c.charging = *n == 1;
                 }
             }
             ([6, 1], _) => self.noise(b, s),
-            (SET_GAME | SET_TONE | SET_NOISE | SET_TWO, _) => return true,
+            (SET_GAME | SET_TONE | SET_NOISE | SET_TWO, _) => {
+                if let Some(i) = self.orders.iter().position(|o| *o == what) {
+                    self.orders.remove(i);
+                    return true;
+                }
+            }
             _ => {}
         }
         false
@@ -367,7 +383,7 @@ impl Talk for Soundcore {
             return Vec::new();
         }
         let m = match what {
-            What::Noise | What::Strength if !self.block.is_empty() => {
+            What::Noise | What::Strength if !self.block.is_empty() && (what == What::Noise || self.block[0] < 3) => {
                 match (what, choice) {
                     (What::Noise, _) => self.block[0] = MODES[choice].1,
                     (_, 0) => self.block[3] = 1,
@@ -391,6 +407,8 @@ impl Talk for Soundcore {
             What::TwoDevices => message(SET_TWO, &[choice as u8]),
             _ => return Vec::new(),
         };
+        self.orders.drain(..self.orders.len().saturating_sub(15));
+        self.orders.push([m[5], m[6]]);
         vec![m]
     }
 

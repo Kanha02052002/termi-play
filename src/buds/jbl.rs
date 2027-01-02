@@ -86,6 +86,9 @@ fn plain(name: &str) -> String {
 /// name decides.
 pub fn find(name: &str, _services: &[u128]) -> Option<Box<dyn Talk>> {
     let n = plain(name);
+    if !name.trim().get(..4)?.eq_ignore_ascii_case("jbl ") {
+        return None;
+    }
     let n = n.strip_prefix("jbl")?;
     let model = *MODELS.iter().find(|m| plain(m.name) == n)?;
     Some(Box::new(Jbl { model, buf: Vec::new() }))
@@ -127,6 +130,13 @@ fn control(s: &mut State, what: What, choices: Vec<&'static str>, now: Option<us
     s.controls.sort_by_key(|c| c.what);
 }
 
+/// What they say about it is unknown: then the old one isn't true any more either.
+fn unknown(s: &mut State, what: What) {
+    if let Some(c) = s.controls.iter_mut().find(|c| c.what == what) {
+        c.now = None;
+    }
+}
+
 impl Jbl {
     fn modes(&self) -> &'static [usize] {
         match self.model.modes {
@@ -140,36 +150,39 @@ impl Jbl {
     fn hear(&self, what: u8, b: &[u8], s: &mut State) {
         let m = self.model;
         match (what, b) {
-            (BATTERY, [1, lc, rc, l, r, cc, c, ..]) if *lc <= 1 && *rc <= 1 => {
+            (BATTERY, [1, b @ ..]) => {
+                let c = |on: usize, p: usize| charge(*b.get(on)?, *b.get(p)?);
                 if m.pair {
-                    (s.left, s.right, s.case) = (charge(*lc, *l), charge(*rc, *r), charge(*cc, *c));
+                    (s.left, s.right, s.case) = (c(0, 2), c(1, 3), c(4, 5));
                 } else {
-                    s.whole = charge(*rc, *r);
+                    s.whole = c(1, 3);
                 }
             }
             (RECORDS, [2, rest @ ..]) => {
-                let mut rest = rest;
+                let (mut rest, mut all, mut any) = (rest, [None; 4], false);
                 while let [hi, lo, n, more @ ..] = rest {
                     let Some(v) = more.get(..*n as usize) else { break };
                     rest = &more[v.len()..];
-                    if let ([0, id @ 0x19..=0x1c], [c, p]) = ([*hi, *lo], v) {
-                        let c = charge(*c, *p);
-                        match id {
-                            0x19 if !m.pair => s.whole = c,
-                            0x1a if m.pair => s.left = c,
-                            0x1b if m.pair => s.right = c,
-                            0x1c if m.pair => s.case = c,
-                            _ => {}
-                        }
+                    if let [0, id @ 0x19..=0x1c] = [*hi, *lo] {
+                        any = true;
+                        all[id as usize - 0x19] = if let [c, p] = v { charge(*c, *p) } else { None };
                     }
                 }
+                // Other things come this way too.
+                match all {
+                    _ if !any => return,
+                    [_, l, r, c] if m.pair => (s.left, s.right, s.case) = (l, r, c),
+                    [w, ..] => s.whole = w,
+                }
             }
-            (NOISE, [0x12, 1, a, 2, b, 3, c]) if m.modes != No => {
+            // Some say it with the number of the order.
+            (NOISE, [0x10 | 0x12, b @ ..]) if m.modes != No => {
                 let all = self.modes();
-                let now = all.iter().position(|i| MODES[*i].1 == [*a, *b, *c]);
+                let now = if let [1, a, 2, b, 3, c] = b { all.iter().position(|i| MODES[*i].1 == [*a, *b, *c]) } else { None };
                 control(s, What::Noise, all.iter().map(|i| MODES[*i].0).collect(), now);
             }
             (TONE, [4, id, ..]) if m.tone.is_some() => control(s, What::Tone, TONES.iter().map(|t| t.1).collect(), TONES.iter().position(|t| t.0 == *id)),
+            (TONE, [4]) => unknown(s, What::Tone),
             _ => return,
         }
         s.model = Some(format!("JBL {}", m.name));
@@ -221,12 +234,13 @@ impl Talk for Jbl {
         if !state.controls.iter().any(|c| c.what == what && choice < c.choices.len()) {
             return Vec::new();
         }
+        // Not every model confirms every order, so the question goes right behind each one.
         match (what, self.model.tone) {
             (What::Noise, _) => match self.modes().get(choice) {
-                Some(0) => vec![message(NOISE, &[0x13])],
+                Some(0) => vec![message(NOISE, &[0x13]), message(NOISE, &[0x11])],
                 Some(i) => {
                     let [a, b, c] = MODES[*i].1;
-                    vec![message(NOISE, &[0x10, 1, a, 2, b, 3, c])]
+                    vec![message(NOISE, &[0x10, 1, a, 2, b, 3, c]), message(NOISE, &[0x11])]
                 }
                 None => Vec::new(),
             },
@@ -242,7 +256,7 @@ impl Talk for Jbl {
                     b.extend(hz.to_le_bytes());
                     b.push(10);
                 }
-                vec![message(TONE, &b)]
+                vec![message(TONE, &b), message(TONE, &[1, 0xff])]
             }
             _ => Vec::new(),
         }

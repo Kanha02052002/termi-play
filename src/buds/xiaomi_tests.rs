@@ -142,7 +142,40 @@ fn only_known_commands_are_ever_sent() {
 #[test]
 fn only_sure_ones_are_found() {
     assert!(find("redmi buds 6 lite", &[]).is_some());
-    for name in ["", "Redmi", "Redmi Note 13", "Redmi Watch 4", "Xiaomi 14", "Mi TV", "Redmi Buds 6 Play", "Redmi Buds 6", "Xiaomi Buds 5", "Redmi Buds 6 Lite 2"] {
+    for name in ["", "Redmi", "Redmi Note 13", "Redmi Watch 4", "Xiaomi 14", "Mi TV", "Redmi Buds 6 Play", "Redmi Buds 6", "Xiaomi Buds 5", "Redmi Buds 6 Lite 2", "Redmi Buds 6 Litex"] {
         assert!(find(name, &[SERVICE]).is_none(), "{name}");
     }
+}
+
+#[test]
+fn nothing_old_stays_when_they_say_something_unknown() {
+    let (mut t, mut s) = with(&[hex(BATTERY), hex(THROUGH), message(0, STORED, &[0, 1, 3, 0, TONE, 5])]);
+    assert_eq!((now(&s, What::Noise), now(&s, What::Tone)), (Some("Transparency"), Some("Bass boost")));
+    t.read(&message(0, NOW, &[0, 1, 2, 9, 7]), &mut s);
+    t.read(&message(0, STORED, &[0, 1, 3, 0, TONE, 77]), &mut s);
+    assert_eq!((now(&s, What::Noise), now(&s, What::Tone), s.controls.len()), (None, None, 2));
+    // The answer that should have all batteries has fewer, or none.
+    t.read(&message(0xc7, NEWS, &[1, 3, 0, 50, 60]), &mut s);
+    assert_eq!((s.left, s.right, s.case), (charge(50, false), charge(60, false), None));
+    t.read(&message(0, ABOUT, &[0, 1, 2, 5, 0]), &mut s);
+    assert_eq!((s.left, s.right, s.case), (None, None, None));
+}
+
+#[test]
+fn each_switch_is_read_back_once_and_nothing_else() {
+    let (mut t, mut s) = with(&[hex(THROUGH), message(0, STORED, &[0, 1, 3, 0, TONE, 5])]);
+    for what in [SWITCH, STORE] {
+        assert!(t.read(&message(0, what, &[0, 9]).repeat(50), &mut s).is_empty(), "nobody ordered that");
+    }
+    let orders = [t.set(What::Noise, 1, &s), t.set(What::Noise, 0, &s), t.set(What::Tone, 0, &s)].concat();
+    for (m, question) in orders.iter().zip([NOW, NOW, STORED]) {
+        // Also when they refuse.
+        let answer = message(0, m[4], &[9, m[7]]);
+        let got = t.read(&answer, &mut s);
+        assert_eq!((got.len(), got[0][4]), (1, question));
+        assert!(t.read(&answer, &mut s).is_empty());
+    }
+    // One acknowledgement for each message, and none for one that doesn't want it.
+    assert_eq!(t.read(&hex(BATTERY).repeat(3), &mut s).len(), 3);
+    assert!(t.read(&message(0x80, NEWS, &[1, 4, 0, 50, 50, 50]), &mut s).is_empty());
 }

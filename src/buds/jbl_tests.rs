@@ -86,13 +86,13 @@ fn left_and_right_and_impossible_values() {
 fn modes_as_recorded() {
     let (mut t, s) = with("JBL Live 770NC", &LIVE);
     for (i, m) in ["aa910113", "aa910710010102000300", "aa910710010002010300", "aa910710010002000301"].iter().enumerate() {
-        assert_eq!(t.set(What::Noise, i, &s), [hex(m)]);
+        assert_eq!(t.set(What::Noise, i, &s), [hex(m), hex("aa910111")]);
     }
     assert!(t.set(What::Noise, 4, &s).is_empty() && t.set(What::Tone, 0, &s).is_empty() && t.set(What::Bass, 0, &s).is_empty());
     assert!(t.set(What::Noise, 1, &State::default()).is_empty(), "not before they said they have it");
     let (mut t, mut s) = with("JBL Wave Flex 2", &["aa910712010002000301"]);
     assert_eq!(s.controls[0].choices, ["Off", "Ambient Aware", "TalkThru"]);
-    assert_eq!((now(&s, What::Noise), t.set(What::Noise, 1, &s)), (Some("TalkThru"), vec![hex("aa910710010002010300")]));
+    assert_eq!((now(&s, What::Noise), t.set(What::Noise, 1, &s)), (Some("TalkThru"), vec![hex("aa910710010002010300"), hex("aa910111")]));
     t.read(&hex("aa910712010102010300"), &mut s);
     assert_eq!(now(&s, What::Noise), None, "two at once is none that is known");
 }
@@ -105,7 +105,7 @@ fn curves_as_recorded() {
         let (mut t, mut s) = with("JBL Live 770NC", &[]);
         t.read(&answer, &mut s);
         assert_eq!(now(&s, What::Tone), Some(name));
-        assert_eq!(t.set(What::Tone, s.controls[0].now.unwrap(), &s), [hex(curve)], "{name}");
+        assert_eq!(t.set(What::Tone, s.controls[0].now.unwrap(), &s), [hex(curve), hex("aaa20201ff")], "{name}");
     }
     let (mut t, mut s) = with("JBL Wave Buds 2", &[]);
     t.read(&hex(WAVE[4]), &mut s);
@@ -192,7 +192,50 @@ fn only_sure_ones_are_found() {
     for name in ["JBL Live 770NC", "jbl live 770nc", "JBL TUNE230NC TWS", "JBL Tune 230NC TWS", "JBL WAVE BUDS"] {
         assert!(find(name, &[]).is_some(), "{name}");
     }
-    for name in ["", "JBL", "Live 770NC", "JBL Flip 6", "JBL Charge 5", "JBL GO 3", "JBL Bar 500", "JBL PartyBox 110", "JBL Xtreme 4", "JBL Tune Buds 3", "Wave Buds 2", "JBL Quantum 910"] {
+    for name in ["", "JBL", "Live 770NC", "JBL Flip 6", "JBL Charge 5", "JBL GO 3", "JBL Bar 500", "JBL PartyBox 110", "JBLive 770NC", "JBLTune Flex", "JBL Tune Flexi", "JBL Tour OneX", "JBL Xtreme 4", "JBL Tune Buds 3", "Wave Buds 2", "JBL Quantum 910"] {
         assert!(find(name, &[GATT.service]).is_none(), "{name}");
+    }
+}
+
+#[test]
+fn nothing_old_stays_when_they_say_something_unknown() {
+    let all = ["aa910712010102000300", "aaa2020004 07"];
+    for bad in ["aa910712010102000304", "aa910712010202000300", "aa91051201010200"] {
+        let (mut t, mut s) = with("JBL Live 770NC", &all);
+        assert_eq!((now(&s, What::Noise), now(&s, What::Tone)), (Some("Noise cancelling"), Some("Studio")));
+        t.read(&hex(bad), &mut s);
+        t.read(&hex("aaa202000463"), &mut s);
+        assert_eq!((now(&s, What::Noise), now(&s, What::Tone), s.controls.len()), (None, None, 2), "{bad}");
+    }
+}
+
+#[test]
+fn a_full_battery_answer_clears_what_it_leaves_out() {
+    let old = "aa250701000014502864";
+    let (mut t, mut s) = with("JBL Tune Flex", &["aa250701000014500028"]);
+    assert_eq!((s.left, s.right, s.case), (charge(20, false), charge(80, false), charge(40, false)));
+    t.read(&hex("aa25050100001450"), &mut s);
+    assert_eq!((s.left, s.right, s.case), (charge(20, false), charge(80, false), None));
+    // A wrong value of one says nothing about the other.
+    t.read(&hex("aa250701070014500028"), &mut s);
+    assert_eq!((s.left, s.right, s.case), (None, charge(80, false), charge(40, false)));
+    t.read(&hex(old), &mut s);
+    assert_eq!(s.case, None);
+    let full = "aa060d00 02 001a020014 001b020050 001c020028".replace("0d00", "1000");
+    let (mut t, mut s) = with("JBL Wave Buds 2", &[&full]);
+    assert_eq!((s.left, s.right, s.case), (charge(20, false), charge(80, false), charge(40, false)));
+    let (_, before) = (0, s.clone());
+    t.read(&hex(WAVE[1]), &mut s);
+    assert_eq!(s, before, "no battery in this one");
+    t.read(&hex("aa060b00 02 001a0114 001b020050"), &mut s);
+    t.read(&hex("aa060600 02 001b020050"), &mut s);
+    assert_eq!((s.left, s.right, s.case), (None, charge(80, false), None));
+}
+
+#[test]
+fn nothing_unasked_draws_a_question() {
+    let (mut t, mut s) = with("JBL Live 770NC", &LIVE);
+    for m in ["aa00029100", "aa910710010102000300", "aa910712010102000300", "aa0002a200"] {
+        assert!(t.read(&hex(m).repeat(20), &mut s).is_empty());
     }
 }

@@ -78,7 +78,6 @@ fn impossible_values_and_headphones() {
         t.read(&message(0x0108, &[(2, &[bad, 50, bad]), (3, &[1, 0, 1])]), &mut s);
         assert_eq!((s.left, s.right, s.case), (None, charge(50, false), None));
     }
-    t.read(&message(0x0108, &[(2, &[1, 2])]), &mut s);
     t.read(&message(0x2b2a, &[(1, &[1])]), &mut s);
     t.read(&message(0x2b11, &[(1, &[7])]), &mut s);
     assert_eq!((s.right, s.controls.len()), (charge(50, false), 0));
@@ -118,7 +117,45 @@ fn a_confirmed_switch_is_read_back_once() {
     assert!(t.read(&done, &mut s).is_empty(), "never in a circle");
     t.set(What::Noise, 1, &s);
     assert_eq!(t.read(&message(0x2b04, &[(2, &[0])]), &mut s), [hex("5A0007002B2A010002001D33")]);
-    assert_eq!(t.read(&message(0x2b03, &[(1, &[1])]), &mut s), [hex("5A0007002B2A010002001D33")]);
+}
+
+#[test]
+fn each_switch_is_read_back_once_and_nothing_else() {
+    let (mut t, mut s) = with("HUAWEI FreeBuds 5i", &five_i());
+    let echo = |what| message(what, &[(2, &[0])]);
+    for what in [0x2b03, 0x2b04, 0x2b10, 0x2b2e, 0x2b49] {
+        assert!(t.read(&echo(what).repeat(50), &mut s).is_empty(), "nobody ordered {what:04x}");
+    }
+    t.set(What::Noise, 1, &s);
+    t.set(What::InEar, 0, &s);
+    t.set(What::TwoDevices, 0, &s);
+    let both = [echo(0x2b04), echo(0x2b2e)].concat();
+    assert_eq!(t.read(&both, &mut s), [hex("5A0007002B2A010002001D33"), ask(0x2b2f, &[1])]);
+    assert_eq!(t.read(&echo(0x2b10), &mut s), [hex("5A0005002B110100772A")]);
+    assert!(t.read(&both, &mut s).is_empty());
+}
+
+#[test]
+fn nothing_old_stays_when_they_say_something_unknown() {
+    let (mut t, mut s) = with("HUAWEI FreeBuds 5i", &five_i());
+    for m in [message(0x2b2a, &[(1, &[0, 5])]), message(0x2b11, &[(1, &[7])]), message(0x2b6c, &[(2, &[9])]), message(0x2b2f, &[(1, &[])]), message(0x2b4a, &[(2, &[77])])] {
+        t.read(&m, &mut s);
+    }
+    assert_eq!(s.controls.len(), 5);
+    assert!(s.controls.iter().all(|c| c.now.is_none()), "{:?}", s.controls);
+    t.read(&message(0x2b2a, &[(1, &[0, 0])]), &mut s);
+    t.read(&message(0x2b2a, &[(1, &[0])]), &mut s);
+    assert_eq!(now(&s, What::Noise), None);
+    // A refusal says nothing at all.
+    let before = s.clone();
+    t.read(&message(0x0108, &[(127, &[0, 1, 0x86, 0xa3])]), &mut s);
+    assert_eq!(s, before);
+    for short in [message(0x0108, &[(1, &[30])]), message(0x0108, &[(1, &[30]), (2, &[30, 75])])] {
+        t.read(&five_i()[0], &mut s);
+        assert!(s.left.is_some());
+        t.read(&short, &mut s);
+        assert_eq!((s.left, s.right, s.case), (None, None, None));
+    }
 }
 
 #[test]

@@ -9,7 +9,6 @@ const LONGEST: usize = 1024;
 
 const BATTERY: u16 = 0x0108;
 const BATTERY_NEWS: u16 = 0x0127;
-const NOISE_NEWS: u16 = 0x2b03;
 const NOISE_SET: u16 = 0x2b04;
 const NOISE: u16 = 0x2b2a;
 const TONE_SET: u16 = 0x2b49;
@@ -99,8 +98,8 @@ struct Huawei {
     buf: Vec<u8>,
     /// Honor's earphones want to be told the level with every mode: the last one they said.
     level: u8,
-    /// This was switched: once it is confirmed, ask for that.
-    switched: Option<(u16, Vec<u8>)>,
+    /// What was switched and isn't confirmed yet, and the question for it: each is read back once.
+    orders: Vec<(u16, Vec<u8>)>,
 }
 
 fn crc(bytes: &[u8]) -> u16 {
@@ -147,13 +146,20 @@ fn control(s: &mut State, what: What, choices: Vec<&'static str>, now: Option<us
     s.controls.sort_by_key(|c| c.what);
 }
 
+/// What they say about it is unknown: then the old one isn't true any more either.
+fn unknown(s: &mut State, what: What) {
+    if let Some(c) = s.controls.iter_mut().find(|c| c.what == what) {
+        c.now = None;
+    }
+}
+
 fn words(l: Levels) -> Vec<&'static str> {
     l.iter().map(|l| l.1).collect()
 }
 
 impl Huawei {
     fn new(model: Model) -> Self {
-        Huawei { model, buf: Vec::new(), level: 3, switched: None }
+        Huawei { model, buf: Vec::new(), level: 3, orders: Vec::new() }
     }
 
     fn honor(&self) -> bool {
@@ -166,13 +172,20 @@ impl Huawei {
             BATTERY | BATTERY_NEWS => {
                 let on = field(b, 3).unwrap_or_default();
                 match (m.pair, field(b, 1), field(b, 2)) {
+                    // A refusal.
+                    (_, None, None) => return,
                     (true, _, Some([l, r, c])) => (s.left, s.right, s.case) = (charge(*l, on.first()), charge(*r, on.get(1)), charge(*c, on.get(2))),
+                    (true, ..) => (s.left, s.right, s.case) = (None, None, None),
                     (false, Some([p]), _) => s.whole = charge(*p, on.iter().find(|c| **c == 1)),
-                    _ => return,
+                    (false, ..) => s.whole = None,
                 }
             }
             NOISE => {
-                let (Some(levels), Some([level, mode])) = (m.noise, field(b, 1)) else { return };
+                let (Some(levels), Some(b)) = (m.noise, field(b, 1)) else { return };
+                let [level, mode] = b else {
+                    unknown(s, What::Noise);
+                    return unknown(s, What::Strength);
+                };
                 control(s, What::Noise, MODES.to_vec(), (*mode < 3).then_some(*mode as usize));
                 // While it is off they say a level that isn't theirs.
                 s.controls.retain(|c| c.what != What::Strength);
@@ -183,15 +196,20 @@ impl Huawei {
                 }
             }
             TONE if !m.tones.is_empty() => {
-                let Some([now]) = field(b, 2) else { return };
+                let Some(now) = field(b, 2) else { return };
+                let [now] = now else { return unknown(s, What::Tone) };
                 let has = field(b, 3).unwrap_or_default();
                 let all: Vec<_> = m.tones.iter().filter(|t| has.is_empty() || has.contains(&t.0)).collect();
                 control(s, What::Tone, all.iter().map(|t| t.1).collect(), all.iter().position(|t| t.0 == *now));
             }
             _ => {
                 let Some((w, _, id, _)) = m.switches.iter().find(|s| s.1 == what) else { return };
-                let Some([now @ 0..=1]) = field(b, *id) else { return };
-                control(s, *w, vec!["Off", "On"], Some(*now as usize));
+                match field(b, *id) {
+                    // Only the confirmation of a switch.
+                    None => return,
+                    Some([now @ 0..=1]) => control(s, *w, vec!["Off", "On"], Some(*now as usize)),
+                    _ => unknown(s, *w),
+                }
             }
         }
         s.model = Some(m.name.into());
@@ -232,10 +250,8 @@ impl Talk for Huawei {
                 let (what, fields) = (u16::from_be_bytes([b[4], b[5]]), b[6..n - 2].to_vec());
                 at += n;
                 self.hear(what, &fields, state);
-                if let Some((_, question)) = self.switched.take_if(|s| s.0 == what) {
-                    answers.push(question);
-                } else if what == NOISE_NEWS && self.model.noise.is_some() && answers.len() < 4 {
-                    answers.push(ask(NOISE, &[1, 2]));
+                if let Some(i) = self.orders.iter().position(|o| o.0 == what) {
+                    answers.push(self.orders.remove(i).1);
                 }
             }
             if !self.buf[at..].contains(&0x5a) {
@@ -273,7 +289,8 @@ impl Talk for Huawei {
                 _ => return Vec::new(),
             },
         };
-        self.switched = Some((command, question));
+        self.orders.drain(..self.orders.len().saturating_sub(15));
+        self.orders.push((command, question));
         vec![message(command, &[(1, &value)])]
     }
 

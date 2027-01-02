@@ -136,6 +136,7 @@ fn switches_as_recorded() {
     let old = P30I.replace("30312e363530312e3635", "30312e353930312e3539");
     assert!(!has(&with("soundcore P30i", &old).1).contains(&What::LowDelay));
     // It asks again after the confirmation, and only then the state changes.
+    t.set(What::LowDelay, 1, &s);
     let mut s2 = s.clone();
     assert_eq!(t.read(&from([1, 0x87], &[]), &mut s2), [hex("08EE00000001010A0002")]);
     assert_eq!(s, s2);
@@ -223,7 +224,7 @@ fn rubbish(n: usize) -> Vec<u8> {
 }
 
 fn engine(m: Model) -> Soundcore {
-    Soundcore { model: m, services: Vec::new(), buf: Vec::new(), block: Vec::new() }
+    Soundcore { model: m, services: Vec::new(), buf: Vec::new(), block: Vec::new(), orders: Vec::new() }
 }
 
 #[test]
@@ -287,4 +288,51 @@ fn only_sure_ones_are_found() {
     assert_eq!(find("Soundcore Space A40", &[]).unwrap().services(), [OWN | 0xb3936, SERIAL]);
     assert_eq!(find("Soundcore Liberty 2", &[SERIAL]).unwrap().services(), [SERIAL]);
     assert_eq!(find("x", &[OWN | 0xb394b]).unwrap().services(), [OWN | 0xb394b]);
+}
+
+#[test]
+fn an_unknown_mode_is_not_the_old_one() {
+    let (mut t, mut s) = with("soundcore P30i", P30I);
+    t.read(&from([6, 1], &hex("00150000000000")), &mut s);
+    assert_eq!((now(&s, What::Noise), now(&s, What::Strength)), (Some("Noise cancelling"), Some("1")));
+    t.read(&from([6, 1], &hex("03150000000000")), &mut s);
+    assert_eq!((now(&s, What::Noise), now(&s, What::Strength)), (None, Some("1")));
+    assert!(t.set(What::Strength, 2, &s).is_empty(), "that would send the unknown mode back");
+    assert_eq!(t.set(What::Noise, 0, &s), [message(SET_NOISE, &hex("02150000000000"))]);
+    let mut b = hex(P30I);
+    (b[73], b[78]) = (7, 9);
+    t.read(&from(STATE, &b), &mut s);
+    assert_eq!((now(&s, What::TwoDevices), now(&s, What::LowDelay)), (None, None));
+    assert_eq!(has(&s).len(), 4);
+}
+
+#[test]
+fn a_full_answer_clears_what_it_leaves_out() {
+    let (mut t, mut s) = with("Soundcore Space A40", A40);
+    assert!(s.case.is_some());
+    t.read(&from(STATE, &hex(A40)[..124]), &mut s);
+    assert_eq!(s.case, None);
+    t.read(&from([1, 4], &[1, 1]), &mut s);
+    t.read(&from([1, 4], &[9, 1]), &mut s);
+    assert_eq!((s.left, s.right), (charge(100, false), charge(100, true)));
+    let mut b = hex(A40);
+    b[5] = 0xff;
+    t.read(&from(STATE, &b), &mut s);
+    assert_eq!(s.right, charge(100, false), "not still charging from before");
+}
+
+#[test]
+fn each_switch_is_read_back_once_and_nothing_else() {
+    let (mut t, mut s) = with("Soundcore Space A40", A40);
+    let (noise, two) = (from(SET_NOISE, &[]), from(SET_TWO, &[]));
+    assert!(t.read(&noise.repeat(50), &mut s).is_empty(), "nobody ordered that");
+    t.set(What::Noise, 1, &s);
+    t.set(What::TwoDevices, 1, &s);
+    for m in [&noise, &two] {
+        assert_eq!(t.read(m, &mut s).len(), 1);
+        assert!(t.read(m, &mut s).is_empty());
+    }
+    t.set(What::Noise, 1, &s);
+    t.set(What::Noise, 0, &s);
+    assert_eq!((t.read(&noise, &mut s).len(), t.read(&noise, &mut s).len(), t.read(&noise, &mut s).len()), (1, 1, 0));
 }

@@ -35,6 +35,8 @@ struct Xiaomi {
     buf: Vec<u8>,
     /// Counts our messages.
     count: u8,
+    /// What was switched and isn't answered yet, by the number of the message: each is read back once.
+    orders: Vec<(u8, u8)>,
 }
 
 fn message(flags: u8, what: u8, body: &[u8]) -> Vec<u8> {
@@ -75,6 +77,10 @@ impl Xiaomi {
 
     fn hear(&mut self, flags: u8, what: u8, body: &[u8], s: &mut State) -> Option<Vec<u8>> {
         let theirs = flags & 0x80 != 0;
+        if let (false, [_, n, ..]) = (theirs, body) && let Some(i) = self.orders.iter().position(|o| *o == (what, *n)) {
+            self.orders.remove(i);
+            return Some(if what == SWITCH { self.send(NOW, &[255; 4]) } else { self.send(STORED, &[0, TONE]) });
+        }
         let b = match (theirs, body) {
             (true, [_, b @ ..]) => b,
             (false, [0, _, b @ ..]) => b,
@@ -83,11 +89,12 @@ impl Xiaomi {
         match (theirs, what) {
             (false, ABOUT) | (true, NEWS) => {
                 let id = if theirs { 0 } else { 7 };
-                for i in items(b) {
-                    if let [i, l, r, c] = *i && i == id {
-                        (s.left, s.right, s.case) = (charge(l), charge(r), charge(c));
-                        s.model = Some(NAME.into());
-                    }
+                let all = items(b).into_iter().find(|i| i[0] == id);
+                // We asked for everything; what they say by themselves can be about something else.
+                if all.is_some() || !theirs {
+                    let c = |n| all.and_then(|a| a.get(n)).and_then(|c| charge(*c));
+                    (s.left, s.right, s.case) = (c(1), c(2), c(3));
+                    s.model = Some(NAME.into());
                 }
             }
             (false, NOW) => {
@@ -107,8 +114,6 @@ impl Xiaomi {
                     }
                 }
             }
-            (false, SWITCH) => return Some(self.send(NOW, &[255; 4])),
-            (false, STORE) => return Some(self.send(STORED, &[0, TONE])),
             _ => {}
         }
         // Without an answer they repeat these.
@@ -160,11 +165,14 @@ impl Talk for Xiaomi {
         if !state.controls.iter().any(|c| c.what == what && choice < c.choices.len()) {
             return Vec::new();
         }
-        match what {
-            What::Noise if choice < MODES.len() => vec![self.send(SWITCH, &[2, 4, choice as u8])],
-            What::Tone if choice < TONES.len() => vec![self.send(STORE, &[3, 0, TONE, TONES[choice].0])],
-            _ => Vec::new(),
-        }
+        let m = match what {
+            What::Noise if choice < MODES.len() => self.send(SWITCH, &[2, 4, choice as u8]),
+            What::Tone if choice < TONES.len() => self.send(STORE, &[3, 0, TONE, TONES[choice].0]),
+            _ => return Vec::new(),
+        };
+        self.orders.drain(..self.orders.len().saturating_sub(15));
+        self.orders.push((m[4], m[7]));
+        vec![m]
     }
 
     fn ask(&mut self) -> Vec<Vec<u8>> {
