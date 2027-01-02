@@ -3,6 +3,11 @@
 Two kinds of sources: with an open licence (MIT, Apache, BSD), whose ideas or code could be adapted, and others (GPL or no
 licence), from which only facts were taken: numbers, the layout of messages and what the values mean. No code of theirs is here.
 
+## Baseus
+
+baseus-desktop (MIT, Copyright (c) 2026 baseus_rebuild contributors; github.com/elaxptr/baseus-desktop): numbers, recorded messages, and the four curves
+of the BP1 Ultra. bp1pro-linux (MIT, Copyright (c) 2026 ryann-g; github.com/ryann-g/bp1pro-linux): noise cancelling of the BP1 Pro.
+
 ## boAt (Airoha: Nirvana, Rockerz)
 
 BoatBar (MIT, Copyright (c) 2026 Vaibhav Sharma; github.com/vaaibhavsharma/BoatBar): numbers and recorded messages of a Nirvana Lucid.
