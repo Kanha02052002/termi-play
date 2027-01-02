@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often to look which output it is.
 const LOOK: Duration = Duration::from_secs(2);
@@ -14,6 +14,10 @@ const LOOK: Duration = Duration::from_secs(2);
 const FULL: Duration = Duration::from_secs(30);
 /// How long to wait before connecting again: after the first failure, and after the others. An app on the phone may need the earphones.
 const AGAIN: [Duration; 2] = [Duration::from_secs(30), Duration::from_secs(300)];
+/// After so many rounds in which they didn't have the service, it isn't tried again until the output changes or the user wants it.
+const ROUNDS: usize = 2;
+/// The screen is drawn anew at most this often for values that change.
+const CALM: Duration = Duration::from_millis(250);
 /// How often to ask for the battery and the switches: while their page is open, and otherwise.
 const ASK: [Duration; 2] = [Duration::from_secs(30), Duration::from_secs(120)];
 /// Some don't hear the first message. Without any answer they are asked once more after this.
@@ -41,6 +45,10 @@ const MESSAGES: usize = 32;
 const LONGEST: usize = 1024;
 /// Bytes of one piece that are read, at most.
 const MOST: usize = 4096;
+/// How long to wait for bytes before looking for orders.
+const PAUSE: Duration = Duration::from_millis(200);
+/// Added to the percent of a battery that was told earlier, so that it is seen whether a message tells it again.
+const MARK: u8 = 128;
 /// Connections that hang, at most.
 const HANGING: usize = 2;
 
@@ -173,9 +181,12 @@ pub trait World: Send + Sync {
 enum Said {
     /// The language with this place in the list is understood.
     Speaks(usize),
+    /// Everything as it is now.
     State(Box<State>, [Option<Heard>; 4], Option<(What, usize)>),
     /// What AirPods said to everybody, and what the program for their noise control says.
     Air(Box<State>, [Option<Heard>; 4]),
+    /// Listening to them ended by itself.
+    Deaf,
     Noise(Option<Control>, Option<usize>),
     Handed,
     Trouble(String),
@@ -226,7 +237,7 @@ impl Desk {
                     Err(RecvTimeoutError::Disconnected) => return,
                 };
                 w.step(first, &tell);
-                wait = LOOK;
+                wait = w.wait();
             }
         });
         Desk { tx }
@@ -244,6 +255,7 @@ struct Watch {
     talk: bool,
     view: View,
     told: Option<View>,
+    shown: Instant,
     call: Option<Call>,
     number: u64,
     hanging: Arc<AtomicUsize>,
@@ -253,6 +265,11 @@ struct Watch {
     /// When to connect, and how often that failed since it last worked.
     due: Duration,
     failed: usize,
+    /// Rounds in a row in which they didn't have the service.
+    unknown: usize,
+    /// When to listen to AirPods again, after that ended by itself, and how often it did.
+    deaf: Option<Duration>,
+    deafs: usize,
     fresh: bool,
     /// Which language worked with the device at this address.
     speaks: HashMap<u64, usize>,
@@ -264,7 +281,7 @@ struct Watch {
 impl Watch {
     fn new(world: Arc<dyn World>, back: Sender<In>, talk: bool) -> Watch {
         let now = world.now();
-        Watch { world, back, talk, view: View::default(), told: None, call: None, number: 0, hanging: Arc::default(), looked: now, read: now, due: now, failed: 0, fresh: true, speaks: HashMap::new(), page: Arc::default(), breaks: None }
+        Watch { world, back, talk, view: View::default(), told: None, shown: Instant::now(), call: None, number: 0, hanging: Arc::default(), looked: now, read: now, due: now, failed: 0, unknown: 0, deaf: None, deafs: 0, fresh: true, speaks: HashMap::new(), page: Arc::default(), breaks: None }
     }
 
     fn step(&mut self, m: Option<In>, tell: &dyn Fn(News)) {
@@ -273,17 +290,18 @@ impl Watch {
         if now > self.looked + ASLEEP || now + LOOK < self.looked {
             self.drop_call();
             self.view.wish = None;
-            (self.failed, self.due, self.fresh) = (0, now + LOOK, true);
+            (self.failed, self.unknown, self.due, self.fresh) = (0, 0, now + LOOK, true);
         }
         match m {
             Some(In::Order(Order::Talk(on))) => {
                 self.talk = on;
                 self.drop_call();
-                (self.failed, self.due) = (0, now);
+                (self.failed, self.unknown, self.due) = (0, 0, now);
             }
             Some(In::Order(Order::Page(open))) => self.page.store(open, Relaxed),
             Some(In::Order(Order::Again)) => {
-                self.fresh = true;
+                (self.fresh, self.unknown) = (true, 0);
+                self.deaf = self.deaf.map(|_| now);
                 match &self.call {
                     Some(c) => _ = c.orders.send(Order::Again),
                     None => self.due = now,
@@ -302,9 +320,40 @@ impl Watch {
             self.look(now, tell);
         }
         self.connect(now);
-        if self.told.as_ref() != Some(&self.view) {
+        if self.deaf.is_some_and(|d| now >= d) {
+            self.deaf = None;
+            self.hark();
+        }
+        if self.told.as_ref() != Some(&self.view) && self.held().is_none() {
             tell(News::View(Box::new(self.view.clone())));
-            self.told = Some(self.view.clone());
+            (self.told, self.shown) = (Some(self.view.clone()), Instant::now());
+        }
+    }
+
+    /// How long the news has to wait because only values changed, and others were shown just now.
+    fn held(&self) -> Option<Duration> {
+        let values = self.told.as_ref().is_some_and(|t| (&t.output, t.line, t.wish) == (&self.view.output, self.view.line, self.view.wish));
+        CALM.checked_sub(self.shown.elapsed()).filter(|left| values && !left.is_zero())
+    }
+
+    /// Until the next step, when nothing comes.
+    fn wait(&self) -> Duration {
+        if self.told.as_ref() == Some(&self.view) { LOOK } else { self.held().unwrap_or(Duration::ZERO) }
+    }
+
+    /// Listens to AirPods on a thread of its own, until the call is dropped or Windows ends it.
+    fn hark(&mut self) {
+        let (Some(c), Some(o)) = (&self.call, self.view.output.clone()) else { return };
+        let (w, stop, b, n) = (self.world.clone(), c.stop.clone(), self.back.clone(), c.number);
+        let started = std::thread::Builder::new().name("earphones' air".into()).stack_size(512 << 10).spawn(move || {
+            w.listen(&o, &stop, &|mut state, ago| {
+                let parts = parts_of(&mut state, w.now().saturating_sub(ago));
+                _ = b.send(In::Said(n, Said::Air(Box::new(state), parts)));
+            });
+            _ = b.send(In::Said(n, Said::Deaf));
+        });
+        if started.is_err() {
+            self.deaf = Some(self.world.now() + AGAIN[1]);
         }
     }
 
@@ -323,13 +372,14 @@ impl Watch {
             tell(News::Moved { was, now: new });
             self.drop_call();
             self.view = View::default();
-            (self.failed, self.due) = (0, now);
+            (self.failed, self.unknown, self.due) = (0, 0, now);
         }
         self.view.output = o;
     }
 
     fn drop_call(&mut self) {
         self.call = None;
+        (self.deaf, self.deafs) = (None, 0);
         // Nobody tells what changes from now on, so nothing of it stays as if it were so.
         self.view = View { output: self.view.output.take(), ..View::default() };
     }
@@ -365,13 +415,6 @@ impl Watch {
             if !airpods {
                 say(Said::Over(languages(&*world, to, talks, &Ends { orders: &rx, stop: &stop, page: &page }, &say)));
             } else {
-                let (w, s, b) = (world.clone(), stop.clone(), back.clone());
-                let _ = std::thread::Builder::new().name("earphones' air".into()).stack_size(512 << 10).spawn(move || {
-                    w.listen(&o, &s, &|mut state, ago| {
-                        let parts = parts_of(&mut state, w.now().saturating_sub(ago));
-                        _ = b.send(In::Said(n, Said::Air(Box::new(state), parts)));
-                    });
-                });
                 noise(&*world, &rx, &stop, &say);
             }
             hanging.fetch_sub(1, Relaxed);
@@ -386,14 +429,17 @@ impl Watch {
             self.view.line = if airpods { Line::Listening } else { Line::Connecting };
         }
         self.call = Some(c);
+        if airpods {
+            self.hark();
+        }
     }
 
-    /// What was heard goes on the screen. What wasn't said this time keeps its number and its time.
+    /// What was heard goes on the screen. What isn't there any more goes from it.
     fn hear(&mut self, s: State, parts: [Option<Heard>; 4], now: Duration) {
         for (mine, new) in self.view.parts.iter_mut().zip(parts) {
             // An equal number heard again a moment later is no reason to draw.
             let old = |h: &Heard| new.is_some_and(|n| n.charge == h.charge && n.at < h.at + 20) && h.at <= now.as_secs();
-            if new.is_some() && !mine.as_ref().is_some_and(old) {
+            if !mine.as_ref().is_some_and(old) {
                 *mine = new;
             }
         }
@@ -410,14 +456,21 @@ impl Watch {
                 }
             }
             Said::State(s, parts, wish) => {
-                (self.view.line, self.failed) = (Line::On, 0);
+                (self.view.line, self.failed, self.unknown) = (Line::On, 0, 0);
                 self.hear(*s, parts, now);
                 self.view.wish = wish;
             }
-            Said::Air(s, parts) => {
+            Said::Air(s, mut parts) => {
+                self.deafs = 0;
+                // The case only tells its battery while it is open.
+                parts[2] = parts[2].or(self.view.parts[2]);
                 let controls = std::mem::take(&mut self.view.controls);
                 self.hear(*s, parts, now);
                 self.view.controls = controls;
+            }
+            Said::Deaf => {
+                self.deaf = Some(now + AGAIN[self.deafs.min(1)]);
+                self.deafs += 1;
             }
             Said::Noise(c, wish) => {
                 self.view.controls = c.into_iter().filter(|c| !c.choices.is_empty()).collect();
@@ -444,7 +497,8 @@ impl Watch {
             Said::Over(no) => {
                 self.drop_call();
                 self.view.line = Line::Waiting(no);
-                self.due = now + AGAIN[self.failed.min(1)];
+                self.unknown = if no == No::Unknown { self.unknown + 1 } else { 0 };
+                self.due = if self.unknown >= ROUNDS { Duration::MAX } else { now + AGAIN[self.failed.min(1)] };
                 self.failed += 1;
             }
         }
@@ -500,7 +554,7 @@ fn languages(world: &dyn World, to: u64, talks: Vec<(usize, Box<dyn Talk>)>, end
             std::thread::sleep(BREATH);
         }
         let no = match open(world, to, &*talk, ends.stop) {
-            Ok(wire) => match converse(&*wire, &mut *talk, ends, world, Duration::from_millis(150), &|s| {
+            Ok(wire) => match converse(&*wire, &mut *talk, ends, world, PAUSE, &|s| {
                 if matches!(s, Said::State(..)) {
                     say(Said::Speaks(i));
                 }
@@ -543,6 +597,40 @@ fn open(world: &dyn World, to: u64, talk: &dyn Talk, stop: &AtomicBool) -> Resul
     Err(why)
 }
 
+fn four(s: &mut State) -> [&mut Option<Charge>; 4] {
+    [&mut s.left, &mut s.right, &mut s.case, &mut s.whole]
+}
+
+/// Lets the language read, with the batteries it told last in the state. What it leaves empty is gone, and only what it told again
+/// gets a new time. Returns the answers, and whether anything about the batteries was told. They aren't in the state afterwards.
+fn read(talk: &mut dyn Talk, bytes: &[u8], state: &mut State, parts: &mut [Option<Heard>; 4], at: u64) -> (Vec<Vec<u8>>, bool) {
+    for (s, p) in four(state).into_iter().zip(parts.iter()) {
+        *s = p.map(|p| Charge { percent: p.charge.percent | MARK, ..p.charge });
+    }
+    let answers = talk.read(bytes, state);
+    let mut told = false;
+    for (s, p) in four(state).into_iter().zip(parts) {
+        let new = match (s.take(), *p) {
+            // Only whether it is charging was told, or nothing.
+            (Some(c), Some(was)) if c.percent == was.charge.percent | MARK => {
+                told |= c.charging != was.charge.charging;
+                Some(Heard { charge: Charge { charging: c.charging, ..was.charge }, ..was })
+            }
+            (Some(c), _) if c.percent <= 100 => {
+                told = true;
+                Some(Heard { charge: c, at })
+            }
+            (Some(_), was) => was,
+            (None, was) => {
+                told |= was.is_some();
+                None
+            }
+        };
+        *p = new;
+    }
+    (answers, told)
+}
+
 /// Takes the batteries out of a state, with the time.
 fn parts_of(s: &mut State, now: Duration) -> [Option<Heard>; 4] {
     let at = now.as_secs();
@@ -564,7 +652,7 @@ fn send(wire: &dyn Wire, all: Vec<Vec<u8>>) -> Result<(), String> {
 
 /// Talk until the line ends. Returns why it did, and whether anything was understood. Only what `talk` gives is sent.
 fn converse(wire: &dyn Wire, talk: &mut dyn Talk, &Ends { orders, stop, page }: &Ends, world: &dyn World, pause: Duration, say: &dyn Fn(Said)) -> (No, bool) {
-    let mut state = State::default();
+    let (mut state, mut parts) = (State::default(), [None; 4]);
     let (from, mut last, mut asked) = (world.now(), world.now(), world.now());
     // Whether anything came, and whether it was understood.
     let (mut came_once, mut heard) = (false, false);
@@ -601,7 +689,7 @@ fn converse(wire: &dyn Wire, talk: &mut dyn Talk, &Ends { orders, stop, page }: 
                     return (No::Lost, heard);
                 } else {
                     wish = Some((what, choice, now + if what == What::TwoDevices { ANEW } else { UNHEEDED }, now + CHECK, false));
-                    say(Said::State(Box::new(state.clone()), [None; 4], Some((what, choice))));
+                    say(Said::State(Box::new(state.clone()), parts, Some((what, choice))));
                 }
             }
             Some(Order::Again) => soon = Some(now),
@@ -611,10 +699,8 @@ fn converse(wire: &dyn Wire, talk: &mut dyn Talk, &Ends { orders, stop, page }: 
             if !std::mem::replace(&mut came_once, true) {
                 soon = None;
             }
-            // Each message only says what it is about, so the batteries start empty: an old number isn't heard anew.
             let was = state.clone();
-            let answers = talk.read(&bytes[..bytes.len().min(MOST)], &mut state);
-            let parts = parts_of(&mut state, now);
+            let (answers, told) = read(talk, &bytes[..bytes.len().min(MOST)], &mut state, &mut parts, now.as_secs());
             tidy(&mut state);
             if send(wire, answers).is_err() {
                 return (No::Lost, heard);
@@ -624,7 +710,7 @@ fn converse(wire: &dyn Wire, talk: &mut dyn Talk, &Ends { orders, stop, page }: 
                 wish = None;
             }
             // Bytes without any meaning aren't an answer.
-            if done || was != state || parts.iter().any(Option::is_some) {
+            if done || was != state || told {
                 heard = true;
                 say(Said::State(Box::new(state.clone()), parts, wish.map(|w| (w.0, w.1))));
             }
@@ -639,7 +725,7 @@ fn converse(wire: &dyn Wire, talk: &mut dyn Talk, &Ends { orders, stop, page }: 
                 // The answer may have been the same as before, and then no news came of it.
                 let (what, choice) = (*what, *choice);
                 wish = None;
-                say(if state.controls.iter().any(|c| c.what == what && c.now == Some(choice)) { Said::State(Box::new(state.clone()), [None; 4], None) } else { Said::Unheeded(what) });
+                say(if state.controls.iter().any(|c| c.what == what && c.now == Some(choice)) { Said::State(Box::new(state.clone()), parts, None) } else { Said::Unheeded(what) });
             }
             // More than once: some get the order itself only after they answered a question.
             Some((_, _, _, next, read)) if now >= *next => {
@@ -664,6 +750,29 @@ impl Socket {
     pub fn new(s: std::net::TcpStream) -> std::io::Result<Socket> {
         s.set_nonblocking(true)?;
         Ok(Socket(s))
+    }
+
+    /// Sleeps until something came, or the line ended, or this time is over.
+    fn ready(&self, wait: Duration) {
+        use std::os::windows::io::AsRawSocket;
+        #[repr(C)]
+        struct Poll {
+            socket: usize,
+            wanted: i16,
+            is: i16,
+        }
+        #[link(name = "ws2_32")]
+        unsafe extern "system" {
+            fn WSAPoll(all: *mut Poll, count: u32, ms: i32) -> i32;
+        }
+        /// There are bytes to read.
+        const BYTES: i16 = 0x100;
+        let mut p = Poll { socket: self.0.as_raw_socket() as usize, wanted: BYTES, is: 0 };
+        // At least a moment, so that no answer of Windows makes this run in a circle.
+        let n = unsafe { WSAPoll(&mut p, 1, wait.as_millis().clamp(1, 1000) as i32) };
+        if n < 0 || n > 0 && p.is & BYTES == 0 {
+            std::thread::sleep(wait.min(Duration::from_millis(50)));
+        }
     }
 }
 
@@ -695,7 +804,7 @@ impl Wire for Socket {
                 Ok(n) => return Ok(Some(b[..n].to_vec())),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
                     let Some(left) = wait.checked_sub(from.elapsed()).filter(|l| !l.is_zero()) else { return Ok(None) };
-                    std::thread::sleep(left.min(Duration::from_millis(50)));
+                    self.ready(left);
                 }
                 Err(e) => return Err(e.to_string()),
             }

@@ -11,6 +11,8 @@ pub enum Kind {
     Wireless,
     /// Earphones with a case.
     Buds,
+    /// Windows doesn't say what it is, or it is only a program.
+    Other,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -44,8 +46,10 @@ impl Output {
 /// Where Windows can't tell headphones in the jack from speakers, they are speakers.
 fn kind(form: Option<u32>, bus: &str, class: Option<u32>, name: &str) -> Kind {
     const SPEAKERS: u32 = 1;
+    const LINE: u32 = 2;
     const HEADPHONES: u32 = 3;
     const HEADSET: u32 = 5;
+    const DIGITAL: u32 = 8;
     const SCREEN: u32 = 9;
     let bus = bus.to_ascii_uppercase();
     if bus.starts_with("BTH") {
@@ -58,10 +62,13 @@ fn kind(form: Option<u32>, bus: &str, class: Option<u32>, name: &str) -> Kind {
         return if loud { Kind::Speakers } else if in_a_case(name) { Kind::Buds } else { Kind::Wireless };
     }
     match form {
+        // These buses are for what only exists in Windows.
+        _ if bus == "ROOT" || bus == "SWD" => Kind::Other,
         Some(SCREEN) => Kind::Screen,
         _ if bus == "USB" => Kind::Usb,
         Some(HEADPHONES | HEADSET) => Kind::Wired,
-        _ => Kind::Speakers,
+        Some(SPEAKERS | LINE | DIGITAL) => Kind::Speakers,
+        _ => Kind::Other,
     }
 }
 
@@ -335,8 +342,15 @@ mod tests {
             (Some(3), "BTHENUM", Kind::Wireless),
             (Some(5), "BTHHFENUM", Kind::Wireless),
             (Some(1), "BTHENUM", Kind::Speakers),
-            (None, "", Kind::Speakers),
-            (Some(77), "ROOT", Kind::Speakers),
+            (Some(2), "HDAUDIO", Kind::Speakers),
+            (None, "USB", Kind::Usb),
+            (None, "", Kind::Other),
+            (None, "HDAUDIO", Kind::Other),
+            (Some(0), "HDAUDIO", Kind::Other),
+            (Some(10), "HDAUDIO", Kind::Other),
+            (Some(77), "HDAUDIO", Kind::Other),
+            (Some(1), "ROOT", Kind::Other),
+            (Some(3), "swd", Kind::Other),
         ] {
             assert_eq!(kind(form, bus, None, "x"), want, "{form:?} {bus}");
         }

@@ -10,11 +10,12 @@ use sha2::{Digest, Sha256};
 const MOST: usize = 24;
 
 /// An output, as the engine remembers it.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
 pub struct Place {
     /// As cpal calls it.
     pub id: String,
-    /// The same whenever it is back. A hash: names and addresses aren't kept.
+    /// The same whenever it is back. It can hold an address, so it isn't for the log or a file.
     pub key: String,
     /// Headphones, or anything wireless: when it goes, others would hear the music.
     private: bool,
@@ -26,6 +27,14 @@ pub trait World: Send + Sync {
     fn id(&self) -> Option<String>;
     fn look(&self) -> Option<Output>;
     fn there(&self, id: &str) -> bool;
+    /// What to open there. Asked for here, so that the screen never waits for it.
+    fn device(&self) -> Option<cpal::Device> {
+        None
+    }
+    /// Windows can name the next output before it says that the headphones are gone.
+    fn rest(&self) {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
 }
 
 pub struct Windows;
@@ -40,9 +49,24 @@ impl World for Windows {
     fn there(&self, id: &str) -> bool {
         super::output::there(id)
     }
+    fn device(&self) -> Option<cpal::Device> {
+        use cpal::traits::HostTrait;
+        cpal::default_host().default_output_device()
+    }
 }
 
-#[derive(PartialEq, Debug)]
+/// Whether the music should go on where the sound goes now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Halt {
+    No,
+    /// The headphones are gone.
+    Gone,
+    /// Windows doesn't say where it goes.
+    Unsure,
+}
+
+#[derive(PartialEq)]
+#[cfg_attr(test, derive(Debug))]
 pub struct Answer {
     pub id: Option<String>,
     /// Only when it is another one than before.
@@ -57,9 +81,8 @@ fn plain(id: &str) -> &str {
 }
 
 fn place(id: String, o: &Output) -> Place {
-    let hash = Sha256::digest(format!("termi-play output {}", o.key()));
     let head = matches!(o.kind, Kind::Wired | Kind::Wireless | Kind::Buds);
-    Place { id, key: hash[..8].iter().map(|b| format!("{b:02x}")).collect(), private: head || o.kind == Kind::Usb || o.address.is_some(), head }
+    Place { id, key: o.key(), private: head || o.kind == Kind::Usb || o.address.is_some(), head }
 }
 
 pub fn ask(before: Option<&Place>, w: &dyn World) -> Answer {
@@ -71,8 +94,12 @@ pub fn ask(before: Option<&Place>, w: &dyn World) -> Answer {
     let new = id.clone().and_then(|id| w.look().filter(|o| o.id == plain(&id)).map(|o| place(id, &o)));
     let gone = before.is_some_and(|b| {
         // For calls Windows has a second output on the same headphones.
-        let there = new.as_ref().is_some_and(|n| n.key == b.key) || w.there(plain(&b.id));
-        habits::hold_back(b.private, there, new.as_ref().is_some_and(|n| n.head))
+        let same = new.as_ref().is_some_and(|n| n.key == b.key);
+        let gone = |there| habits::hold_back(b.private, same || there, new.as_ref().is_some_and(|n| n.head));
+        gone(w.there(plain(&b.id))) || gone(false) && {
+            w.rest();
+            gone(w.there(plain(&b.id)))
+        }
     });
     Answer { id, place: new, gone }
 }
@@ -93,6 +120,8 @@ pub struct Habits {
     pub gone: bool,
     /// Volume, equalizer and surround belong to each output.
     pub apart: bool,
+    /// Random, so that nobody can find out from `all` which headphones they are.
+    salt: String,
     /// The output that the present ones belong to.
     pub last: Option<String>,
     /// The newest last.
@@ -109,7 +138,7 @@ pub struct Kept {
 
 impl Default for Habits {
     fn default() -> Self {
-        Habits { ears: true, gone: true, apart: false, last: None, all: Vec::new() }
+        Habits { ears: true, gone: true, apart: false, salt: String::new(), last: None, all: Vec::new() }
     }
 }
 
@@ -119,9 +148,10 @@ impl Habits {
         if !self.apart {
             return false;
         }
+        let Some(to) = self.code(to) else { return false };
         let at = self.all.iter().position(|k| k.of == to);
-        let what = habits::sound(self.last.as_deref(), to, at.is_some());
-        let before = self.last.replace(to.into());
+        let what = habits::sound(self.last.as_deref(), &to, at.is_some());
+        let before = self.last.replace(to);
         if what == Sound::Stay {
             return false;
         }
@@ -137,6 +167,18 @@ impl Habits {
         let other = was.volume != *volume || was.equalizer != *equalizer || was.surround != *surround;
         self.keep(was);
         other
+    }
+
+    /// What this output is called in the settings.
+    fn code(&mut self, key: &str) -> Option<String> {
+        let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        if self.salt.is_empty() {
+            let mut b = [0u8; 16];
+            getrandom::fill(&mut b).ok()?;
+            // What was kept without it could be turned back into an address.
+            (self.salt, self.last, self.all) = (hex(&b), None, Vec::new());
+        }
+        Some(hex(&Sha256::digest(format!("{} {key}", self.salt))[..8]))
     }
 
     fn keep(&mut self, k: Kept) {
@@ -162,8 +204,9 @@ impl Habits {
         if self.apart == kept.apart && self.apart != file.apart {
             self.split(file.apart);
         }
-        if self.all == kept.all {
-            self.all = file.all;
+        // With another salt, the other window's entries mean nothing here.
+        if self.all == kept.all && (self.salt.is_empty() || self.salt == file.salt) {
+            (self.salt, self.all) = (file.salt, file.all);
         }
     }
 }
@@ -185,6 +228,10 @@ mod tests {
         }
         fn there(&self, id: &str) -> bool {
             self.0.lock().unwrap().1.iter().any(|x| x == id)
+        }
+        /// In this time Windows notices that they are gone.
+        fn rest(&self) {
+            self.0.lock().unwrap().1.retain(|x| x != "going");
         }
     }
 
@@ -214,15 +261,30 @@ mod tests {
             assert!(!go(&h, Some(out("w", Kind::Wired, None)), &["w"]).gone, "other headphones");
         }
         assert!(!go(&out("s", Kind::Speakers, None), Some(out("t", Kind::Screen, None)), &["t"]).gone);
+        // Windows named the speakers first.
+        assert!(go(&out("going", Kind::Buds, Some(1)), speakers(), &["s", "going"]).gone);
         // A call: the same earphones with Windows' other output.
         assert!(!go(&out("music", Kind::Buds, Some(7)), Some(out("calls", Kind::Buds, Some(7))), &["calls"]).gone);
     }
 
     #[test]
     fn nothing_kept_says_which_headphones_they_are() {
-        let p = place("wasapi:h".into(), &out("h", Kind::Buds, Some(0xabcdef123456)));
-        assert!(p.key.len() == 16 && !format!("{p:?}").contains("abcdef123456") && !format!("{p:?}").contains("Somebody"));
-        assert_ne!(p.key, place("wasapi:h".into(), &out("h", Kind::Buds, Some(0xabcdef123457))).key);
+        let key = place("wasapi:h".into(), &out("h", Kind::Buds, Some(0xabcdef123456))).key;
+        let kept = || {
+            let mut n = now(50);
+            n.come(&key);
+            n.come("other");
+            n.come(&key);
+            (n.0.last.clone().unwrap(), serde_json::to_string(&n.0).unwrap())
+        };
+        let (a, b) = (kept(), kept());
+        assert!(!a.1.contains("abcdef123456") && !a.1.contains("Somebody"));
+        assert!(a.0.len() == 16 && a.0 != b.0, "another PC has another code for the same headphones");
+        // An entry from before there was a salt is forgotten.
+        let mut n = now(50);
+        n.0.last = Some("old".into());
+        n.0.all.push(Kept { of: "old".into(), volume: 200, equalizer: Equalizer::default(), surround: Surround::default() });
+        assert!(!n.come(&key) && n.0.all.is_empty() && n.1 == 50);
     }
 
     struct Now(Habits, u16, Equalizer, Surround);
@@ -267,7 +329,8 @@ mod tests {
         // A number that can't be.
         n.0.split(true);
         n.come("a");
-        n.0.all.push(Kept { of: "b".into(), volume: 9000, equalizer: Equalizer::default(), surround: Surround::default() });
+        let b = n.0.code("b").unwrap();
+        n.0.all.push(Kept { of: b, volume: 9000, equalizer: Equalizer::default(), surround: Surround::default() });
         assert!(n.come("b") && n.1 == MAX_VOLUME);
     }
 

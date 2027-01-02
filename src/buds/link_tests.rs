@@ -61,6 +61,8 @@ impl Talk for Letters {
         match bytes[0] {
             b'l' => s.left = c,
             b'r' => s.right = c,
+            // Only the right one is there.
+            b'R' => (s.left, s.right) = (None, c),
             b'c' => s.case = c,
             b'n' => s.controls = vec![Control { what: What::Noise, choices: vec!["Off", "On"], now: Some(n as usize) }],
             b't' => s.controls = vec![Control { what: What::TwoDevices, choices: vec!["Off", "On"], now: Some(n as usize) }],
@@ -324,6 +326,187 @@ fn an_order_that_follows_an_answer_goes_out_and_is_read_back() {
     b.until("read back again", |b| b.sent("ask") == 2);
     b.says("n1");
     b.until("done", |b| b.w.view.wish.is_none() && b.w.view.controls[0].now == Some(1));
+}
+
+#[test]
+fn an_earphone_that_is_gone_keeps_no_battery() {
+    let mut b = Bench::on("Letters");
+    b.says("r90");
+    b.until("right", |b| b.w.view.parts[1].is_some());
+    b.later(10);
+    b.step(None);
+    b.says("R89");
+    b.until("only right", |b| b.w.view.parts[1].unwrap().charge.percent == 89);
+    assert_eq!(b.w.view.parts[0], None);
+    // The same number told again is a new one.
+    b.later(14);
+    b.step(None);
+    std::thread::sleep(Duration::from_millis(50));
+    b.later(14);
+    b.says("r89");
+    b.until("heard again", |b| b.w.view.parts[1].unwrap().at == 1038);
+}
+
+/// Each language: a name, what makes it known which model it is, and a message about a switch. All taken from the tests of that language.
+const ELSE: [(&str, &[&str], &str); 20] = [
+    ("CMF Buds 2", &[], "5560011e400300090103008bdc"),
+    ("OnePlus Buds Pro 3", &["aa0b0000038101040000144006"], "aa0b00000c81010400 00010101"),
+    ("Galaxy Buds2 Pro", &["fd1b10610d00575401001165000000030022010401040100000003001e55dd"], "fd05004278027fd2dd"),
+    ("Galaxy Buds2", &["fd2810610a0364640101113300033f2201003c013c0102000366000100100000000011020101000000bea3dd"], "fd05004278027fd2dd"),
+    ("WF-1000XM5", &["3e010100000000023c3e0c00000000080100030000000000183c"], "3e010000000000013c3e0c00000000076717010101000a9e3c"),
+    ("WH-1000XM4", &["3e010100000000023c3e0c000000000401007000813c"], "3e010100000000023c3e0c0000000008670201020001010f913c"),
+    ("Bose QC45", &["00030303403901"], "010a030107"),
+    ("MOMENTUM 4", &["ff03000d0495130641434145425420426c61636b00"], "ff0300010495190501"),
+    ("soundcore Liberty 4 NC", &[], "09ff000001060111000015000000000036"),
+    ("JBL Live Pro 2 TWS", &[], "aa910712010002010300"),
+    ("HUAWEI FreeBuds Pro 3", &[], "5a0007002b2a010202025311"),
+    ("Redmi Buds 6 Lite", &[], "fedcbac7f400064e04000b0203ef"),
+    ("EarFun Air Pro 4", &[], "ff040002000a83150001"),
+    ("GOBOULT Z40", &["0327020003ff01ff"], "03270200030c0105"),
+    ("QCY MeloBuds Pro", &[], "ff051703010302"),
+    ("boAt Nirvana Lucid", &[], "055b08000109050000030000"),
+    ("EAH-AZ100", &["055b09000000 00a10000faf901", "055b0400d40c0000"], "055b06000a000001354c"),
+    ("Baseus Bass BP1 Pro", &[], "aa330165"),
+    ("Pixel Buds Pro 2", &[], "7e00ab03080110151dea71de7d5e2551aed0ae2a042202100150736b5f7e"),
+    ("SoundPEATS Air4 Pro", &[], "ff040002000a83100001"),
+];
+
+#[test]
+fn a_message_about_something_else_keeps_the_batteries() {
+    let hex = |t: &str| -> Vec<u8> {
+        let d: Vec<u32> = t.chars().filter_map(|c| c.to_digit(16)).collect();
+        d.chunks(2).map(|p| (p[0] * 16 + p[1]) as u8).collect()
+    };
+    for (name, before, message) in ELSE {
+        let mut talk = crate::buds::talks(name, &[]).into_iter().next().unwrap_or_else(|| panic!("{name}"));
+        let (mut s, mut none) = (State::default(), [None; 4]);
+        talk.hello();
+        for m in before {
+            read(&mut *talk, &hex(m), &mut s, &mut none, 1);
+        }
+        talk.ask();
+        let old = [1, 50, 99, 100].map(|percent| Some(Heard { charge: Charge { percent, charging: percent == 50 }, at: 1 }));
+        let (mut parts, was) = (old, s.controls.clone());
+        let (_, told) = read(&mut *talk, &hex(message), &mut s, &mut parts, 2);
+        assert!(s.controls != was, "{name} doesn't understand it: {was:?}");
+        assert!(parts == old && !told, "{name}: {parts:?}");
+        assert!([s.left, s.right, s.case, s.whole] == [None; 4]);
+    }
+}
+
+#[test]
+fn only_what_is_told_again_gets_a_new_time() {
+    let mut talk = Letters(vec![1]);
+    let (mut s, mut parts) = (State::default(), [None; 4]);
+    let heard = |percent, at| Some(Heard { charge: Charge { percent, charging: false }, at });
+    for (at, says, told, want) in [
+        (1, "l80", true, [heard(80, 1), None, None, None]),
+        (2, "r80", true, [heard(80, 1), heard(80, 2), None, None]),
+        (3, "l80", true, [heard(80, 3), heard(80, 2), None, None]),
+        (4, "n1", false, [heard(80, 3), heard(80, 2), None, None]),
+        (5, "R7", true, [None, heard(7, 5), None, None]),
+        (6, "l255", false, [None, heard(7, 5), None, None]),
+    ] {
+        assert_eq!((read(&mut talk, says.as_bytes(), &mut s, &mut parts, at).1, parts), (told, want), "{says}");
+    }
+}
+
+#[test]
+fn listening_to_airpods_begins_again() {
+    /// Bluetooth isn't ready: gives up at once.
+    struct Deaf(Fake, AtomicUsize);
+    impl World for Deaf {
+        fn id(&self) -> Option<String> {
+            self.0.id()
+        }
+        fn look(&self) -> Option<Output> {
+            self.0.look()
+        }
+        fn talks(&self, _: &Output) -> Vec<Box<dyn Talk>> {
+            vec![]
+        }
+        fn open(&self, _: u64, _: At) -> Result<Box<dyn Wire>, No> {
+            Err(No::Refused)
+        }
+        fn now(&self) -> Duration {
+            self.0.now()
+        }
+        fn listen(&self, _: &Output, _: &AtomicBool, _: &dyn Fn(State, Duration)) {
+            self.1.fetch_add(1, Relaxed);
+        }
+        fn noise(&self) -> Option<Control> {
+            None
+        }
+        fn set_noise(&self, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let mut b = Bench::new(bt("AirPods", 1));
+    let d = Arc::new(Deaf(b.f.clone(), AtomicUsize::new(0)));
+    let (tx, rx) = channel();
+    (b.w, b.rx) = (Watch::new(d.clone(), tx, true), rx);
+    let pass = |b: &mut Bench, secs: u64| {
+        for _ in 0..secs / 10 {
+            b.later(10);
+            b.step(None);
+            while let Ok(m) = b.rx.recv_timeout(Duration::from_millis(5)) {
+                b.step(Some(m));
+            }
+        }
+    };
+    let times = || d.1.load(Relaxed);
+    b.step(None);
+    pass(&mut b, 20);
+    assert_eq!(times(), 1);
+    pass(&mut b, 20);
+    assert_eq!(times(), 2, "after half a minute");
+    pass(&mut b, 280);
+    assert_eq!(times(), 2);
+    pass(&mut b, 40);
+    assert_eq!(times(), 3, "after five minutes");
+    b.order(Order::Again);
+    b.until("at once by hand", |_| times() == 4);
+    assert_eq!(b.w.view.line, Line::Listening);
+}
+
+#[test]
+fn what_they_do_not_have_is_tried_twice() {
+    let mut b = Bench::new(bt("Letters", 1));
+    b.with(|m| m.no = HashMap::from([(1, No::Unknown), (2, No::Unknown)]));
+    let quarter = |b: &mut Bench| {
+        for _ in 0..90 {
+            b.later(10);
+            b.step(None);
+            while let Ok(m) = b.rx.recv_timeout(Duration::from_millis(1)) {
+                b.step(Some(m));
+            }
+        }
+        b.until("over", |b| b.w.call.is_none());
+        b.with(|m| std::mem::take(&mut m.opened).len() / 2)
+    };
+    assert_eq!(quarter(&mut b), 2);
+    assert_eq!(b.w.view.line, Line::Waiting(No::Unknown));
+    b.order(Order::Again);
+    assert_eq!(quarter(&mut b), 2, "by hand it begins anew");
+    b.with(|m| m.output = bt("Letters", 2));
+    assert_eq!(quarter(&mut b), 2, "others are others");
+}
+
+#[test]
+fn values_that_change_all_the_time_are_shown_calmly() {
+    let mut b = Bench::on("Letters");
+    b.news.clear();
+    (0..100).for_each(|i| b.says(&format!("n{}", i % 2)));
+    b.says("l33");
+    let from = Instant::now();
+    b.until("all read", |b| b.w.view.parts[0].unwrap().charge.percent == 33);
+    let shown = b.news.len() as u128;
+    assert!(shown <= from.elapsed().as_millis() / 250 + 2, "{shown} in {:?}", from.elapsed());
+    // The last one isn't lost, and a wish doesn't wait.
+    b.until("shown", |b| b.w.told.as_ref() == Some(&b.w.view));
+    b.order(Order::Set(What::Noise, 0));
+    b.until("wish", |b| b.w.view.wish.is_some());
+    assert!(b.w.told.as_ref() == Some(&b.w.view));
 }
 
 #[test]

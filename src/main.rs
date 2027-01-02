@@ -632,7 +632,7 @@ impl Main {
             // Before anything else is done: a pause, and the volume of this output, come before its first sound.
             if let Some(m) = self.engine.moved.take() {
                 self.news();
-                self.app.output_moved(m.gone, m.key);
+                self.app.output_moved(m.halt, m.key);
                 self.commands();
                 self.engine.follow();
             }
@@ -975,7 +975,7 @@ impl Main {
                     win::trim();
                 }
             }
-            Cmd::Volume(v) => self.engine.out.set_volume(v),
+            Cmd::Volume(v) => self.engine.set_volume(v),
             Cmd::Mark(m) => self.engine.mark(m),
             Cmd::Pace(speed, pitch) => self.engine.out.set_pace(speed as f64 / 100.0, pitch as f64),
             Cmd::Part(from, to) => self.engine.set_part(from, to),

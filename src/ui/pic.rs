@@ -32,6 +32,7 @@ pub enum Icon {
     Screen,
     Wireless,
     Buds,
+    Output,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -113,6 +114,8 @@ fn icon(i: Icon, x: f32, y: f32) -> bool {
             let x = (x - 0.5).abs();
             (x - 0.24).hypot(y - 0.32) < 0.16 || inside(x, y, 0.26, 0.3, 0.4, 0.86, 0.07) || inside(x, y, 0.05, 0.25, 0.2, 0.39, 0.05)
         }
+        // Sound in a ring: something plays, and nobody says what.
+        Icon::Output => ring(0.5, 0.5, 0.4, 0.05) || inside(x, y, 0.28, 0.4, 0.37, 0.6, 0.03) || inside(x, y, 0.455, 0.28, 0.545, 0.72, 0.03) || inside(x, y, 0.63, 0.36, 0.72, 0.64, 0.03),
         Icon::Search => ring(0.43, 0.43, 0.26, 0.06) || stroke(x, y, (0.63, 0.63), (0.84, 0.84), 0.07),
         Icon::Note => ((x - 0.34) / 0.15).hypot((y - 0.76) / 0.11) < 1.0 || stroke(x, y, (0.45, 0.74), (0.45, 0.16), 0.045) || stroke(x, y, (0.45, 0.18), (0.74, 0.34), 0.06),
     }

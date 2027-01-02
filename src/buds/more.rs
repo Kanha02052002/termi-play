@@ -64,9 +64,6 @@ impl Pieces {
         whole
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
 }
 
 /// 1 to 100. Zero means "not there" in these languages: an earphone with an empty battery doesn't talk.

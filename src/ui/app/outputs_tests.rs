@@ -54,7 +54,7 @@ fn an_earphone_taken_out_pauses_and_goes_on() {
     assert!(a.sounding() && a.cmds.contains(&Cmd::Pause(false)));
     // Anything that is pressed leaves the rest to the user.
     type Do = fn(&mut App);
-    let all: [(&str, Do); 5] = [("a key", |a| a.key(Key::Down)), ("a click", |a| a.click(crate::ui::app::Act::Key(Key::Char('U')), 0.0)), ("a media key", |a| a.set_playing(false)), ("a jump", |a| a.jump(5.0)), ("the other output", |a| a.output_moved(false, None))];
+    let all: [(&str, Do); 5] = [("a key", |a| a.key(Key::Down)), ("a click", |a| a.click(crate::ui::app::Act::Key(Key::Char('U')), 0.0)), ("a media key", |a| a.set_playing(false)), ("a jump", |a| a.jump(5.0)), ("the other output", |a| a.output_moved(Halt::No, None))];
     for (name, press) in all {
         wear(&mut a, [true, true], 5000.0);
         wear(&mut a, [false, true], 5000.0);
@@ -89,40 +89,42 @@ fn a_song_that_is_still_getting_ready_waits_too() {
 #[test]
 fn headphones_that_are_gone_pause_and_space_goes_on() {
     let mut a = app();
-    a.output_moved(true, None);
+    a.output_moved(Halt::Gone, None);
     assert!(!a.sounding() && a.cmds == [Cmd::Pause(true)] && a.msg.contains("headphones are gone"), "{}", a.msg);
     // Nothing is said when nothing played.
     a.msg.clear();
     a.cmds.clear();
-    a.output_moved(true, None);
+    a.output_moved(Halt::Gone, None);
     assert!(a.msg.is_empty() && a.cmds.is_empty());
     a.key(Key::Char(' '));
     assert!(a.sounding());
-    a.output_moved(false, None);
+    a.output_moved(Halt::No, None);
     assert!(a.sounding());
+    a.output_moved(Halt::Unsure, None);
+    assert!(!a.sounding() && a.msg.contains("doesn't say where"));
 }
 
 #[test]
 fn each_output_brings_its_volume_back() {
     let mut a = app();
     a.set.volume = 150;
-    a.output_moved(false, Some("one".into()));
+    a.output_moved(Halt::No, Some("one".into()));
     assert!(a.cmds.is_empty() && a.set.habits.last.is_none(), "off by itself");
     a.set_change(SetRow::Apart, 1);
-    a.output_moved(false, Some("one".into()));
+    a.output_moved(Halt::No, Some("one".into()));
     assert_eq!(a.set.volume, 150);
     a.cmds.clear();
-    a.output_moved(false, Some("two".into()));
+    a.output_moved(Halt::No, Some("two".into()));
     assert!(a.set.volume == 100 && a.cmds == [Cmd::Volume(100), Cmd::Equalizer, Cmd::Surround, Cmd::Save], "{:?}", a.cmds);
     a.volume(30);
     a.set.equalizer.on = !a.set.equalizer.on;
     let eq = a.set.equalizer.clone();
-    a.output_moved(false, Some("one".into()));
+    a.output_moved(Halt::No, Some("one".into()));
     assert!(a.set.volume == 150 && a.set.equalizer != eq);
     // It stays muted when it was.
     a.muted = true;
     a.cmds.clear();
-    a.output_moved(false, Some("two".into()));
+    a.output_moved(Halt::No, Some("two".into()));
     assert!(a.set.volume == 30 && a.set.equalizer == eq && a.cmds.contains(&Cmd::Volume(0)));
 }
 
@@ -165,6 +167,28 @@ fn the_page_says_how_long_the_battery_lasts() {
         a.advance(30.0, &[0.0; BANDS]);
     }
     assert!(page(&a).contains("Lasts   about 2 h"), "{}", page(&a));
+}
+
+#[test]
+fn two_numbers_for_one_battery_are_not_mixed() {
+    let mut a = app();
+    // The headphones say 73, and Windows 70 whenever their own connection is gone.
+    let (mut own, mut windows) = (view(), view());
+    (own.parts, windows.parts) = ([None; 4], [None; 4]);
+    windows.output.as_mut().unwrap().battery = Some(70);
+    own.output = windows.output.clone();
+    for m in 0..=40 {
+        a.clock += 60;
+        let exact = 76 - (m / 13) as u8;
+        own.parts[3] = Some(Heard { charge: Charge { percent: exact, charging: false }, at: a.clock });
+        tell(&mut a, if m == 39 { &windows } else { &own });
+        a.advance(30.0, &[0.0; BANDS]);
+    }
+    let left = a.lasts_row(Some(70)).unwrap();
+    assert!(left.contains("about 16 h"), "73 left, 1 in 13 minutes: {left}");
+    tell(&mut a, &windows);
+    a.advance(30.0, &[0.0; BANDS]);
+    assert!(a.lasts_row(Some(70)).unwrap().contains("not known yet"));
 }
 
 #[test]

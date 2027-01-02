@@ -1,6 +1,6 @@
 //! Plays songs: gets them ready, hands them to the speakers, and reports what happened.
 use crate::audio::{Feed, Output};
-use crate::buds::place::{self, Answer, Place};
+use crate::buds::place::{self, Answer, Halt, Place};
 use crate::dsp::{Equalizer, FFT};
 use crate::model::{Service, Track};
 use crate::mood::mark::Played;
@@ -21,8 +21,7 @@ pub type Opened = Result<Box<Song>, (String, bool)>;
 /// The music comes to another output.
 #[derive(Debug, PartialEq)]
 pub struct Moved {
-    /// The headphones are gone: it should wait.
-    pub gone: bool,
+    pub halt: Halt,
     /// Which one it is now, when that is known and new.
     pub key: Option<String>,
 }
@@ -76,12 +75,19 @@ pub struct Engine {
     /// None: ask at once.
     checked: Option<Instant>,
     /// The answer to which speakers are in use, while Windows is asked, and since when.
-    asked: Option<(Receiver<Answer>, Instant)>,
+    asked: Option<(Receiver<(Answer, Option<cpal::Device>)>, Instant)>,
     /// It takes too long, so the music didn't wait for it.
     tired: bool,
     outputs: Arc<dyn place::World>,
     /// Where the music plays, as far as that is known.
     here: Option<Place>,
+    /// Where `follow` may take the sound, and whether its own volume is set by then. None: nowhere yet, and it stays silent.
+    go: Option<(String, bool, Option<cpal::Device>)>,
+    /// With a volume for each output: since when nobody can say which one this is.
+    unsure: Option<Instant>,
+    /// The volume that was asked for. Where nobody knows the output, no more than 100 % of it is used.
+    volume: u16,
+    capped: bool,
     /// Pause when the headphones are gone; and each output has its own volume.
     guard: bool,
     apart: bool,
@@ -312,7 +318,7 @@ impl Engine {
     pub fn new(tx: Sender<Msg>, eq: Equalizer, around: Surround, volume: u16) -> Engine {
         let out = Output::new();
         out.set_volume(volume);
-        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Some(Instant::now()), asked: None, tired: false, outputs: Arc::new(place::Windows), here: None, guard: false, apart: false, moved: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, twins: Twins::default(), next: None, owed: None, again: false, later: None, copy: None, sound: 0, cue: None, kept: None, even: false, #[cfg(test)] deaf: false }
+        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Some(Instant::now()), asked: None, tired: false, outputs: Arc::new(place::Windows), here: None, go: None, unsure: None, volume, capped: false, guard: false, apart: false, moved: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, twins: Twins::default(), next: None, owed: None, again: false, later: None, copy: None, sound: 0, cue: None, kept: None, even: false, #[cfg(test)] deaf: false }
     }
 
     /// What plays or is about to must be found again.
@@ -359,6 +365,11 @@ impl Engine {
     /// The cover of the song that plays in place of Apple's.
     pub fn cover_of(&self, t: &Track) -> Option<Arc<str>> {
         self.twins.lock().unwrap().get(&t.id)?.cover
+    }
+
+    pub fn set_volume(&mut self, percent: u16) {
+        self.volume = percent;
+        self.out.set_volume(if self.capped { percent.min(100) } else { percent });
     }
 
     pub fn set_equalizer(&mut self, eq: &Equalizer) {
@@ -1029,32 +1040,43 @@ impl Engine {
                 let (tx, rx) = std::sync::mpsc::channel();
                 (self.asked, self.tired) = (Some((rx, Instant::now())), false);
                 let (w, here) = (self.outputs.clone(), self.here.clone());
-                let _ = std::thread::Builder::new().name("speakers".into()).stack_size(512 << 10).spawn(move || tx.send(place::ask(here.as_ref(), &*w)));
+                let _ = std::thread::Builder::new().name("speakers".into()).stack_size(512 << 10).spawn(move || tx.send((place::ask(here.as_ref(), &*w), w.device())));
             }
         }
         let was = self.here.as_ref().filter(|h| self.guard && h.private() && self.out.plays_on(&h.id)).is_some();
         match self.asked.as_ref().map(|a| (a.0.try_recv(), a.1.elapsed())) {
-            Some((Ok(a), _)) => {
+            Some((Ok((a, device)), _)) => {
                 self.asked = None;
                 let elsewhere = self.out.elsewhere(a.id.as_ref());
                 if elsewhere {
                     desk.lose();
                 }
                 let key = a.place.as_ref().map(|p| p.key.clone());
+                let known = key.is_some() || self.here.as_ref().is_some_and(|h| Some(&h.id) == a.id.as_ref());
                 // Without any output there is nothing to compare the next one with.
                 if a.place.is_some() || a.id.is_none() {
                     self.here = a.place;
                 }
+                // The volume of the output before could be far too loud here. It is asked again soon.
+                let strange = self.apart && !known && a.id.is_some();
+                if strange && elsewhere {
+                    self.out.set_hold(true);
+                }
+                self.unsure = self.unsure.filter(|_| strange).or(strange.then(Instant::now));
+                let waits = self.unsure.is_some_and(|s| s.elapsed() < PATIENCE);
                 let gone = was && a.gone;
-                if gone || key.is_some() || elsewhere || self.out.held() {
-                    self.moved = Some(Moved { gone, key });
+                let needed = key.is_some() || elsewhere || self.out.held() || self.capped;
+                self.go = a.id.filter(|_| needed && !waits).map(|id| (id, !strange, device));
+                if gone || needed {
+                    self.moved = Some(Moved { halt: if gone { Halt::Gone } else { Halt::No }, key });
                 }
             }
             Some((Err(std::sync::mpsc::TryRecvError::Disconnected), _)) => self.asked = None,
-            // Nobody knows whether the headphones are still there, so this counts as gone.
+            // Nobody knows where it would be heard, so it stays silent, and paused. The answer may still come.
             Some((_, since)) if since > PATIENCE && !self.tired && (self.out.broken() || self.out.held()) => {
                 self.tired = true;
-                self.moved = Some(Moved { gone: was && self.out.broken(), key: None });
+                self.go = None;
+                self.moved = Some(Moved { halt: Halt::Unsure, key: None });
             }
             _ => {}
         }
@@ -1062,15 +1084,23 @@ impl Engine {
 
     /// Let the sound go where Windows plays now. Volume and equalizer are right by now, and it is paused if it has to be.
     pub fn follow(&mut self) {
+        if self.now.is_none() && self.out.broken() && !self.out.desk().on() {
+            self.out.close();
+        }
+        let Some((id, sure, device)) = self.go.take() else { return };
+        self.capped = !sure;
+        self.set_volume(self.volume);
         #[cfg(test)]
         if self.deaf {
             self.out.close();
+            self.out.pretend(&id);
             return self.out.set_hold(false);
         }
-        if self.now.is_some() {
-            let _ = self.out.open(&self.eq, &self.around);
-        } else if self.out.broken() && !self.out.desk().on() {
-            self.out.close();
+        // Windows isn't asked here. Should it have gone elsewhere since, that is noticed right afterwards.
+        if let Some(d) = device.filter(|_| self.now.is_some()) {
+            if self.out.open_known(d, id, &self.eq, &self.around) == Ok(true) {
+                self.checked = None;
+            }
         }
         self.out.set_hold(false);
     }
@@ -1185,7 +1215,7 @@ mod tests {
         assert!(e.out.feed().push(e.turn, &[0.1; 88200]));
         e.out.pretend("wasapi:head");
         e.checked = None;
-        assert!(asks(&mut e).is_some_and(|m| !m.gone && m.key.is_some()));
+        assert!(asks(&mut e).is_some_and(|m| m.halt == Halt::No && m.key.is_some()));
         (e, outs)
     }
 
@@ -1224,8 +1254,8 @@ mod tests {
             assert!(out.iter().all(|x| *x == 0.0));
             assert!((e.out.position() - at).abs() < 0.02, "{} {at}", e.out.position());
             let m = asks(&mut e).expect("it has to go elsewhere");
-            assert!(m.gone == gone && m.key.is_some(), "{guard} {there:?}");
-            e.out.set_paused(m.gone);
+            assert!((m.halt == Halt::Gone) == gone && m.key.is_some(), "{guard} {there:?}");
+            e.out.set_paused(gone);
             e.follow();
             e.out.pull(&mut rest, &mut tone, &mut out);
             assert_eq!(out.iter().all(|x| *x == 0.0), gone);
@@ -1272,9 +1302,66 @@ mod tests {
         let Some(long) = Instant::now().checked_sub(PATIENCE * 2) else { return };
         e.asked.as_mut().unwrap().1 = long;
         e.watch();
-        assert_eq!(e.moved.take(), Some(Moved { gone: true, key: None }));
+        assert_eq!(e.moved.take(), Some(Moved { halt: Halt::Unsure, key: None }));
+        // It stays silent, and Windows isn't asked on this thread.
+        e.follow();
+        assert!(e.out.broken() && e.out.plays_on("wasapi:head"));
         e.watch();
         assert!(e.moved.is_none(), "told once, and no second thread is started");
+    }
+
+    #[test]
+    fn an_unknown_output_is_never_louder_than_100_percent() {
+        /// It can't be looked at.
+        struct Strange(AtomicBool);
+        impl place::World for Strange {
+            fn id(&self) -> Option<String> {
+                Some("wasapi:speakers".into())
+            }
+            fn look(&self) -> Option<crate::buds::output::Output> {
+                use crate::buds::output::{Kind, Output};
+                self.0.load(Relaxed).then(|| Output { id: "speakers".into(), kind: Kind::Speakers, name: String::new(), address: None, services: vec![], product: None, battery: None })
+            }
+            fn there(&self, _: &str) -> bool {
+                true
+            }
+            fn rest(&self) {}
+        }
+        let (mut e, _outs) = in_headphones(true, true);
+        e.set_volume(200);
+        // The loudness that is heard for a quiet sound.
+        let loud = |e: &Engine| {
+            let (mut d, mut tone, mut out) = (crate::dsp::Dsp::new(RATE), crate::hearing::Tone::new(&e.out.desk()), vec![0.0; 882]);
+            d.start_at(0);
+            e.out.feed().push(e.turn, &[0.01; 17640]);
+            for _ in 0..8 {
+                e.out.pull(&mut d, &mut tone, &mut out);
+            }
+            out.iter().fold(0f32, |m, x| m.max(x.abs()))
+        };
+        e.turn = e.out.start(10.0);
+        let windows = Arc::new(Strange(AtomicBool::new(false)));
+        e.outputs = windows.clone();
+        e.out.break_off();
+        assert_eq!(asks(&mut e), Some(Moved { halt: Halt::No, key: None }));
+        e.follow();
+        assert!(e.out.held() && loud(&e) == 0.0, "it waits for the key");
+        // It can't wait for ever.
+        let Some(long) = Instant::now().checked_sub(PATIENCE * 2) else { return };
+        e.unsure = Some(long);
+        asks(&mut e);
+        e.follow();
+        assert!(!e.out.held() && e.out.plays_on("wasapi:speakers"));
+        let v = loud(&e);
+        assert!(v > 0.0 && v < 0.012, "{v}");
+        e.set_volume(180);
+        assert!(loud(&e) < 0.012);
+        // The key comes, and with it the volume of this output.
+        windows.0.store(true, Relaxed);
+        assert!(asks(&mut e).is_some_and(|m| m.key.is_some()));
+        e.set_volume(150);
+        e.follow();
+        assert!(loud(&e) > 0.02);
     }
 
     /// A file of drums, what is known of it, and its track.

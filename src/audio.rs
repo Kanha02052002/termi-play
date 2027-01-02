@@ -342,8 +342,17 @@ impl Output {
     /// Open the default device, or move to it when it has changed. True when sound can play.
     pub fn open(&mut self, eq: &Equalizer, around: &Surround) -> Result<(), String> {
         let (d, id) = Output::default_device().ok_or("No speakers or headphones were found.")?;
+        self.open_on(d, id, eq, around).map(drop)
+    }
+
+    /// The same when it is known already which one is the default device: Windows isn't asked. True when it was opened anew.
+    pub fn open_known(&mut self, d: cpal::Device, id: String, eq: &Equalizer, around: &Surround) -> Result<bool, String> {
+        self.open_on(d, id, eq, around)
+    }
+
+    fn open_on(&mut self, d: cpal::Device, id: String, eq: &Equalizer, around: &Surround) -> Result<bool, String> {
         if self.stream.is_some() && self.device.as_ref() == Some(&id) && !self.shared.broken.load(Relaxed) {
-            return Ok(());
+            return Ok(false);
         }
         (self.stream, self.device) = (None, None);
         self.shared.broken.store(false, Relaxed);
@@ -361,11 +370,11 @@ impl Output {
             s.desk.late(s.late.load(Relaxed));
             fill(&s, &mut dsp, out);
             tone.mix(&s.desk, full(&s, &dsp), out);
-        }, move |_| e.broken.store(true, Relaxed), None).map_err(|_| "The sound device couldn't be opened.")?;
+        }, move |_| e.broken.store(true, Relaxed), Some(Duration::from_secs(2))).map_err(|_| "The sound device couldn't be opened.")?;
         stream.play().map_err(|_| "The sound device couldn't be started.")?;
         self.stream = Some(stream);
         self.device = Some(id);
-        Ok(())
+        Ok(true)
     }
 
     /// Get ready for another song, or another place in this one. Returns the turn its sound must carry.

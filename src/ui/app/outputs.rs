@@ -6,6 +6,7 @@ use crate::buds::habits::{self, Act, Ears, Fall};
 use crate::buds::link::{Line, Order};
 use crate::buds::near::{self, Near, Why};
 use crate::buds::output::Kind;
+use crate::buds::place::Halt;
 use super::buds::BudsJob;
 
 /// Windows never needs this long to connect something, in ms.
@@ -14,8 +15,8 @@ const HANGS: f64 = 30_000.0;
 #[derive(Default)]
 pub struct Outputs {
     ears: Ears,
-    /// Left, right, or the only one.
-    falls: [Fall; 3],
+    /// Left, right, the only one; and Windows' own number, which is coarser than what the headphones say themselves.
+    falls: [Fall; 4],
     /// When Windows' own number was last noted.
     noted: u64,
     /// What is paired. None until Windows said it.
@@ -96,12 +97,12 @@ impl App {
         self.look_near();
     }
 
-    /// The sound is about to go to another output: nothing is heard until this is done. `gone`: the headphones are, and it would be the speakers.
-    pub fn output_moved(&mut self, gone: bool, key: Option<String>) {
+    /// The sound is about to go to another output: nothing is heard until this is done.
+    pub fn output_moved(&mut self, halt: Halt, key: Option<String>) {
         self.outputs.ears = Ears::default();
-        if gone && (self.more || self.sounding() || self.means_to_play() || self.room_plays()) {
+        if halt != Halt::No && (self.more || self.sounding() || self.means_to_play() || self.room_plays()) {
             self.set_playing(false);
-            self.say("Paused: the headphones are gone. Press space to go on.");
+            self.say(if halt == Halt::Gone { "Paused: the headphones are gone. Press space to go on." } else { "Paused: Windows doesn't say where the sound goes. Press space to go on." });
         }
         let Some(key) = key else { return };
         let s = &mut self.set;
@@ -133,7 +134,7 @@ impl App {
             return Some(format!("{:<8}charging", "Lasts"));
         }
         // The one that is empty first counts.
-        let left = (0..3).filter(|i| parts[*i].is_some() || !any && *i == 2).filter_map(|i| f[i].left(self.clock)).min();
+        let left = (0..4).filter(|i| if any { parts.get(*i).is_some_and(Option::is_some) } else { *i == 3 }).filter_map(|i| f[i].left(self.clock)).min();
         Some(format!("{:<8}{}", "Lasts", left.map_or("not known yet".into(), habits::about)))
     }
 
@@ -142,7 +143,7 @@ impl App {
         // Windows tells no time with its number.
         if let Some(p) = v.output.as_ref().and_then(|o| o.battery).filter(|_| v.parts.iter().all(Option::is_none) && self.clock.abs_diff(self.outputs.noted) >= 20) {
             self.outputs.noted = self.clock;
-            self.outputs.falls[2].hear(p, false, self.clock);
+            self.outputs.falls[3].hear(p, false, self.clock);
         }
         if self.outputs.turning.is_some_and(|x| self.t - x.2 > HANGS) {
             self.held(1, |a| a.outputs.turning = None);

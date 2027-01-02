@@ -10,6 +10,8 @@ const OLD: u64 = 300;
 /// Below this an earphone's battery is low, and above the second it is charged again.
 const LOW: u8 = 15;
 const FULL: u8 = 20;
+/// How long a switch may stay without an answer, in seconds.
+const PATIENCE: u64 = 15;
 /// More choices than this are steps of one scale.
 const STEPS: usize = 8;
 const SIDES: [&str; 4] = ["Left", "Right", "Case", "Battery"];
@@ -17,6 +19,12 @@ const SIDES: [&str; 4] = ["Left", "Right", "Case", "Battery"];
 #[derive(Default)]
 pub struct Buds {
     pub view: View,
+    /// Windows has answered once.
+    known: bool,
+    /// What was switched, and since when nothing is known of it.
+    since: Option<((What, usize), u64)>,
+    /// What was given up, until the link says so too.
+    gave: Option<(What, usize)>,
     /// Left, right or the only one was told to be low.
     warned: [bool; 4],
     /// The link knows that the page is open.
@@ -73,7 +81,7 @@ fn beware(w: What) -> Option<&'static str> {
     Some(match w {
         What::Strength => "Choosing one can also turn noise cancelling on.",
         What::Ambient => "Choosing one can also switch to ambient sound.",
-        What::TwoDevices => "Changing this can stop the music for a few seconds. Some, such as SoundPEATS, also turn LDAC off, the better sound.",
+        What::TwoDevices => "The next switch can stop the music for a few seconds. Some, such as SoundPEATS, also turn LDAC off, the better sound.",
         _ => return None,
     })
 }
@@ -117,6 +125,9 @@ impl App {
         let note = |t: &str| Row::Note(t.into());
         let head = |t: &str| Row::Head(t.into(), String::new());
         let job = |j, t: String| Row::Do(Job::Buds(j), t, None);
+        if !self.buds.known {
+            return vec![Row::Blank, note("Looking...")];
+        }
         let (Some(o), Some(kind)) = (&v.output, v.kind()) else {
             return vec![Row::Blank, note("Windows has no speakers or headphones to play to.")];
         };
@@ -128,6 +139,7 @@ impl App {
             Kind::Screen => "SCREEN OR TV",
             Kind::Wireless => "BLUETOOTH HEADPHONES",
             Kind::Buds => "EARPHONES WITH A CASE",
+            Kind::Other => "SOUND OUTPUT",
         };
         let mut all = vec![head(word), Row::Note(v.model.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| o.name.clone()))];
         if o.address.is_none() {
@@ -140,7 +152,7 @@ impl App {
         all.extend([Row::Blank, head("BATTERY")]);
         all.extend(self.battery_rows(o.battery).into_iter().map(Row::Note));
         all.push(Row::Blank);
-        all.push(head("SWITCHES OF THE HEADPHONES THEMSELVES"));
+        all.push(head("ITS OWN SWITCHES"));
         if v.line != Line::Off {
             v.controls.iter().for_each(|c| self.control_rows(c, &mut all));
         }
@@ -151,7 +163,7 @@ impl App {
             Line::On if v.controls.is_empty() => all.push(note("They haven't told any switches.")),
             Line::On => {}
             Line::Listening if v.controls.is_empty() => all.extend([
-                note("TermiPlay only reads the battery of AirPods. Windows doesn't let programs send them anything, so noise cancelling can't be switched from here. Press and hold the stem of an AirPod instead."),
+                Row::Note(format!("TermiPlay only reads their battery. Windows doesn't let programs send them anything, so noise cancelling can't be switched from here.{}", if self.stem() { " Press and hold the stem of an AirPod instead." } else { "" })),
                 note("It is possible with PodPC, a free program by somebody else. It moves the Bluetooth radio of this PC to another driver, which can upset other Bluetooth devices. TermiPlay doesn't install it. If you do, the switch appears here."),
             ]),
             Line::Listening => all.push(note("Switched through PodPC on this PC. Which one is on now can't be seen here, and not every model has all of them. \"Off\" may also change a setting in the AirPods themselves.")),
@@ -166,9 +178,16 @@ impl App {
             }
         }
         if v.line != Line::None {
-            all.extend([Row::Blank, job(BudsJob::Talk, format!("Connect to the headphones: {}", if self.set.earphones { "on" } else { "off" })), note("Turn this off if their app on your phone doesn't find them. The music isn't touched.")]);
+            all.extend([Row::Blank, job(BudsJob::Talk, format!("Connect to the headphones: {}", if self.set.earphones { "on" } else { "off" })), note("TermiPlay keeps this connection while you listen with them, for the battery. With some models their app on the phone can't connect meanwhile: turn it off here then. The music isn't touched.")]);
         }
         all
+    }
+
+    /// Whether these are AirPods with a stem to press.
+    fn stem(&self) -> bool {
+        let v = &self.buds.view;
+        let by_number = || crate::buds::apple::model(v.output.as_ref()?.product?.2);
+        v.model.as_deref().or_else(by_number).is_some_and(|m| m.starts_with("AirPods") && !m.contains("Max"))
     }
 
     fn battery_rows(&self, windows: Option<u8>) -> Vec<String> {
@@ -202,6 +221,11 @@ impl App {
             (_, Some(n)) => n.to_lowercase(),
             _ => "not known".into(),
         };
+        // This one is switched at once, so the warning comes before it.
+        let first = c.what == What::TwoDevices;
+        let warning = beware(c.what).map(|t| Row::Note(t.into()));
+        let (before, after) = if first { (warning, None) } else { (None, warning) };
+        all.extend(before);
         if c.choices.len() > STEPS {
             all.extend([Row::Note(format!("{name}: {now}")), job(BudsJob::Step(c.what, true), "  More".into()), job(BudsJob::Step(c.what, false), "  Less".into())]);
         } else if let (2, Some(n)) = (c.choices.len(), c.now) {
@@ -210,7 +234,7 @@ impl App {
             all.push(Row::Note(format!("{name}:")));
             all.extend(c.choices.iter().enumerate().map(|(i, t)| job(BudsJob::Set(c.what, i), format!("  {t}{}", if wish == Some(i) { "..." } else if wish.is_none() && c.now == Some(i) { "   on now" } else { "" }))));
         }
-        all.extend(beware(c.what).map(|t| Row::Note(t.into())));
+        all.extend(after);
     }
 
     pub(super) fn buds_job(&mut self, j: BudsJob) {
@@ -249,13 +273,21 @@ impl App {
         // A key that is held down mustn't send the same again and again.
         if self.buds.view.wish != Some((what, n)) {
             self.held(1, |a| a.buds.view.wish = Some((what, n)));
+            (self.buds.since, self.buds.gave) = (Some(((what, n), self.clock)), None);
             self.cmds.push(Cmd::Buds(Order::Set(what, n)));
         }
     }
 
     pub(super) fn buds_news(&mut self, n: News) {
         match n {
-            News::View(v) => {
+            News::View(mut v) => {
+                self.buds.known = true;
+                // The link still waits for what was given up here.
+                if v.wish.is_some() && v.wish == self.buds.gave {
+                    v.wish = None;
+                } else {
+                    self.buds.gave = None;
+                }
                 let count = |a: &App| if a.mode == Mode::Buds { a.rows(1).len() } else { 0 };
                 let was = count(self);
                 self.held(1, |a| a.buds.view = *v);
@@ -297,6 +329,18 @@ impl App {
             self.look_near();
         }
         self.outputs_tick();
+        match (self.buds.view.wish, self.buds.since) {
+            (None, _) => self.buds.since = None,
+            (Some(w), Some((of, at))) if w == of => {
+                if self.clock > at + PATIENCE {
+                    (self.buds.since, self.buds.gave) = (None, Some(w));
+                    self.held(1, |a| a.buds.view.wish = None);
+                    self.mode_failed(w.0);
+                    self.warn(format!("No answer for {PATIENCE} seconds, so TermiPlay stopped waiting: {}.", title(w.0)));
+                }
+            }
+            (Some(w), _) => self.buds.since = Some((w, self.clock)),
+        }
         let v = &self.buds.view;
         let now: [Option<Charge>; 4] = [0, 1, 2, 3].map(|i| match v.parts[i] {
             Some(h) if i != 2 => (!self.old(&h)).then_some(h.charge),
