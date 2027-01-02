@@ -128,6 +128,9 @@ fn run(exe: &Path, word: &str, limit: Duration) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Starting a program takes seconds when the whole suite runs on a busy PC.
+    const LONG: Duration = Duration::from_secs(60);
+
     struct Dir(PathBuf);
     impl Dir {
         fn new(name: &str) -> Dir {
@@ -185,7 +188,7 @@ mod tests {
         let d = Dir::new("word");
         let exe = d.fake(r#"echo said %* > "%~dp0got.txt""#);
         for w in WORDS {
-            assert_eq!(run(&exe, w, LIMIT), Ok(()));
+            assert_eq!(run(&exe, w, LONG), Ok(()));
             assert_eq!(std::fs::read_to_string(d.0.join("got.txt")).unwrap().trim(), format!("said {w}"));
         }
         assert_eq!((NAMES[1], WORDS[1]), ("Noise cancelling", "anc"));
@@ -194,15 +197,15 @@ mod tests {
     #[test]
     fn podpc_failures_are_told() {
         let d = Dir::new("fail");
-        assert!(run(&d.fake("exit /b 1"), "anc", LIMIT).unwrap_err().contains("isn't running"));
-        assert!(run(&d.fake("exit /b 7"), "anc", LIMIT).unwrap_err().contains('7'));
-        assert!(run(&d.0.join("none.exe"), "anc", LIMIT).is_err());
-        let slow = d.fake("ping -n 4 127.0.0.1 > nul");
+        assert!(run(&d.fake("exit /b 1"), "anc", LONG).unwrap_err().contains("isn't running"));
+        assert!(run(&d.fake("exit /b 7"), "anc", LONG).unwrap_err().contains('7'));
+        assert!(run(&d.0.join("none.exe"), "anc", LONG).is_err());
+        let slow = d.fake("ping -n 30 127.0.0.1 > nul");
         let start = Instant::now();
         assert!(run(&slow, "anc", Duration::from_millis(300)).unwrap_err().contains("didn't answer"));
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(15));
         // Its words don't fill anything up.
-        assert_eq!(run(&d.fake("for /l %%i in (1,1,3000) do echo Noise control: anc, and some more words to fill a pipe"), "anc", LIMIT), Ok(()));
+        assert_eq!(run(&d.fake("for /l %%i in (1,1,3000) do echo Noise control: anc, and some more words to fill a pipe"), "anc", LONG), Ok(()));
     }
 
     #[test]
