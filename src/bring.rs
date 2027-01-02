@@ -1436,7 +1436,7 @@ mod tests {
             t.elapsed()
         }).min().unwrap();
         println!("{took:?}");
-        assert!(took < Duration::from_millis(700), "{took:?}");
+        assert!(took < Duration::from_millis(700) * (if std::env::var_os("CI").is_some() { 5 } else { 1 }), "{took:?}");
     }
 
     #[test]
@@ -1454,7 +1454,7 @@ mod tests {
             t.elapsed()
         }).min().unwrap();
         println!("{took:?}");
-        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert!(took < Duration::from_secs(1) * (if std::env::var_os("CI").is_some() { 5 } else { 1 }), "{took:?}");
     }
 
     /// The largest package that is let in. Alone, and with its output: cargo test largest -- --ignored --nocapture

@@ -3422,7 +3422,7 @@ dependencies = [
 
 [[package]]
 name = "termi-play"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "crossterm",
