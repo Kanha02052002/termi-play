@@ -1,5 +1,8 @@
 //! Huawei, and Honor whose earphones speak the same language with a few other numbers: `5A`, length, 0, command, fields, CRC-16.
-//! Sources: CREDITS.md. Tried with real earphones by their authors, not yet by TermiPlay.
+//! Sources: CREDITS.md. Tried by others with FreeBuds 4i, 5i, 6i, SE 4 ANC, SE 5 MAX and Pro 5, and Honor's Earbuds 3 Pro; the other models
+//! come from tables. OpenFreebuds marks the low delay of the Pro 3 (and so of the Pro 4) as not tested, and of the FreeClip 2 only the battery
+//! and the pause as confirmed. Nothing was tried by TermiPlay.
+//! Left out: two devices at once, because the order can throw the other device out.
 use super::{Charge, Control, State, Talk, What};
 
 /// The serial port that everyone has: the name has to decide.
@@ -18,9 +21,6 @@ const TONE: u16 = 0x2b4a;
 type Switch = (What, u16, u8, u16);
 const WEAR: Switch = (What::InEar, 0x2b11, 1, 0x2b10);
 const DELAY: Switch = (What::LowDelay, 0x2b6c, 2, 0x2b6c);
-const TWO: Switch = (What::TwoDevices, 0x2b2f, 1, 0x2b2e);
-/// Honor has these two the other way round.
-const HONOR_TWO: Switch = (What::TwoDevices, 0x2b2e, 1, 0x2b2f);
 
 /// How strong the noise cancelling can be.
 type Levels = &'static [(u8, &'static str)];
@@ -51,26 +51,26 @@ const fn m(name: &'static str, noise: Option<Levels>, tones: Levels, switches: &
 
 const MODELS: [Model; 31] = [
     m("HUAWEI FreeBuds 4i", Some(NOT), NOT, &[WEAR]),
-    m("HUAWEI FreeBuds 5i", Some(FOUR), OLD, &[WEAR, DELAY, TWO]),
-    m("HUAWEI FreeBuds 6i", Some(FOUR), OLD, &[WEAR, DELAY, TWO]),
+    m("HUAWEI FreeBuds 5i", Some(FOUR), OLD, &[WEAR, DELAY]),
+    m("HUAWEI FreeBuds 6i", Some(FOUR), OLD, &[WEAR, DELAY]),
     // Two sources disagree about the order of its levels.
-    m("HUAWEI FreeBuds 7i", Some(NOT), OLD, &[WEAR, DELAY, TWO]),
+    m("HUAWEI FreeBuds 7i", Some(NOT), OLD, &[WEAR, DELAY]),
     m("HUAWEI FreeBuds 7", Some(FOUR), NEW, &[WEAR, DELAY]),
     // For these four the sources disagree about the numbers of the equalizer.
-    m("HUAWEI FreeBuds Pro 2", Some(THREE), NOT, &[WEAR, TWO]),
-    m("HUAWEI FreeBuds Pro 3", Some(FOUR), NOT, &[WEAR, DELAY, TWO]),
-    m("HUAWEI FreeBuds Pro 4", Some(FOUR), NOT, &[WEAR, DELAY, TWO]),
-    m("HUAWEI FreeClip", None, NOT, &[WEAR, DELAY, TWO]),
-    m("HUAWEI FreeClip 2", None, OLD, &[WEAR, DELAY, TWO]),
-    m("HUAWEI FreeBuds Pro", Some(FOUR), NOT, &[TWO]),
+    m("HUAWEI FreeBuds Pro 2", Some(THREE), NOT, &[WEAR]),
+    m("HUAWEI FreeBuds Pro 3", Some(FOUR), NOT, &[WEAR, DELAY]),
+    m("HUAWEI FreeBuds Pro 4", Some(FOUR), NOT, &[WEAR, DELAY]),
+    m("HUAWEI FreeClip", None, NOT, &[WEAR, DELAY]),
+    m("HUAWEI FreeClip 2", None, OLD, &[WEAR, DELAY]),
+    m("HUAWEI FreeBuds Pro", Some(FOUR), NOT, &[]),
     m("HUAWEI FreeBuds Pro 5", Some(FOUR), NEW, &[WEAR, DELAY]),
     m("HUAWEI FreeBuds SE 2", None, OLD, &[DELAY]),
     m("HUAWEI FreeBuds SE 4 ANC", Some(FOUR), OLD, &[DELAY]),
     m("HUAWEI FreeBuds SE 5 MAX", Some(FOUR), NOT, &[DELAY]),
     Model { pair: false, ..m("HUAWEI FreeBuds Studio", Some(FOUR), NOT, &[WEAR]) },
-    Model { pair: false, ..m("HUAWEI FreeLace Pro 2", Some(FOUR), NOT, &[DELAY, TWO]) },
+    Model { pair: false, ..m("HUAWEI FreeLace Pro 2", Some(FOUR), NOT, &[DELAY]) },
     Model { pair: false, ..m("HUAWEI FreeLace Pro", None, NOT, &[]) },
-    m("HONOR Earbuds 3 Pro", Some(HONOR), NOT, &[WEAR, HONOR_TWO]),
+    m("HONOR Earbuds 3 Pro", Some(HONOR), NOT, &[WEAR]),
     // Only the battery: what else they can do has one source, or two that disagree.
     m("HUAWEI FreeBuds 3", None, NOT, &[]),
     m("HUAWEI FreeBuds 5", None, NOT, &[]),
@@ -96,8 +96,8 @@ pub fn find(name: &str, _services: &[u128]) -> Option<Box<dyn Talk>> {
 struct Huawei {
     model: Model,
     buf: Vec<u8>,
-    /// Honor's earphones want to be told the level with every mode: the last one they said.
-    level: u8,
+    /// Honor's earphones want to be told the level with every mode, and keep even 255: the last one they said while cancelling noise.
+    level: Option<u8>,
     /// What was switched and isn't confirmed yet, and the question for it: each is read back once.
     orders: Vec<(u16, Vec<u8>)>,
 }
@@ -159,7 +159,7 @@ fn words(l: Levels) -> Vec<&'static str> {
 
 impl Huawei {
     fn new(model: Model) -> Self {
-        Huawei { model, buf: Vec::new(), level: 3, orders: Vec::new() }
+        Huawei { model, buf: Vec::new(), level: None, orders: Vec::new() }
     }
 
     fn honor(&self) -> bool {
@@ -186,12 +186,16 @@ impl Huawei {
                     unknown(s, What::Noise);
                     return unknown(s, What::Strength);
                 };
-                control(s, What::Noise, MODES.to_vec(), (*mode < 3).then_some(*mode as usize));
                 // While it is off they say a level that isn't theirs.
+                let now = levels.iter().position(|l| *mode == 1 && l.0 == *level);
+                self.level = now.map(|_| *level).or(self.level);
+                if self.honor() && self.level.is_none() {
+                    // A switch would change how strong it is.
+                    return;
+                }
+                control(s, What::Noise, MODES.to_vec(), (*mode < 3).then_some(*mode as usize));
                 s.controls.retain(|c| c.what != What::Strength);
                 if *mode == 1 && !levels.is_empty() {
-                    let now = levels.iter().position(|l| l.0 == *level);
-                    self.level = if now.is_some() { *level } else { self.level };
                     control(s, What::Strength, words(levels), now);
                 }
             }
@@ -268,9 +272,10 @@ impl Talk for Huawei {
         let id = |l: Levels| l.iter().find(|l| l.1 == *label).map(|l| l.0);
         let (command, value, question) = match what {
             What::Noise if m.noise.is_some() && choice < 3 => {
-                let level = match choice {
-                    _ if self.honor() => self.level,
-                    0 => 0,
+                let level = match (self.honor(), self.level, choice) {
+                    (true, Some(level), _) => level,
+                    (true, None, _) => return Vec::new(),
+                    (_, _, 0) => 0,
                     // The last level of this mode.
                     _ => 255,
                 };

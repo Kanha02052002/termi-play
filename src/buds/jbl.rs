@@ -1,6 +1,7 @@
 //! JBL, over Bluetooth LE: `AA`, command, length, and what belongs to it. There is no checksum, so every value is looked at twice.
 //! Only the models that speak this language: the newest ones and those with Airoha's chips have others.
-//! Sources: CREDITS.md. Tried with real earphones by their authors, not yet by TermiPlay.
+//! Sources: CREDITS.md. Tried by others with a Live 770NC, Wave Buds 2, Tune Flex 2 and Tune 720BT; the other models come from tables.
+//! Nothing was tried by TermiPlay.
 use super::{Charge, Control, Gatt, State, Talk, What};
 
 const GATT: Gatt = Gatt { service: 0x65786365_6c70_6f69_6e74_2e636f6d0000, notify: 0x65786365_6c70_6f69_6e74_2e636f6d0001, write: 0x65786365_6c70_6f69_6e74_2e636f6d0002 };
@@ -210,23 +211,26 @@ impl Talk for Jbl {
             }
             self.buf.clear();
         }
-        self.buf.extend(bytes);
-        let mut at = 0;
-        while let Some(h) = self.buf[at..].iter().position(|b| *b == 0xaa) {
-            at += h;
-            let Some((start, end)) = size(&self.buf[at..]) else { break };
-            if end > LONGEST {
-                at += 1;
-                continue;
+        // In parts, so that little is kept however much comes at once.
+        for part in bytes.chunks(LONGEST) {
+            self.buf.extend(part);
+            let mut at = 0;
+            while let Some(h) = self.buf[at..].iter().position(|b| *b == 0xaa) {
+                at += h;
+                let Some((start, end)) = size(&self.buf[at..]) else { break };
+                if end > LONGEST {
+                    at += 1;
+                    continue;
+                }
+                let Some(b) = self.buf.get(at + start..at + end) else { break };
+                self.hear(self.buf[at + 1], b, state);
+                at += end;
             }
-            let Some(b) = self.buf.get(at + start..at + end) else { break };
-            self.hear(self.buf[at + 1], b, state);
-            at += end;
+            if !self.buf[at..].contains(&0xaa) {
+                at = self.buf.len();
+            }
+            self.buf.drain(..at);
         }
-        if !self.buf[at..].contains(&0xaa) {
-            at = self.buf.len();
-        }
-        self.buf.drain(..at);
         Vec::new()
     }
 

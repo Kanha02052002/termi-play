@@ -81,11 +81,15 @@ after them. Facts from PairFree (GPL-3.0): numbers of the settings, Google's pre
 
 ## Huawei and Honor
 
+Tried by the projects' authors or by owners: FreeBuds 4i, 5i, 6i, SE 4 ANC, SE 5 MAX and Pro 5, and Honor's Earbuds 3 Pro. The other models come from tables. OpenFreebuds marks as not tested: the low delay of the Pro 3 (it uses the same for the Pro 4); of the FreeClip 2 it calls only the battery and the pause confirmed.
+
 - [freebuds-client](https://github.com/hrbtnog/freebuds-client), MIT, Copyright (c) 2026 FreeBuds Client contributors: layouts, measured on FreeBuds Pro 5, and recorded messages used in the tests. It names OpenFreebuds, LibreBuds, mmk.pw and Gadgetbridge as its own sources.
 - [FreeBuddy_Next](https://github.com/Razziell/FreeBuddy_Next), Apache-2.0 (its licence file names no holder): what FreeBuds 4i, 5i, 6i and SE 4 ANC can do, tried on them, and requests used in the tests. It checks its models against OpenFreebuds.
 - Facts only: [OpenFreebuds](https://github.com/melianmiko/OpenFreebuds), GPL-3.0: what each model can do; [PairFree](https://github.com/Omega-Destroyer/PairFree), GPL-3.0: models, requests, and what owners of a FreeBuds 5i and of Honor's Earbuds 3 Pro reported.
 
 ## JBL
+
+Tried by the projects' authors or by owners: Live 770NC, Wave Buds 2, Tune Flex 2 and Tune 720BT. The other models come from tables.
 
 - [jbl-control](https://github.com/AhmadRun/jbl-control), MIT, Copyright (c) 2026 Ahmad Elyan: messages recorded from Wave Buds 2, used in the tests. It has those from ncr/omarchy-headphones (MIT), and other knowledge from Asklios/jbl-vibe-buds-2-gnome (BSD-3-Clause), emperorbug46/JblTray (MIT) and FajkPes/JBL-Headphones-App (no licence file).
 - [jblcli](https://github.com/Limplom/jblcli), Unlicense: the table of the equalizer's curves is taken over from it; messages recorded from a Live 770NC, used in the tests. It read JBL's own program, and took names out of it.
@@ -173,7 +177,9 @@ Left out because they disagree or only one knows it: everything but the battery 
 
 ## Soundcore
 
-- [soundcorebridge](https://github.com/mervin008/soundcorebridge), MIT, Copyright (c) 2026 Mervin: the table of the equalizer's curves is taken over from it; recorded messages used in the tests. It names OpenSCQ30 (GPL-3.0-or-later), SoundcoreManager and SonyBridge as its own sources.
+Confirmed by an owner: the switches of the Space A40. About 20 more models have recorded answers, among them P30i, Q20i, Life Note 3i, P40i, AeroClip, Space 2 and Space One Pro. The rest comes from tables.
+
+- [soundcorebridge](https://github.com/mervin008/soundcorebridge), MIT, Copyright (c) 2026 Mervin: the table of the equalizer's curves is taken over from it, under the MIT License, whose text stands in the section on Apple AirPods and holds here with this copyright line; recorded messages used in the tests. It names OpenSCQ30 (GPL-3.0-or-later), SoundcoreManager and SonyBridge as its own sources.
 - [mabel](https://github.com/luisfacarmo/mabel), MIT, Copyright (c) 2026 luisfacarmo: a recorded message used in the tests. What it knows comes from OpenSCQ30.
 - Facts only: [PairFree](https://github.com/Omega-Destroyer/PairFree), GPL-3.0: models, where each value sits, and answers of real earphones used in the tests; much of it from OpenSCQ30.
 
