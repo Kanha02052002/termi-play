@@ -7,7 +7,9 @@ const smooth = v => { v = clamp(v); return v * v * (3 - 2 * v); };
 const store = { get(k) { try { return localStorage.getItem('termi-play.' + k); } catch { return null; } }, set(k, v) { try { v === null ? localStorage.removeItem('termi-play.' + k) : localStorage.setItem('termi-play.' + k, v); } catch { /* private windows: not kept */ } } };
 const light = () => root.dataset.theme === 'light';
 let paused = calm.matches || store.get('paused') === '1';
-root.classList.toggle('still', calm.matches);
+root.classList.toggle('still', calm.matches || paused);
+
+const still = () => calm.matches || paused;
 
 // ---- TermiPlay's screens, drawn from what the program itself drew ----
 
@@ -43,14 +45,19 @@ class View {
     this.canvas = canvas;
     this.cw = +(canvas.dataset.cell || 14);
     this.ch = this.cw * 2;
-    canvas.width = W * this.cw;
-    canvas.height = H * this.ch;
     this.x = canvas.getContext('2d', { alpha: false });
+    this.crop([0, 0, W, H]);
     this.which = +canvas.dataset.screen;
     this.look = null;
     this.old = [];
     this.seen = false;
     this.sweep = null;
+  }
+  // Only this part of the screen is kept: column, row, columns and rows.
+  crop([x, y, w, h]) {
+    this.canvas.width = w * this.cw;
+    this.canvas.height = h * this.ch;
+    this.x.setTransform(1, 0, 0, 1, -x * this.cw, -y * this.ch);
   }
   get screen() { return this.look.g.screens[this.which]; }
   // Draws everything, at once or from the top row down as the program does.
@@ -58,7 +65,7 @@ class View {
     this.look = look;
     this.which = which;
     this.old = [];
-    if (ms && !calm.matches) this.sweep = { from: performance.now(), ms, row: 0 };
+    if (ms && !still()) this.sweep = { from: performance.now(), ms, row: 0 };
     else { this.sweep = null; this.rows(0, H); }
   }
   rows(a, b) {
@@ -161,10 +168,9 @@ class Lens {
     this.cam = this.goal = null;
   }
   aim(el) {
-    // On phones a wide view would be too small to read, so there may be a nearer one.
-    const [x, y, w] = (narrow.matches && el.dataset.near || el.dataset.view).split(',').map(Number), which = +el.dataset.to, wear = el.dataset.wear ? dress(el.dataset.wear) : look;
+    const [x, y, w] = el.dataset.view.split(',').map(Number), which = +el.dataset.to, wear = el.dataset.wear ? dress(el.dataset.wear) : look;
     this.goal = { x, y, w };
-    if (!this.cam || calm.matches) this.cam = { ...this.goal };
+    if (!this.cam || still()) this.cam = { ...this.goal };
     if (which !== this.view.which || wear.name !== this.view.look.name) this.view.paint(wear, which, 280);
     this.place();
   }
@@ -213,7 +219,7 @@ function drawBars(b, t, dt) {
   x.globalAlpha = 1;
 }
 
-// ---- 107 blocks become the player ----
+// ---- the blocks become the player ----
 
 const melt = $('.melt'), proof = $('.proof'), MANY = Math.round(467 / 4), FEW = Math.round(15 / 4);
 let meltWas = '';
@@ -221,7 +227,7 @@ function drawMelt(p, force) {
   const w = melt.clientWidth, h = melt.clientHeight, dpr = Math.min(2, devicePixelRatio || 1);
   const key = [Math.round(proof.getBoundingClientRect().top), w, h, look.name].join();
   // The window in it plays on, so the last part is always drawn.
-  if (key === meltWas && !force && (p < .58 || paused)) return;
+  if (key === meltWas && !force && p < .58) return;
   meltWas = key;
   if (melt.width !== Math.round(w * dpr) || melt.height !== Math.round(h * dpr)) { melt.width = Math.round(w * dpr); melt.height = Math.round(h * dpr); }
   const c = melt.getContext('2d');
@@ -232,7 +238,9 @@ function drawMelt(p, force) {
   const from = w > 700 ? 0 : 37, wide = w > 700 ? W : 75, ww = Math.min(w, h * wide * 10 / 840), wh = ww * 840 / (wide * 10), wx = (w - ww) / 2, wy = (h - wh) / 2;
   const cols = w > 700 ? 22 : 12, rows = Math.ceil(MANY / cols), bw = Math.min(w / cols, h / rows / 1.4), bh = bw * 1.4, gx = (w - bw * cols) / 2, gy = (h - bh * rows) / 2, gap = bw * .12;
   const place = i => [gx + i % cols * bw + gap / 2, gy + Math.floor(i / cols) * bh + gap / 2, bw - gap, bh - gap];
-  if (calm.matches) {
+  if (still()) {
+    $('.key span').style.opacity = 1;
+    $('.key span').textContent = 'One block is 4 MB';
     // Without motion, both amounts stand side by side.
     for (let i = 0; i < MANY; i++) { c.fillStyle = bulk; const [x, y, a, b] = place(i); c.fillRect(x * .78, y, a * .78, b); }
     for (let i = 0; i < FEW; i++) { c.fillStyle = mine; const s = bw * .78; c.fillRect(w * .84 + i % 3 * s, gy + Math.floor(i / 3) * bh + gap / 2, s - gap * .78, bh - gap); }
@@ -364,8 +372,23 @@ every.onclick = () => showAll(every.getAttribute('aria-expanded') !== 'true');
 // ---- pausing ----
 
 const pause = $('.pause');
-function showPause() { pause.setAttribute('aria-pressed', paused); }
-pause.onclick = () => { paused = !paused; store.set('paused', paused ? '1' : null); showPause(); };
+function showPause() {
+  const name = paused ? 'Play the moving pictures' : 'Pause the moving pictures';
+  pause.classList.toggle('on', paused);
+  pause.setAttribute('aria-label', name);
+  pause.title = name;
+}
+pause.onclick = () => {
+  paused = !paused;
+  store.set('paused', paused ? '1' : null);
+  showPause();
+  // The block scene is shorter when it stands still. What is being read stays where it is.
+  const seen = all('main > section').find(s => s.getBoundingClientRect().bottom > innerHeight * .4) || proof, top = seen.getBoundingClientRect().top;
+  to = null;
+  root.classList.toggle('still', still());
+  scrollBy(0, seen === proof ? seen.getBoundingClientRect().top - 68 : seen.getBoundingClientRect().top - top);
+  drawMelt(proofAt(), true);
+};
 showPause();
 
 // ---- the sections, on small screens ----
@@ -378,34 +401,24 @@ addEventListener('keydown', e => { if (e.key === 'Escape' && nav.classList.conta
 
 // ---- what the scroll position decides ----
 
-const steps = all('.walk li'), verse = all('.verse p'), links = all('.top nav a, .top .get'), parts = links.map(a => $(a.hash)), played = $('.played i'), dots = steps.map(s => {
+const steps = all('.walk li'), verse = all('.verse p'), links = all('.top nav a, .top .get').sort((a, b) => $(a.hash).compareDocumentPosition($(b.hash)) & 4 ? -1 : 1), parts = links.map(a => $(a.hash)), played = $('.played i'), dots = steps.map(s => {
   const b = document.createElement('button');
   b.type = 'button';
-  b.setAttribute('aria-label', $('h3', s).textContent);
-  b.onclick = () => { held = null; const r = s.getBoundingClientRect(), y = scrollY + r.top + (!narrow.matches ? r.height / 2 - innerHeight / 2 : 20 - innerHeight * .6); if (calm.matches) scrollTo(0, y); else glide(y); };
-  const tell = on => { $('.name').textContent = $('h3', on ? s : step).textContent; };
-  b.onpointerenter = () => tell(true);
-  // By keyboard, the strip brings it into view. A touch must not move it away from the finger.
-  b.onfocus = () => { tell(true); if (b.matches(':focus-visible')) centre(b); };
-  b.onpointerleave = b.onblur = () => tell(false);
+  b.textContent = s.dataset.name;
+  b.onclick = () => { held = null; const r = s.getBoundingClientRect(), y = scrollY + r.top + r.height / 2 - innerHeight / 2; if (calm.matches) scrollTo(0, y); else glide(y); };
   return $('.place').appendChild(b);
 }), apart = $('.apart');
 let step = null, line = -2, part = -2;
 // An entry becomes the current one. One that was chosen with a button stays until the page is scrolled on.
 let held = null;
-function centre(dot) { const strip = dot.parentElement; strip.scrollLeft = dot.offsetLeft - strip.offsetLeft - (strip.clientWidth - dot.offsetWidth) / 2; }
 function enter(at) {
   step = at;
   steps.forEach((s, i) => { s.classList.toggle('now', s === at); if (s === at) dots[i].setAttribute('aria-current', 'step'); else dots[i].removeAttribute('aria-current'); });
-  tour.aim(at);
-  $('.name').textContent = $('h3', at).textContent;
-  // Where they don't all fit, the strip moves along.
-  centre(dots[steps.indexOf(at)]);
+  if (!narrow.matches) tour.aim(at);
 }
 function follow() {
   played.style.transform = `scaleX(${clamp(scrollY / Math.max(1, root.scrollHeight - innerHeight))})`;
-  // On phones the picture covers the upper half, so the text below it counts.
-  const mid = innerHeight * (!narrow.matches ? .55 : .66);
+  const mid = innerHeight * .55;
   const at = steps.findLast(s => s.getBoundingClientRect().top < mid) || steps[0];
   if (held !== null && Math.abs(scrollY - held) > 40) held = null;
   if (at !== step && held === null) enter(at);
@@ -416,7 +429,29 @@ function follow() {
 }
 
 // An entry with more than one picture.
-all('.swap').forEach(s => { const tries = all('.tries button', s); tries.forEach(b => { b.onclick = () => { tries.forEach(o => o.setAttribute('aria-pressed', o === b)); s.dataset.to = b.dataset.to; if (b.dataset.view) { s.dataset.view = b.dataset.view; s.dataset.near = b.dataset.near || ''; } held = scrollY; enter(s); }; }); });
+all('.swap').forEach(s => { const tries = all('.tries button', s); tries.forEach(b => { b.onclick = () => { tries.forEach(o => o.setAttribute('aria-pressed', o === b)); s.dataset.to = b.dataset.to; if (b.dataset.view) { s.dataset.view = b.dataset.view; s.dataset.near = b.dataset.near; } held = scrollY; enter(s); if (s.own) { const top = b.getBoundingClientRect().top; own(s); scrollBy(0, b.getBoundingClientRect().top - top); } }; }); });
+
+// On phones every entry has its own picture, above its text. They are made when they are needed.
+function own(s) {
+  s.own.crop(s.dataset.near.split(',').map(Number));
+  s.own.paint(look, +s.dataset.to);
+}
+function phone() {
+  step = null;
+  if (!narrow.matches) return;
+  for (const s of steps) if (!s.own) {
+    const c = document.createElement('canvas');
+    c.className = 'own';
+    c.dataset.cell = 16;
+    c.dataset.screen = s.dataset.to;
+    c.setAttribute('role', 'img');
+    c.setAttribute('aria-label', `TermiPlay: ${$('h3', s).textContent}`);
+    s.prepend(c);
+    views.push(s.own = new View(c));
+    watch.observe(c);
+    own(s);
+  }
+}
 
 // Each credit shows what came of it.
 const credits = all('.credits dl div');
@@ -425,7 +460,7 @@ credits.forEach(c => { c.addEventListener('pointerenter', () => credit(c)); c.ad
 
 // ---- arriving, once ----
 
-const waiting = [...all('#tour h2, #themes h2, #install h2'), ...all('.rest, .picks, .impact table, .credits, .line')];
+const waiting = [...all('#tour h2, #themes h2, #install h2'), ...all('.rest, .picks, .method table, .credits, .line')];
 all('.rest li, .credits dl div').forEach(e => e.style.setProperty('--i', [...e.parentElement.children].indexOf(e)));
 const arrive = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) { e.target.classList.remove('wait'); arrive.unobserve(e.target); } }), { rootMargin: '1000000px 0px -18% 0px' });
 const watch = new IntersectionObserver(es => es.forEach(e => {
@@ -460,7 +495,7 @@ addEventListener('click', e => {
 
 // ---- one clock for everything that moves ----
 
-const words = $('.words'), layers = bars.filter(b => b.canvas.closest('.full'));
+const layers = bars.filter(b => b.canvas.closest('.full'));
 let last = 0, shown = -1;
 function tick(ms) {
   const dt = Math.min(.05, (ms - last) / 1000);
@@ -472,8 +507,7 @@ function tick(ms) {
   follow();
   if (!calm.matches) {
     if (!paused && scrollY < innerHeight * 1.5 && !narrow.matches) {
-      // The text drifts, and the bars sink behind the window, the far ones faster.
-      words.style.transform = `translate3d(0, ${scrollY * .14}px, 0)`;
+      // The bars sink behind the window, the far ones faster.
       for (const b of layers) b.canvas.style.transform = `translate3d(0, ${Math.min(scrollY * (b.far ? .34 : .18), 190)}px, 0)`;
     }
     tour.move(dt);
@@ -510,12 +544,13 @@ if (matchMedia('(pointer: coarse) and (max-width: 860px)').matches) {
   const address = location.href.split('#')[0];
   $('.acts .send').hidden = $('.touch').hidden = false;
   $('.acts a.main').hidden = true;
+  // As with Copy, the button itself says what happened.
+  const tell = (b, t) => { b.style.minWidth = `${b.offsetWidth}px`; b.textContent = $('.said').textContent = t; setTimeout(() => { b.textContent = 'Send myself the link'; b.style.minWidth = ''; $('.said').textContent = ''; }, 2500); };
   all('.send').forEach(b => b.onclick = async () => {
-    const sent = $('.sent', b.closest('.words, .touch'));
     try {
       if (navigator.share) await navigator.share({ title: 'TermiPlay', url: address });
-      else { await navigator.clipboard.writeText(address); sent.textContent = 'Link copied. Open it on your PC.'; }
-    } catch (e) { if (e.name !== 'AbortError') sent.textContent = `Open this on your PC: ${address}`; }
+      else { await navigator.clipboard.writeText(address); tell(b, 'Link copied'); }
+    } catch (e) { if (e.name !== 'AbortError') prompt('Copy this link, and open it on your PC:', address); }
   });
 }
 
@@ -529,6 +564,8 @@ ready.finally(() => {
   bars.forEach(b => { b.born = performance.now() / 1000; });
   credit(credits[0]);
   all('[data-logo]').forEach(c => c.getContext('2d').drawImage(signs[c.dataset.logo], 0, 0, 48, 48));
+  phone();
+  narrow.addEventListener('change', phone);
   follow();
   if (narrow.matches) all('.pan').forEach(p => { p.scrollLeft = p.scrollWidth * .225; });
   // Only now may anything hide, so a page whose script failed shows everything.
