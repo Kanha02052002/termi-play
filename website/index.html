@@ -67,7 +67,9 @@ function again(s) {
   <div class="played" aria-hidden="true"><i></i></div>
 </header>
 
-<main id="main">
+<!-- THE SWITCH: data-next says that six features aren't released yet. When the release with them is out,
+     change the next line to <main id="main">. The heading and the limits then lose "next version" by themselves. -->
+<main id="main" data-next>
 <section class="hero" id="top">
   <div class="words">
     <h1>Spotify and YouTube in one small terminal player</h1>
@@ -167,7 +169,6 @@ function again(s) {
         <ul>
           <li>Your own MP3, FLAC, M4A, AAC, OGG and WAV files</li>
           <li>All of YouTube as sound: search videos, channels and playlists, and follow channels without an account</li>
-          <li>Open Apple Music's public lists or your exported library, and hear the songs from YouTube, or from Spotify with Premium</li>
         </ul></div>
       <div><h4>While it plays</h4>
         <ul>
@@ -180,7 +181,7 @@ function again(s) {
           <li>No telemetry</li>
         </ul></div>
     </div>
-    <details><summary>12 more features</summary>
+    <details><summary>13 more features</summary>
     <div class="lists">
       <div><h4>Sound</h4>
         <ul>
@@ -192,6 +193,7 @@ function again(s) {
           <li>Save YouTube songs you have the right to keep, with cover and lyrics</li>
           <li>Find the best version of a song, and replace songs that no longer play</li>
           <li>Explore new songs, charts and moods</li>
+          <li>Open Apple Music's public lists or your exported library, and hear the songs from YouTube, or from Spotify with Premium</li>
         </ul></div>
       <div><h4>While it plays</h4>
         <ul>
@@ -207,6 +209,31 @@ function again(s) {
           <li>Media keys and the Windows media panel</li>
         </ul></div>
     </div></details>
+    <div class="next">
+      <h3><span class="soon">Coming in the next version</span><span class="out">New in this version</span></h3>
+      <p>Even loudness, smart playlists, offline playlists, followed artists, podcasts, and sending what you play to ListenBrainz or Last.fm.</p>
+      <details><summary>What these six do</summary>
+      <div class="lists">
+        <div><h4>Sound</h4>
+          <ul>
+            <li>Even loudness: quiet and loud songs sound equally loud. A new song gets there slowly the first time; from the second time on it is right from the start. You can switch it off</li>
+          </ul></div>
+        <div><h4>Playlists</h4>
+          <ul>
+            <li>Smart playlists fill themselves by up to six rules, such as how often you played a song, when you added it, its artist, mood or tempo. Most played, Long not heard and Added lately are ready-made</li>
+            <li>Offline playlists: their songs are saved to your PC by themselves, also those you add later. First it tells you how many and how big, and asks. Not for songs of Spotify or Apple Music</li>
+          </ul></div>
+        <div><h4>Artists and podcasts</h4>
+          <ul>
+            <li>Followed artists: their new singles and albums show on Home. It looks at YouTube Music at most once a day, without an account</li>
+            <li>Podcasts: find one by name or paste its feed's address. It goes on where you stopped, and each podcast has its own speed. No account. Episodes can't be saved to the PC</li>
+          </ul></div>
+        <div><h4>Your listening history</h4>
+          <ul>
+            <li>Send what you play to ListenBrainz or Last.fm. It is off until you sign in, and has a private switch. It sends title, artist, album if known, length and time, nothing else. Last.fm needs a free key of your own</li>
+          </ul></div>
+      </div></details>
+    </div>
   </div>
 </section>
 
@@ -227,7 +254,7 @@ function again(s) {
         <dt>YouTube can break it</dt><dd>Songs are found by yt-dlp, a free program other people keep up to date. When YouTube changes something, songs may stop until yt-dlp is updated. Some songs also ask for a sign-in.</dd>
     </dl>
     <dl>
-        <dt id="trying">Still being tried</dt><dd><ul><li>Listen together, also its Bluetooth link: not yet between two real PCs</li><li>The signed-in pages of All of YouTube: not yet with a real account</li></ul></dd>
+        <dt id="trying">Still being tried</dt><dd><ul><li>Listen together, also its Bluetooth link: not yet between two real PCs</li><li>The signed-in pages of All of YouTube: not yet with a real account</li><li><span class="soon">In the next version: </span>sending to ListenBrainz and Last.fm, not yet with the real services; offline playlists, not yet beside Spotify's own player</li></ul></dd>
         <dt>It needs more memory at times</dt><dd>For a few seconds, while it looks up a song, about twice as much. <a href="#measured">How it was measured</a></dd>
         <dt>Windows only, for now</dt><dd>A Mac version is being worked on and isn't ready.</dd>
     </dl>

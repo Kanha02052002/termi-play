@@ -186,7 +186,11 @@ html:not(.js) .melt, html:not(.js) .key { display: none; }
 .rest { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 3fr); gap: 1rem 3rem; margin-top: 4rem; }
 .lists { columns: 2; column-gap: 3.5rem; }
 .lists > div { break-inside: avoid; padding-bottom: 1.5rem; }
-.rest details { grid-column: 1 / -1; }
+.rest details, .next { grid-column: 1 / -1; }
+.next p { max-width: 62ch; margin: 0; }
+/* data-next on <main> marks what isn't released yet. */
+[data-next] .out, main:not([data-next]) .soon { display: none; }
+#trying + dd li::first-letter { text-transform: uppercase; }
 .rest summary { font-weight: 600; }
 .rest details .lists { margin-top: 1rem; }
 .rest h4 { margin: 0 0 .6rem; font: 700 1.125rem/1.4 "Albert Sans", "Albert now", sans-serif; }
