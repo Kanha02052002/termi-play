@@ -33,6 +33,11 @@ impl App {
         self.hear.test.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn in_a_test(&mut self) {
+        (self.hear.test, self.mode, self.focus, self.paused) = (Some(Test::new(1)), Mode::Hearing, 1, true);
+    }
+
     /// The volume may still be high from a test.
     pub(super) fn just_tested(&self) -> bool {
         self.hear.back

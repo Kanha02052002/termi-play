@@ -2,6 +2,7 @@
 use crate::dsp::{Dsp, Equalizer, FFT};
 use crate::energy::Energy;
 use crate::karaoke;
+use crate::mix::{self, Glide, Hand, Hits, Low, Plan};
 use crate::practice::{KEPT, Mark, Play};
 use crate::spatial::Surround;
 use crate::hearing::{Curves, Desk, Tone};
@@ -22,6 +23,10 @@ struct Ring {
     sound: VecDeque<f32>,
     /// Which song the sound belongs to. Sound from an older song is refused.
     turn: u64,
+    /// The last turn that was given to a song.
+    turns: u64,
+    /// The song that comes in on a beat of this one.
+    next: Option<Next>,
     /// Counts the songs. A jump stays in the same one.
     song: u64,
     ended: bool,
@@ -49,6 +54,21 @@ struct Old {
     of: u32,
     /// How loud it was when the fade began: less than 1 when it was still fading in itself.
     gain: f32,
+    /// Beat on beat: the bass goes over at once and not with the rest.
+    hand: Option<Hand>,
+    /// How much louder than the rest its bass was when the fade began, in the middle of such a change.
+    bass: Option<(f32, Low)>,
+}
+
+/// A song that is ready to come in by itself.
+struct Next {
+    sound: VecDeque<f32>,
+    turn: u64,
+    play: Play,
+    ended: bool,
+    plan: Plan,
+    /// Whether the hits of both are where they should be. None until that was looked at.
+    fits: Option<bool>,
 }
 
 impl Old {
@@ -57,12 +77,61 @@ impl Old {
         let (new, old) = ((self.at as f32 / self.of.max(1) as f32).min(1.0) * std::f32::consts::FRAC_PI_2).sin_cos();
         (new, old * self.gain)
     }
+
+    /// What is heard of this song at this moment of the fade.
+    fn part(&mut self, x: [f32; 2], (new, old): (f32, f32)) -> [f32; 2] {
+        if let Some(h) = &mut self.hand {
+            // Such a change only begins with a song that is heard in full.
+            let bass = h.levels(self.at, (new, old)).1;
+            return mix::level(x, old, bass, &mut h.old);
+        }
+        match &mut self.bass {
+            Some((more, low)) => mix::level(x, old, old * (1.0 + *more), low),
+            None => [x[0] * old, x[1] * old],
+        }
+    }
 }
 
 impl Ring {
     /// The buffer of this song, if it is still wanted.
     fn of(&mut self, turn: u64) -> Option<&mut VecDeque<f32>> {
-        if self.turn == turn { Some(&mut self.sound) } else { self.old.as_mut().filter(|o| o.turn == turn).map(|o| &mut o.sound) }
+        if self.turn == turn {
+            return Some(&mut self.sound);
+        }
+        if let Some(n) = self.next.as_mut().filter(|n| n.turn == turn) {
+            return Some(&mut n.sound);
+        }
+        self.old.as_mut().filter(|o| o.turn == turn).map(|o| &mut o.sound)
+    }
+
+    /// How many of the next frames belong to this song alone, when the next one comes in within so many; and whether it comes in because this one is over.
+    fn until(&mut self, frames: usize) -> Option<(usize, bool)> {
+        let n = self.next.as_mut().filter(|n| n.fits != Some(false))?;
+        let gap = n.plan.start as i64 - self.play.place(0) as i64;
+        if gap < 0 || (gap < frames as i64 && n.fits.is_none()) || self.old.is_some() || self.gone.is_some() || !self.play.plain() || self.pace != (1.0, 0.0) || self.fine != 1.0 {
+            n.fits = Some(false);
+            return None;
+        }
+        // It broke off or was shorter than expected: the next one is here, so nobody has to wait.
+        let left = self.ended.then(|| self.play.stretch.held() + self.sound.len() / 2).filter(|l| (*l as i64) < gap);
+        match left {
+            Some(l) => (l < frames).then_some((l, true)),
+            None => (gap < frames as i64).then_some((gap as usize, false)),
+        }
+    }
+
+    /// The next song begins now. On the sound's thread: nothing is made or thrown away here.
+    fn come_in(&mut self, over: bool) {
+        let Some(mut n) = self.next.take() else { return };
+        if over {
+            n.play.glide = None;
+            n.play.stretch.begin(1.0, 0.0);
+        }
+        let (play, sound) = (std::mem::replace(&mut self.play, n.play), std::mem::replace(&mut self.sound, n.sound));
+        let old = Old { sound, turn: self.turn, play, under: Vec::new(), at: 0, of: n.plan.len, gain: 1.0, hand: Some(Hand::new(&n.plan)), bass: None };
+        *(if over { &mut self.gone } else { &mut self.old }) = Some(old);
+        (self.turn, self.ended) = (n.turn, n.ended);
+        self.song += 1;
     }
 }
 
@@ -132,6 +201,8 @@ impl Feed {
         let mut r = self.0.ring.lock().unwrap();
         if r.turn == turn {
             r.ended = true;
+        } else if let Some(n) = r.next.as_mut().filter(|n| n.turn == turn) {
+            n.ended = true;
         }
     }
     pub fn current(&self, turn: u64) -> bool {
@@ -149,7 +220,7 @@ pub struct Output {
 impl Output {
     pub fn new() -> Output {
         let shared = Arc::new(Shared {
-            ring: Mutex::new(Ring { sound: VecDeque::new(), turn: 0, song: 0, ended: false, old: None, play: Play::new(0), pace: (1.0, 0.0), fine: 1.0, gone: None }),
+            ring: Mutex::new(Ring { sound: VecDeque::new(), turn: 0, turns: 0, next: None, song: 0, ended: false, old: None, play: Play::new(0), pace: (1.0, 0.0), fine: 1.0, gone: None }),
             room: Condvar::new(),
             paused: AtomicBool::new(false),
             from: AtomicU64::new(0),
@@ -256,11 +327,11 @@ impl Output {
         } else {
             r.song += 1;
         }
-        let parts = play.leave();
+        let (parts, next) = (play.leave(), r.next.take());
         // What is left over is thrown away after the lock, or the sound would wait for it.
         let (mut play, mut before) = (Some(play), r.old.take());
         r.old = play.take_if(|_| fade > 0.0).map(|play| {
-            let (sound, mut gain, mut under) = (std::mem::take(&mut r.sound), 1.0, Vec::new());
+            let (sound, mut gain, mut under, mut bass) = (std::mem::take(&mut r.sound), 1.0, Vec::new(), None);
             // Chosen again while two songs are heard: the newer goes on from its level, the older leaves within 20 ms.
             if let Some(o) = &mut before {
                 let (new, old) = o.levels();
@@ -268,20 +339,25 @@ impl Output {
                 const OUT: usize = RATE as usize / 50 * 2;
                 under.resize(OUT, 0.0);
                 o.play.run(&mut o.sound, &mut under);
-                for (i, x) in under.iter_mut().enumerate() {
-                    *x = *x * old * (1.0 - i as f32 / OUT as f32) + o.under.get(o.at as usize * 2 + i).unwrap_or(&0.0);
+                for (i, x) in under.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let y = o.part(*x, (new, old));
+                    for c in 0..2 {
+                        x[c] = y[c] * (1.0 - (i * 2 + c) as f32 / OUT as f32) + o.under.get((o.at as usize + i) * 2 + c).unwrap_or(&0.0);
+                    }
                 }
+                bass = o.hand.take().map(|h| (h.levels(o.at, (new, old)).0 / gain - 1.0, h.new));
             }
-            Old { sound, turn: r.turn, play, under, at: 0, of: (fade * RATE as f32) as u32, gain }
+            Old { sound, turn: r.turn, play, under, at: 0, of: (fade * RATE as f32) as u32, gain, hand: None, bass }
         });
         r.sound.clear();
         r.ended = false;
-        r.turn += 1;
+        r.turns += 1;
+        r.turn = r.turns;
         self.shared.from.store(at_secs.max(0.0).to_bits(), Relaxed);
         self.shared.room.notify_all();
         let turn = r.turn;
         drop(r);
-        drop((play, before, parts));
+        drop((play, before, parts, next));
         turn
     }
 
@@ -304,27 +380,105 @@ impl Output {
         let mut r = self.shared.ring.lock().unwrap();
         r.pace = (speed, half_steps);
         let fine = r.fine;
+        r.play.glide = None;
         r.play.stretch.set(speed * fine, half_steps);
     }
 
     /// For listening together: 0.98 to 1.02 times the chosen speed, until it is set to 1 again.
     pub fn set_fine(&self, fine: f64) {
         let mut r = self.shared.ring.lock().unwrap();
-        r.fine = fine.clamp(0.98, 1.02);
+        let fine = fine.clamp(0.98, 1.02);
+        if r.fine == fine {
+            return;
+        }
+        r.fine = fine;
         let (speed, half_steps) = r.pace;
         let fine = r.fine;
+        r.play.glide = None;
         r.play.stretch.set(speed * fine, half_steps);
     }
 
-    /// For mixing beat on beat: the speed of one of the songs that are heard, for as long as it plays without a jump. The pitch stays.
-    #[allow(dead_code)]
-    pub fn set_speed_of(&self, turn: u64, speed: f64) {
+    /// The next song comes in by itself, as planned. Returns the turn its sound must carry. None when the playing one isn't heard as it is.
+    pub fn cue(&self, plan: Plan) -> Option<u64> {
+        let (mut play, sound) = (Play::new(0), VecDeque::with_capacity(HOLD));
+        play.stretch.begin(plan.speed, 0.0);
+        play.glide = Glide::new(&plan);
         let mut r = self.shared.ring.lock().unwrap();
-        if r.turn == turn {
-            r.play.stretch.set_speed(speed);
-        } else if let Some(o) = r.old.as_mut().filter(|o| o.turn == turn) {
-            o.play.stretch.set_speed(speed);
+        if r.next.is_some() || r.old.is_some() || !r.play.plain() || r.pace != (1.0, 0.0) || r.fine != 1.0 {
+            return None;
         }
+        r.turns += 1;
+        let turn = r.turns;
+        r.next = Some(Next { sound, turn, play, ended: false, plan, fits: None });
+        Some(turn)
+    }
+
+    /// It doesn't come in after all. False when it has already.
+    pub fn uncue(&self, turn: u64) -> bool {
+        let mut r = self.shared.ring.lock().unwrap();
+        let next = r.next.take_if(|n| n.turn == turn);
+        let no = r.turn != turn;
+        drop(r);
+        self.shared.room.notify_all();
+        drop(next);
+        no
+    }
+
+    /// The newest song goes on at the speed that was chosen, also when it came in beat on beat a moment ago.
+    pub fn steady(&self) {
+        let mut r = self.shared.ring.lock().unwrap();
+        let speed = r.pace.0 * r.fine;
+        if r.play.glide.take().is_some() {
+            r.play.stretch.set_speed(speed);
+        }
+    }
+
+    /// Something speaks against it, so the ordinary fade should come.
+    pub fn misfit(&self) -> bool {
+        self.shared.ring.lock().unwrap().next.as_ref().is_some_and(|n| n.fits == Some(false))
+    }
+
+    /// The song that is heard, or the newer of two.
+    pub fn turn(&self) -> u64 {
+        self.shared.ring.lock().unwrap().turn
+    }
+
+    /// Look at the sound of both songs shortly before the change. It has its own thread, as neither the screen nor the speakers may wait for it.
+    pub fn look(&self, turn: u64) {
+        let s = self.shared.clone();
+        let _ = std::thread::Builder::new().name("beats".into()).stack_size(128 << 10).spawn(move || {
+            while let Some(wait) = judge(&s, turn) {
+                std::thread::sleep(wait);
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub fn judge(&self, turn: u64) -> Option<Duration> {
+        judge(&self.shared, turn)
+    }
+
+    #[cfg(test)]
+    pub fn fits(&self) -> Option<bool> {
+        self.shared.ring.lock().unwrap().next.as_ref().and_then(|n| n.fits)
+    }
+
+    /// As if the sound had been looked at and were right.
+    #[cfg(test)]
+    pub fn agree(&self) {
+        self.shared.ring.lock().unwrap().next.as_mut().unwrap().fits = Some(true);
+    }
+
+    /// Samples that this song can take without waiting. None when it isn't wanted.
+    #[cfg(test)]
+    pub fn room(&self, turn: u64) -> Option<usize> {
+        self.shared.ring.lock().unwrap().of(turn).map(|s| HOLD - s.len().min(HOLD))
+    }
+
+    /// The speed of the newest song.
+    #[cfg(test)]
+    pub fn speed(&self) -> f64 {
+        self.shared.ring.lock().unwrap().play.stretch.speed()
     }
 
     /// Start or end a part that is repeated, or let it go. Gives the second to jump to when its sound isn't here.
@@ -513,6 +667,109 @@ fn full(s: &Shared, dsp: &Dsp) -> f32 {
     if s.paused.load(Relaxed) { 0.0 } else { (s.volume.load(Relaxed).min(crate::dsp::MAX_VOLUME) as f32 / 100.0).powi(3) * dsp.ears.level() }
 }
 
+/// Whether the hits of the playing song and of the next one are where they were planned, and if so, the last correction. Returns how long to wait
+/// before asking again; None when that is settled.
+fn judge(s: &Shared, turn: u64) -> Option<Duration> {
+    /// The sound of the playing song is looked at from about half a second before the change up to where its buffer ends.
+    const EARLY: i64 = RATE as i64 * 45 / 100;
+    const AFTER: u64 = RATE as u64 * 13 / 10;
+    /// The speakers take some while it is copied, a piece at a time: they never wait for more than one.
+    const PIECE: usize = mix::BLOCK * 32;
+    const MARGIN: u64 = RATE as u64 / 20;
+    let (plan, first, last, there) = {
+        let mut r = s.ring.lock().unwrap();
+        let (place, first, here, ended) = (r.play.place(0) as i64, r.play.next_frame(), r.sound.len() as u64 / 2, r.ended);
+        let n = r.next.as_mut().filter(|n| n.turn == turn && n.fits.is_none())?;
+        let gap = n.plan.start as i64 - place;
+        if gap > EARLY + RATE as i64 / 50 {
+            return Some(Duration::from_secs_f64(((gap - EARLY) as f64 / RATE as f64).min(0.5)));
+        }
+        let (last, there) = (first + here, n.sound.len() / 2);
+        if ended && last <= n.plan.start {
+            // It is over before the change. The next one follows then, without a fade and without a gap.
+            return None;
+        }
+        // It ends much earlier than it should, so its beats may be others than were planned for. Unless an ordinary fade is asked for
+        // before, the next song follows at its end.
+        if ended && last < n.plan.start + n.plan.len as u64 / 2 {
+            n.plan.start = u64::MAX / 4;
+            return None;
+        }
+        if gap < RATE as i64 / 10 {
+            n.fits = Some(false);
+            return None;
+        }
+        if (last < n.plan.start + AFTER && !ended) || (there < HOLD / 2 - RATE as usize / 4 && !n.ended) {
+            return Some(Duration::from_millis(20));
+        }
+        (n.plan, first + MARGIN, last, there)
+    };
+    let (mut old, mut new, mut piece) = (Hits::default(), Hits::default(), Vec::with_capacity(PIECE * 2));
+    let mut whole = true;
+    for at in (first..last.saturating_sub(PIECE as u64)).step_by(PIECE) {
+        piece.clear();
+        let r = s.ring.lock().unwrap();
+        let from = (at as i64 - r.play.next_frame() as i64) * 2;
+        if r.next.as_ref().is_none_or(|n| n.turn != turn) {
+            return None;
+        }
+        if from < 0 || from as usize + PIECE * 2 > r.sound.len() {
+            whole = false;
+            break;
+        }
+        piece.extend(r.sound.range(from as usize..from as usize + PIECE * 2));
+        drop(r);
+        old.add(&piece);
+    }
+    for at in (0..there.saturating_sub(PIECE)).step_by(PIECE) {
+        piece.clear();
+        let r = s.ring.lock().unwrap();
+        piece.extend(r.next.as_ref().filter(|n| n.turn == turn)?.sound.range(at * 2..(at + PIECE) * 2));
+        drop(r);
+        new.add(&piece);
+    }
+    let [(at, every), (b, each)] = plan.beats;
+    let from = first as f64 / RATE as f64;
+    let off = || {
+        let found = (old.beside((at - from).rem_euclid(every), every)?, new.beside(b, each)?);
+        mix::together(old.stretch(every)?, new.stretch(each)?, plan.len as f64 / RATE as f64).then_some(found)
+    };
+    let off = if whole { off() } else { None };
+    let mut r = s.ring.lock().unwrap();
+    let place = r.play.place(0);
+    let n = r.next.as_mut().filter(|n| n.turn == turn && n.fits.is_none())?;
+    let move_by = off.map(|(a, b)| ((a - b / plan.speed) * RATE as f64).round() as i64);
+    let start = plan.start.saturating_add_signed(move_by.unwrap_or(0));
+    n.fits = Some(move_by.is_some() && start > place + RATE as u64 / 50);
+    n.plan.start = start;
+    None
+}
+
+/// The next sound of the song that is heard, and of the one that fades out.
+fn both(r: &mut Ring, out: &mut [f32]) {
+    r.play.run(&mut r.sound, out);
+    let Some(o) = &mut r.old else { return };
+    let mut last = [0.0; 512];
+    for out in out.chunks_mut(last.len()) {
+        let last = &mut last[..out.len()];
+        o.play.run(&mut o.sound, last);
+        for (f, x) in out.as_chunks_mut::<2>().0.iter_mut().zip(last.as_chunks::<2>().0) {
+            let ((new, old), at) = (o.levels(), o.at as usize * 2);
+            *f = match &mut o.hand {
+                Some(h) => mix::level(*f, new, h.levels(o.at, (new, old)).0, &mut h.new),
+                None => [f[0] * new, f[1] * new],
+            };
+            let x = o.part(*x, (new, old));
+            f[0] = f[0] + x[0] + o.under.get(at).unwrap_or(&0.0);
+            f[1] = f[1] + x[1] + o.under.get(at + 1).unwrap_or(&0.0);
+            o.at += 1;
+        }
+    }
+    if o.at >= o.of {
+        r.gone = r.old.take();
+    }
+}
+
 fn fill(s: &Shared, dsp: &mut Dsp, out: &mut [f32]) {
     let now = Instant::now();
     if let Some(eq) = s.eq.try_lock().ok().and_then(|mut e| e.take()) {
@@ -531,22 +788,13 @@ fn fill(s: &Shared, dsp: &mut Dsp, out: &mut [f32]) {
     if !s.paused.load(Relaxed) && !s.desk.on() {
         let mut ring = s.ring.lock().unwrap();
         let r = &mut *ring;
-        r.play.run(&mut r.sound, out);
-        if let Some(o) = &mut r.old {
-            let mut last = [0.0; 512];
-            for out in out.chunks_mut(last.len()) {
-                let last = &mut last[..out.len()];
-                o.play.run(&mut o.sound, last);
-                for (f, x) in out.chunks_exact_mut(2).zip(last.chunks_exact(2)) {
-                    let ((new, old), at) = (o.levels(), o.at as usize * 2);
-                    f[0] = f[0] * new + x[0] * old + o.under.get(at).unwrap_or(&0.0);
-                    f[1] = f[1] * new + x[1] * old + o.under.get(at + 1).unwrap_or(&0.0);
-                    o.at += 1;
-                }
-            }
-            if o.at >= o.of {
-                r.gone = r.old.take();
-            }
+        let change = r.until(out.len() / 2);
+        let (one, two) = out.split_at_mut(change.map_or(out.len(), |c| c.0 * 2));
+        both(r, one);
+        if let Some((_, over)) = change {
+            r.come_in(over);
+            s.from.store(0f64.to_bits(), Relaxed);
+            both(r, two);
         }
         dsp.karaoke.song(r.song, r.old.is_some());
         drop(ring);
@@ -1092,9 +1340,11 @@ mod tests {
         play(&o, &mut d, 0.1);
         let b = o.start_over(0.0, 1.0);
         assert!(f.push(b, &tone(200.0, 1.9, 0.4)));
-        o.set_speed_of(a, 1.06);
-        o.set_speed_of(b, 0.94);
-        o.set_speed_of(99, 0.5);
+        {
+            let mut r = o.shared.ring.lock().unwrap();
+            r.old.as_mut().unwrap().play.stretch.set_speed(1.06);
+            r.play.stretch.set_speed(0.94);
+        }
         play(&o, &mut d, 0.5);
         let r = o.shared.ring.lock().unwrap();
         let (old, new) = (r.old.as_ref().unwrap().play.place(0) as f64 / RATE as f64, r.play.place(0) as f64 / RATE as f64);

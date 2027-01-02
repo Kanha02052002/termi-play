@@ -509,7 +509,7 @@ pub fn play(song: &mut Song, feed: &Feed, turn: u64) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// A rate of 0 once meant an endless loop that fills the memory.
@@ -729,7 +729,7 @@ mod tests {
         let to = if url.contains("broken") { to.min(63_999) } else { to };
         Ok(b[from as usize..=to as usize].to_vec())
     }
-    fn web(url: &str, step: u64) -> Song {
+    pub fn web(url: &str, step: u64) -> Song {
         let mut l = Link::made_up(PARTS.len() as u64);
         l.url = url.into();
         Song::from_web("x", l, Arc::default(), serve, step).unwrap()

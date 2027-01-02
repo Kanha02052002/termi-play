@@ -269,7 +269,7 @@ impl App {
         let head = |t: &str| Row::Head(t.into(), String::new());
         let press = |c, t: &str| Row::Do(Job::Press(c), t.into(), None);
         let mut o = vec![head("PLAYING")];
-        o.extend([Fade, Switch, Endless, Skip, Lyrics].map(Row::Set));
+        o.extend([Fade, Beat, Switch, Endless, Skip, Lyrics].map(Row::Set));
         o.push(press('N', "Focus: work and breaks in turns"));
         o.extend([press('E', "Equalizer"), press('S', "Surround sound"), press('y', if self.set.karaoke.on { "Turn karaoke off" } else { "Karaoke" }), Row::Set(Singer), press('Y', "Speed, pitch and repeating a part"), Row::Blank, head("DOWNLOADS")]);
         o.extend([Dir, Name, Folders, AtOnce, Exists, PlaySaved, Tags, Cover, Words].map(Row::Set));
@@ -285,6 +285,7 @@ impl App {
         let on = |b: bool| if b { "on" } else { "off" }.to_string();
         match r {
             SetRow::Fade => ("Smooth change", if s.fade == 0 { "off".into() } else { format!("{} s", s.fade) }, "one song fades into the next"),
+            SetRow::Beat => self.mix_row(),
             SetRow::Switch => ("Fade on a switch", if s.switch == 0 { "off".into() } else { format!("{} s", s.switch) }, "when you choose another song in the middle of one"),
             SetRow::Endless => ("Never stop", on(s.endless), "similar songs follow, unless the list repeats"),
             SetRow::Skip => ("Skip talking", on(s.skip), "leaves out intros and talking in music videos"),
@@ -319,6 +320,7 @@ impl App {
             let n = all.iter().position(|x| *x == now).unwrap_or(0) as i32;
             all[(n + d).rem_euclid(3) as usize]
         }
+        let mixed = self.set.mixes();
         let (s, v) = (&mut self.set, d.signum());
         match r {
             // Enter goes round, the arrows stop at the ends.
@@ -326,6 +328,7 @@ impl App {
             SetRow::AtOnce => s.saving.at_once = (s.saving.at_once as i32 + v).clamp(1, 4) as u8,
             SetRow::Switch => s.switch = (s.switch as i32 + d.clamp(-1, 1)).clamp(0, 12) as u8,
             SetRow::Endless => s.endless = !s.endless,
+            SetRow::Beat => s.beat = !s.beat,
             SetRow::Skip => s.skip = !s.skip,
             SetRow::Lyrics => {
                 s.lyrics = !s.lyrics;
@@ -367,6 +370,10 @@ impl App {
             }
         }
         self.cmds.push(Cmd::Save);
+        if self.set.mixes() != mixed {
+            // For a mix the next song has to be listened to before it plays.
+            self.cmds.push(Cmd::Learn);
+        }
         let (name, value, _) = self.setting(r);
         self.say(format!("{name}: {value}."));
     }
@@ -490,6 +497,7 @@ impl App {
     /// What has to happen at certain places of a song.
     pub(super) fn along(&mut self, ms: f64) {
         self.follow_lyrics();
+        self.mix_step();
         if !self.sounding() {
             return;
         }
@@ -527,7 +535,7 @@ impl App {
         }
         // Songs hardly longer than the change itself are played whole.
         let fade = self.set.fade as f64;
-        if fade == 0.0 || left > fade || (now.secs as f64) < fade * 3.0 || self.faded.as_ref() == Some(&now.id) {
+        if fade == 0.0 || left > fade || self.mixing() || (now.secs as f64) < fade * 3.0 || self.faded.as_ref() == Some(&now.id) {
             return;
         }
         // Spotify's own player can't play two songs at once.

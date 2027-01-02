@@ -174,6 +174,11 @@ impl App {
         matches!(self.together.part, Part::Host | Part::Guest)
     }
 
+    #[cfg(test)]
+    pub(super) fn in_a_room(&mut self) {
+        self.together.part = Part::Host;
+    }
+
     /// What a hearing test does to the room.
     pub(super) fn room_test(&self) -> Option<&'static str> {
         match self.together.part {
@@ -1392,6 +1397,53 @@ mod tests {
         a.advance(ms, &[0.0; BANDS]);
         a.together_step(Instant::now(), Some(place));
         orders(a).into_iter().filter_map(|o| if let Order::Now(m) = o { Some(m) } else { None }).last()
+    }
+
+    #[test]
+    fn a_room_that_opens_takes_back_a_song_that_comes_in_on_the_beat() {
+        let about = || {
+            let mut a = app();
+            a.set.fade = 5;
+            a.at = 190.0;
+            let next = a.next_up().unwrap().track;
+            a.hear(Event::Mixing(next.clone(), Some(193.0)));
+            a.mix_check();
+            assert!(a.cmds.is_empty());
+            (a, next)
+        };
+        let open = |a: &mut App| {
+            a.together_job(Near::Open);
+            news(a, News::Open("X".into(), vec![]));
+        };
+        let (mut a, _) = about();
+        open(&mut a);
+        a.mix_check();
+        assert!(a.cmds.contains(&Cmd::Unmix));
+        // It came in at that very moment: everyone hears of it, and it runs at its own tempo.
+        let (mut a, next) = about();
+        open(&mut a);
+        a.hear(Event::Mixed(next.clone()));
+        a.mix_check();
+        assert!(a.cmds.contains(&Cmd::Steady) && a.now() == Some(&next));
+        a.cmds.clear();
+        let m = told(&mut a, 30.0, 0.2).unwrap();
+        assert!(m.song == Song::of(&next) && m.at == 0.2);
+        // Joining one: the room's song comes, and the own queue waits as it was.
+        for late in [false, true] {
+            let (mut a, next) = about();
+            join(&mut a);
+            if late {
+                a.hear(Event::Mixed(next.clone()));
+            }
+            a.mix_check();
+            assert!(a.cmds.contains(if late { &Cmd::Steady } else { &Cmd::Unmix }), "{late}");
+            news(&mut a, News::Now(moment(1, 70, 60.0, &[71])));
+            a.cmds.clear();
+            step(&mut a, 800.0);
+            assert_eq!(starts(&a), [(70, 60)], "{late}");
+            a.hear(Event::Started(t(70)));
+            assert_eq!(a.together.kept.as_ref().unwrap().queue.playing().cloned(), Some(if late { next } else { t(2) }), "{late}");
+        }
     }
 
     #[test]

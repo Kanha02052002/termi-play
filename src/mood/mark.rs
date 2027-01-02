@@ -444,6 +444,7 @@ mod tests {
         all().open(&store::data_dir());
         match &*what {
             "play" => crate::engine::play_aside(&local(&file)),
+            "mix" => crate::engine::next_aside(&local(&file)),
             "scan" => {
                 let s = crate::local::scan(file.parent().unwrap(), &[], &Default::default(), &mut |_| ());
                 std::fs::write(store::data_dir().join("scanned.txt"), s.iter().map(|s| format!("{}|{}|{}\n", s.title, s.artist, s.changed > 0)).collect::<String>()).unwrap();
@@ -466,13 +467,13 @@ mod tests {
 
     #[test]
     fn a_broken_song_ends_the_program_once() {
-        for what in ["ahead", "play"] {
+        for what in ["ahead", "play", "mix"] {
             let d = home(what);
             let p = d.join("broken.m4a");
             std::fs::write(&p, crate::local::tests::broken()).unwrap();
             assert!(!child(what, &d, &p), "{what}: the decoder breaks down");
             assert!(start(&d).refuses(&local(&p), &p), "{what}: known from then on");
-            assert!(child("play", &d, &p) && child("ahead", &d, &p), "{what}");
+            assert!(child("play", &d, &p) && child("mix", &d, &p) && child("ahead", &d, &p), "{what}");
             assert!(child("scan", &d, &p));
             assert_eq!(std::fs::read_to_string(d.join("scanned.txt")).unwrap(), "broken||false\n", "{what}: listed by its name");
             let _ = std::fs::remove_dir_all(d);

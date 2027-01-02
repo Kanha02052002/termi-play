@@ -368,6 +368,36 @@ fn certain(names: &[&str], make: fn(&str) -> (Band, Vec<f64>)) -> (Vec<String>, 
     (wrong, good)
 }
 
+/// What a mix relies on: how wrong a tempo is that counts as certain, and how far that draws the beats apart in 8 seconds near the change.
+#[test]
+fn a_certain_tempo_is_right_to_a_fraction() {
+    let all: Vec<(&str, fn(&str) -> (Band, Vec<f64>))> = RHYTHMS.iter().map(|n| (*n, rhythm as fn(&str) -> _)).chain(SLY.iter().map(|n| (*n, sly as fn(&str) -> _))).chain(FRESH.iter().filter(|n| **n != "kick_offbeat120").map(|n| (*n, fresh as fn(&str) -> _))).collect();
+    let n: Vec<f64> = (0..all.len()).map(|i| i as f64).collect();
+    let mut found = Vec::new();
+    for (i, (secs, real, (_, first, last))) in every(&n, |i| { let (name, make) = all[i as usize]; let (b, real) = make(name); (b.0.len() as f64 / R, real, b.ear().mood()) }) {
+        // The next song is heard from its start on, and the change is over when the playing one ends.
+        for (part, p, from, to, near) in [("start", first, 0.0, 30.0, (0.0, 10.0)), ("end", last, secs - 30.0, secs, (secs - 14.0, secs))] {
+            let beats: Vec<f64> = real.iter().copied().filter(|t| (from..to).contains(t)).collect();
+            if p.sure < 0.7 || beats.len() < 8 {
+                continue;
+            }
+            let (own, step) = ((beats[beats.len() - 1] - beats[0]) / (beats.len() - 1) as f64, 60.0 / p.bpm);
+            let k = [0.25, 0.5, 1.0, 2.0].into_iter().min_by(|a, b| (own / step / a - 1.0).abs().total_cmp(&(own / step / b - 1.0).abs())).unwrap();
+            let wrong = (own / step / k - 1.0).abs() * 100.0;
+            // Beats of the real song, each beside its place in the other tempo.
+            let off: Vec<(f64, f64)> = real.iter().copied().filter(|t| (near.0..near.1).contains(t)).enumerate().filter(|(i, _)| k >= 1.0 || i % (1.0 / k) as usize == 0).map(|(_, t)| { let n = (t - p.beat_at) / (step * k.min(1.0)); (t, (n - n.round()) * step * k.min(1.0) * 1000.0) }).collect();
+            let apart = off.iter().flat_map(|a| off.iter().filter(move |b| (0.0..=8.0).contains(&(b.0 - a.0))).map(move |b| (b.1 - a.1).abs())).fold(0.0, f64::max);
+            found.push((wrong, apart, format!("{} {part}", all[i as usize].0)));
+        }
+    }
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    println!("{} certain tempos; the most wrong ones:", found.len());
+    found.iter().take(8).for_each(|f| println!("{:.3} %, {:.1} ms in 8 s: {}", f.0, f.1, f.2));
+    let far = found.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    println!("furthest apart: {:.1} ms in 8 s, {:.3} %: {}", far.1, far.0, far.2);
+    assert!(found.len() > 20 && found[0].0 < 0.35 && far.1 < 30.0);
+}
+
 #[test]
 fn beats_that_are_left_out_or_come_early_are_not_certain() {
     let (wrong, good) = certain(&SLY, sly);

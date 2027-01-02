@@ -16,6 +16,7 @@ mod link;
 mod local;
 mod lyrics;
 mod media;
+mod mix;
 mod model;
 mod mood;
 mod net;
@@ -584,13 +585,14 @@ impl Main {
                 Err(RecvTimeoutError::Disconnected) => return,
             };
             pace.from = due.max(pace.from).min(Instant::now());
-            let batch = gather(first, &rx);
+            let mut batch = gather(first, &rx);
             let urgent = !batch.is_empty();
 
             let now = Instant::now();
             let ms = (now - last).as_secs_f64() * 1000.0;
             last = now;
             pace.step("late");
+            self.arrive(&mut batch);
             self.engine.watch();
             pace.step("sound device");
             if self.engine.spotify.as_ref().is_some_and(|s| s.dead()) {
@@ -599,7 +601,7 @@ impl Main {
                 self.spotify_in();
             }
             if self.engine.playing() && self.app.pending.is_none() {
-                self.app.at = self.engine.out.position();
+                self.app.at = self.engine.place().unwrap_or(self.app.at);
                 self.app.practice.part = self.engine.out.part();
             } else if !self.engine.playing() {
                 self.app.practice.part = None;
@@ -642,6 +644,7 @@ impl Main {
             pace.step("answers");
             self.commands();
             self.news();
+            self.app.mix_check();
             // A pause, a jump or a song that is ready is told, and followed, at once and not with the next picture.
             self.together();
             self.commands();
@@ -712,15 +715,33 @@ impl Main {
         }
     }
 
-    /// What came since the last picture. A click means the row that was seen, so it comes before everything.
-    /// News of the player come before the keys that came with them, so that those mean the song that plays now.
-    fn answers(&mut self, batch: Vec<Msg>) {
-        let (clicks, batch): (Vec<Msg>, Vec<Msg>) = batch.into_iter().partition(|m| matches!(m, Msg::Input(Input::Mouse(_))));
+    /// The next song may have come in by itself. That is told before anything else looks at the player, but a click was meant for the picture before.
+    fn arrive(&mut self, batch: &mut Vec<Msg>) {
+        if !self.engine.settling() {
+            return;
+        }
+        let (clicks, rest) = std::mem::take(batch).into_iter().partition(|m| matches!(m, Msg::Input(Input::Mouse(_))));
+        *batch = rest;
+        self.clicks(clicks);
+        // The engine knows that a jump was meant for the song before.
+        self.commands();
+        self.engine.arrive();
+        self.news();
+    }
+
+    fn clicks(&mut self, clicks: Vec<Msg>) {
         for m in clicks {
             if let Msg::Input(Input::Mouse(m)) = m {
                 self.mouse(m);
             }
         }
+    }
+
+    /// What came since the last picture. A click means the row that was seen, so it comes before everything.
+    /// News of the player come before the keys that came with them, so that those mean the song that plays now.
+    fn answers(&mut self, batch: Vec<Msg>) {
+        let (clicks, batch): (Vec<Msg>, Vec<Msg>) = batch.into_iter().partition(|m| matches!(m, Msg::Input(Input::Mouse(_))));
+        self.clicks(clicks);
         self.news();
         let mut typed = Vec::new();
         for m in batch {
@@ -777,7 +798,7 @@ impl Main {
     /// Also while the next song loads, the one before is still heard somewhere.
     /// Without a player, as while a song that Spotify refused is looked for, the place on the screen stands still: then a room is told that it loads.
     fn together(&mut self) {
-        let place = if self.engine.playing() { self.engine.out.heard_place() } else { self.app.at };
+        let place = self.engine.heard_place().filter(|_| self.engine.playing()).unwrap_or(self.app.at);
         self.app.together_step(Instant::now(), Some(place));
     }
 
@@ -855,8 +876,12 @@ impl Main {
     fn news(&mut self) {
         for n in std::mem::take(&mut self.engine.news) {
             self.app.hear(match n {
-                News::Started(t) => {
-                    self.app.hear(Event::Started(t));
+                n @ (News::Started(_) | News::Mixed(_)) => {
+                    self.app.hear(match n {
+                        News::Mixed(t) => Event::Mixed(t),
+                        News::Started(t) => Event::Started(t),
+                        _ => continue,
+                    });
                     self.app.apple.from = self.app.now().filter(|t| t.service == Service::Apple).and_then(|t| Some((t.id.clone(), self.engine.source(t)?)));
                     self.app.borrow(self.engine.borrowed());
                     self.app.room_copy(self.engine.copy.clone());
@@ -866,6 +891,8 @@ impl Main {
                 News::Failed(t, e, gone) => Event::Failed(t, e, gone),
                 News::Prepared(t) => Event::Prepared(t),
                 News::Ended => Event::Ended,
+                News::Mixing(t, at) => Event::Mixing(t, Some(at)),
+                News::Unmixed(t) => Event::Mixing(t, None),
             });
         }
     }
@@ -888,6 +915,9 @@ impl Main {
             }
             Cmd::Fade(s) => self.engine.fade = s,
             Cmd::Prepare(t) => self.engine.prepare(t),
+            Cmd::Mix(t, fade) => self.engine.mix(t, fade),
+            Cmd::Unmix => _ = self.engine.uncue(),
+            Cmd::Steady => self.engine.out.steady(),
             Cmd::Seek(at) => self.engine.seek(at),
             Cmd::Pause(p) => {
                 self.engine.out.set_paused(p);
@@ -1160,7 +1190,7 @@ impl Main {
             all => self.app.warn(format!("These files can't be read and are left out: {}.", all.join(", "))),
         }
         let m = &self.app.tastes;
-        m.read_next(self.app.set.listen, false);
+        m.read_next(self.app.set.listen, self.app.set.mixes());
         let songs = self.app.downloads.iter().cloned().chain(self.app.music.iter().map(|s| (ui::app::track_of(s), s.path.clone())));
         let mut list = if self.app.set.listen == Some(true) { m.todo(songs) } else { m.nothing() };
         list.turn = Some(store::data_dir().join("moods-reading.lock"));
@@ -1550,11 +1580,11 @@ impl Main {
         if self.app.set != self.kept.0 {
             // Another window may have signed in or out since; only a change made here counts.
             if let Some(s) = store::news("config.json", &self.kept.0) {
-                let was = self.app.set.listen;
+                let was = (self.app.set.listen, self.app.set.mixes());
                 if self.app.set.theirs(&self.kept.0, s) {
                     self.app.cmds.push(Cmd::Hearing);
                 }
-                if self.app.set.listen != was {
+                if (self.app.set.listen, self.app.set.mixes()) != was {
                     self.app.cmds.push(Cmd::Learn);
                 }
             }
@@ -1915,6 +1945,18 @@ mod passes {
             m.save_settings();
             assert_eq!((m.app.set.listen, m.app.cmds.iter().any(|c| matches!(c, Cmd::Learn))), (listen, learns));
         }
+        // The two for mixing as well. What was changed here stays.
+        for (beat, fade, learns) in [(true, 5, true), (true, 7, false), (false, 7, true), (true, 7, true), (true, 0, true)] {
+            store::save("config.json", &Settings { beat, fade, ..m.kept.0.clone() }).unwrap();
+            m.app.set.volume = if m.app.set.volume == 50 { 51 } else { 50 };
+            m.app.cmds.clear();
+            m.save_settings();
+            assert_eq!((m.app.set.beat, m.app.set.fade, m.app.cmds.iter().any(|c| matches!(c, Cmd::Learn))), (beat, fade, learns));
+        }
+        store::save("config.json", &Settings { fade: 9, ..m.kept.0.clone() }).unwrap();
+        m.app.set.fade = 3;
+        m.save_settings();
+        assert_eq!(m.app.set.fade, 3);
         let _ = std::fs::remove_file(store::data_dir().join("config.json"));
     }
 
@@ -1958,6 +2000,63 @@ mod passes {
         std::fs::create_dir_all(&held).unwrap();
         assert!(!browser::forget());
         std::fs::remove_dir(held).unwrap();
+    }
+
+    /// A list of files that aren't there, so nothing is fetched. The second one came in on the beat, and nobody was told yet.
+    fn arriving() -> (Main, Receiver<Msg>, impl Fn(&str) -> Track) {
+        let t = |id: &str| Track { service: Service::Local, id: format!("Z:/no/{id}.mp3").into(), title: format!("Song {id}").into(), artist: "a".into(), secs: 200, cover: None };
+        let (mut m, rx) = desk();
+        m.app.library.saved = vec![t("a"), t("b"), t("c"), t("d")];
+        m.app.open_list(0);
+        let list = m.app.list.clone();
+        let p = m.app.queue.pick_in_list(&list, 0).unwrap();
+        m.app.queue.commit(p);
+        m.app.key(Key::Char(' '));
+        m.app.hear(Event::Started(t("a")));
+        m.app.at = 191.0;
+        m.app.hear(Event::Mixing(t("b"), Some(191.0)));
+        m.app.cmds.clear();
+        m.engine.just_in(t("a"), t("b"));
+        (m, rx, t)
+    }
+
+    fn click(m: &mut Main, is: impl Fn(Act, &App) -> bool) -> Msg {
+        m.app.resize(120, 30);
+        let s = ui::draw::draw(&m.app, false);
+        let (x, y) = (0..30).flat_map(|y| (0..120).map(move |x| (x, y))).filter(|(x, y)| s.act_at(*x, *y).is_some_and(|h| is(h.0, &m.app))).last().expect("it is on the screen");
+        m.hits = Some(s);
+        Msg::Input(Input::Mouse(event::MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: x as u16, row: y as u16, modifiers: KeyModifiers::NONE }))
+    }
+
+    #[test]
+    fn a_click_means_the_song_before_and_a_key_the_one_that_came_in() {
+        // A jump near the end of the song before does nothing to the new one.
+        let (mut m, _rx, t) = arriving();
+        assert!(m.engine.place().is_none() && m.engine.heard_place().is_none());
+        m.together();
+        let mut batch = vec![click(&mut m, |a, _| a == Act::Seek), Msg::Input(Input::Key(event::KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)))];
+        m.arrive(&mut batch);
+        assert!(batch.len() == 1 && m.app.now() == Some(&t("b")) && m.app.at == 0.0 && !m.app.paused);
+        assert!(m.engine.place().is_some_and(|p| p < 0.01), "{:?}", m.engine.place());
+        m.answers(batch);
+        assert!(m.app.paused, "the key pauses the new one");
+        // Nothing came in: everything stays for later.
+        let mut batch = vec![click(&mut m, |a, _| a == Act::Seek)];
+        m.arrive(&mut batch);
+        assert_eq!(batch.len(), 1);
+    }
+
+    #[test]
+    fn a_song_that_came_in_on_the_beat_is_saved_as_the_playing_one() {
+        let (mut m, _rx, t) = arriving();
+        m.written = Some(m.app.session());
+        assert!(m.written.as_ref().unwrap().same(&m.app.session()));
+        m.arrive(&mut Vec::new());
+        let s = m.app.session();
+        assert!(!m.written.as_ref().unwrap().same(&s) && s.now == Some(t("b")) && s.at == 0.0);
+        m.save_session(false);
+        assert!(m.written.as_ref().unwrap().same(&s), "it is written");
+        m.writer.take().map(|w| w.join());
     }
 
     /// A song got ready in the moment in which a key was pressed. The key means what plays now.
