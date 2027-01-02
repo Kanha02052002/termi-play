@@ -1,14 +1,17 @@
 # TermiPlay
 
-Spotify and YouTube in one small terminal player for Windows. About 11 MB of memory while a YouTube song plays, and up to 75 MB for a few seconds while it is looked up.
+Spotify and YouTube in one small terminal player for Windows. It needs less than 80 MB of memory in normal use.
 
-- Search songs and artists, or paste a link.
-- A Home page with your playlists, what you played lately, and new songs, charts and moods.
-- Lyrics that follow the song.
+![TermiPlay's window: the queue on the left, the Home page in the middle, a visualizer and lyrics on the right, and the player along the bottom.](website/window.png)
+
+- Search songs and artists, or paste a link from Spotify, YouTube or Apple Music.
+- YouTube Music, and all the rest of YouTube as sound.
 - Your own music files, and YouTube songs saved to this PC.
-- Queue, saved songs, equalizer and visualizers, with the keyboard or the mouse.
-- Surround sound.
-- Your own playlists, mixing songs from both services, with import and export.
+- Playlists that mix songs from everywhere, also brought over from Spotify without Premium.
+- Lyrics that follow the song, karaoke, and a practice mode.
+- Equalizer, surround sound, and visualizers that move with the drums and the voice.
+- The same song at the same time with people near you.
+- The keyboard or the mouse for everything.
 
 ## Install
 
@@ -48,11 +51,13 @@ This removes the program, the Start menu shortcut and the Windows Terminal entry
 
 ## Accounts
 
+Press `i` to sign in, or to see what each service can do.
+
 **YouTube** needs no account. Signing in (free or Premium) adds your own playlists and liked music. It opens a window of your default browser: sign in there, then close the window. That works with Chrome, Edge, Brave and Vivaldi. With Firefox your existing login is used; with another browser, use a cookies file.
 
-**Spotify** only lets Premium accounts play in other programs. You sign in through the browser, and the login is kept in Windows Credential Manager. Without Premium, Spotify songs play from YouTube instead: paste a song link, or import a playlist (for example a file from Exportify).
+**Spotify** only lets Premium accounts play in other programs. You sign in through the browser, and the login is kept in Windows Credential Manager. Without Premium, Spotify songs play from YouTube instead, and you can still [bring your playlists](#bring-your-playlists).
 
-Press `i` to sign in to either.
+**Apple Music** needs no account here. Its sound only plays in Apple's own players, so TermiPlay takes the lists and plays the songs from YouTube, or from Spotify with Premium.
 
 ## The screen
 
@@ -65,6 +70,34 @@ Press `i` to sign in to either.
 **More room:** `{` folds the left side away and `}` the right side; the arrows at both ends of the top line do the same.
 
 **Drag and drop:** drag a song onto the queue to add it, within the queue to move it, or onto one of your own playlists. Drop music files, folders or playlist files from Explorer on the window to open them.
+
+## Bring your playlists
+
+**From Spotify, without Premium:**
+
+- **One playlist:** open it in the Spotify app, click a song, press `ctrl+A` and `ctrl+C`, then `ctrl+V` in TermiPlay. This way Spotify only tells the titles, so now and then a song by somebody else with the same title may play.
+- **All of them:** save them with exportify.app and drop the zip on the window. Or ask Spotify for your "Account data" (under Account, Privacy) and drop that zip. Both are more exact.
+
+Bring the same playlists in again later, and only the new songs are added. `u` takes them out again.
+
+**From Apple Music:** paste a public link to a song, an album or a playlist, one at a time. For your whole library, drop in the file that iTunes or the Music app on a Mac makes (File, Library, Export Library). Private playlists can't be opened by link.
+
+<details>
+<summary>Going back to an older TermiPlay after using Apple Music</summary>
+
+An older TermiPlay can't read playlists or saved songs with Apple Music songs in them. It puts the file aside as `playlists.damaged` or `library.damaged` and starts with empty ones. In `%APPDATA%\termi-play` there are copies from before the first Apple Music song. Close TermiPlay, and put `playlists.before-apple.json` in the place of `playlists.json`, and `library.before-apple.json` in the place of `library.json`. What you added since then isn't in them.
+
+These copies, and a list of what Apple was asked, stay in that folder. So titles from a playlist you deleted can still be in them.
+
+</details>
+
+## All of YouTube
+
+The YouTube page has a switch at the top: Music, or All of YouTube. On the second, press `/` to search videos, channels and playlists. You hear the sound; TermiPlay shows no picture.
+
+Without an account you can follow channels, and that list stays on this PC. You also get topics from what you played. Signed in, you see your home page, subscriptions, Watch later and history.
+
+Videos go into the queue, into playlists and onto this PC like songs. Shorts are hidden until you show them. Live streams can't be played.
 
 ## Save songs to this PC
 
@@ -81,12 +114,64 @@ Add a folder under This PC, or drop it on the window. MP3, FLAC, M4A, AAC, OGG a
 These are under Settings:
 
 - **Fade on a switch:** when you choose another song in the middle of one, the old song fades out over 2 seconds. Up to 12, or off.
-- **Smooth change:** one song fades into the next, over up to 12 seconds. Off at first. Songs that Spotify itself plays change without it.
+- **Smooth change:** one song fades into the next, over up to 12 seconds. Off at first. Two songs that Spotify itself plays, one after the other, change without it.
 - **Never stop:** similar songs from YouTube follow when the queue ends.
 - **Skip talking:** leaves out intros and talking in music videos, as marked by the users of SponsorBlock.
 - **Lyrics:** come from lrclib.net.
 
 For lyrics, TermiPlay sends the song's title, artist and length to lrclib.net. For skipping, it sends four characters made from the video's number, which don't tell which video it is. Both can be turned off.
+
+**See the loud parts:** the line above the player is thicker where the song is loud, so you can find the chorus and click it. Songs on this PC show it soon after they start. Others fill it in as they play, and TermiPlay remembers it.
+
+<!-- check: mixing -->
+**On the beat:** this switch is under Smooth change. When a song ends, the next one then starts on its beat, and for a moment both run at the same speed. It only works when TermiPlay is certain of the beat in both songs and their speeds are close. Most songs don't give that certainty, so most of the time you get the ordinary fade. When you choose another song yourself, it is always the ordinary fade.
+
+## Describe what you want to hear
+
+Press `W` and type what you feel like: "calm, no singing, 2 hours" or "over 120 bpm for an hour, not sad". TermiPlay makes a queue from your own songs: saved songs, playlists made here, music on this PC, and what you played before.
+
+It understands mood, tempo, singing, length, artists and "not". It doesn't know kinds of music such as rock or jazz. It tells you which words it didn't understand. Whether somebody sings is often a guess, and sometimes wrong.
+
+<details>
+<summary>How it gets to know your songs</summary>
+
+It learns from every song you play. Once you have opened this page, it also listens to the music on this PC in the background, without a sound. It does that only while the PC is plugged in, and only for files on built-in drives. The page shows how far it is. **Listen ahead** in Settings turns it off. Nothing of it leaves your PC.
+
+</details>
+
+## Karaoke and practice
+
+**Karaoke:** press `y`, and the singer gets quieter. If the song has lyrics, they open in the middle. Press `y` again to bring the singer back. **Singer down** in Settings sets how much of the voice goes.
+
+**Repeat a part:** press `X` where it starts and again where it ends. It repeats until you press `X` once more. Parts up to 45 seconds repeat without a gap.
+
+**Speed and pitch:** press `Y`. The speed goes from 50 to 150% and the pitch stays the same; the pitch goes up or down by up to 6 half steps and the speed stays the same. Both stay for the next songs, until you set them back or close TermiPlay.
+
+## Focus timer
+
+Press `N` for work and breaks in turns: 25 and 5 minutes, 50 and 10, or your own lengths. In a break the music fades down and waits, or one of your own playlists plays. Afterwards your music goes on with the same song at the same place.
+
+If you choose other music in a break, it plays on, and `N` has a row that takes you back to your work queue. If the sleep timer stops the music, the focus timer ends too.
+
+## Listen together
+
+Press `C` to hear the same songs at the same time as people near you. One person opens a room and tells the others its code. Up to seven others press `C` and type it. Everybody follows the room's song, place and pauses, and can add songs with `a`. Your own queue waits, and comes back when you leave.
+
+It works on the same network, or by Bluetooth between PCs that are paired in Windows. It doesn't work over the internet.
+
+Everybody plays from their own accounts. A song that somebody can't play is looked for on YouTube. If it isn't there, that person waits for the next one.
+
+<details>
+<summary>What the others see, and who can come in</summary>
+
+- The others see the name you chose, this song, its place and the next 20 songs. For a file without a title, they see its file name. Sound is never sent.
+- Only PCs on the same network can reach the room, only the code lets them in, and what is sent is encrypted. Everybody with the code can add songs or pass the code on. A new room has a new code.
+- On a public, company or VPN network TermiPlay asks first, because strangers may be on it, and with a VPN they can be anywhere. If Windows calls your home network public, set it to private.
+- Windows may ask about its firewall. Allow the kind of network you are on.
+- If your sound is a little early or late, as with some wireless speakers, move it on the same page.
+- In a room the speed, the pitch and repeating a part are off.
+
+</details>
 
 ## From any other terminal
 
@@ -103,7 +188,7 @@ termi-play volume +10
 
 ## Paste links
 
-Press `ctrl+V`, or the right mouse button, to paste a YouTube or Spotify link to a song or a playlist. Spotify album links work too.
+Press `ctrl+V`, or the right mouse button, to paste a YouTube, Spotify or Apple Music link to a song or a playlist. Album links from Spotify and Apple Music work too.
 
 ## Surround sound
 
@@ -140,6 +225,8 @@ Your playlists stand on the left, under the queue: those on this PC, and those o
 
 Press `o` on a song to put it into a playlist, or drag it there. Press `O` in a list to copy it into a playlist of your own, put all its songs into another one, rename, export, carry over or delete it. Your own copy can be changed as you like; the playlist in your account stays as it is.
 
+- **Best version:** press `B` on a song to see other copies of the same recording, the best one first. Each says why. Play one, or put it in the place of yours in a playlist or in Saved songs. With Spotify Premium, Spotify's copies are there too.
+- **Repair:** songs vanish from YouTube. Open one of your own playlists, press `O` and choose **Find songs that no longer play**. TermiPlay looks for the same recording elsewhere and shows what it would replace. Nothing changes until you say yes, and `u` brings everything back. Long lists take a while; if you stop, or YouTube refuses, you can go on later.
 - **Carry over:** make a copy of a playlist with every song from the other service.
 - **Save to your account:** the services only allow this through your own free key. Press `i` and choose the service for the steps. The Spotify key needs Premium.
 - **Export** to `Music\TermiPlay` as JSON (TermiPlay's own format, which keeps everything), M3U8 or CSV.
@@ -149,20 +236,58 @@ Press `o` on a song to put it into a playlist, or drag it there. Press `O` in a 
 
 The volume goes up to 200%. 100% is the sound as recorded. Above that, a limiter keeps loud parts from breaking up. Turn the limiter off in the equalizer (`E`) for the loudest sound, as in VLC; loud parts then distort.
 
+## Hearing profile
+
+Most people hear some pitches less well than others, and not the same with both ears. Press `E` and choose **Hearing profile**. For about a minute you hear quiet tones, first left, then right. Press `space` each time you begin to hear one; any other key stops the test. TermiPlay then lifts the pitches you hear less well, a little, and for each ear by itself. You can switch it off and on to compare, or delete it.
+
+Use headphones, and turn the volume of Windows or your headphones low first. Your music waits after the test: set the volume back before you start it.
+
+## Colours and light
+
+`t` opens 40 themes: 9 of our own, and 31 with the colours of [Omarchy](https://github.com/omacom/omarchy). The theme **Cover** takes its colours from the cover of the song that plays.
+
+**Ambient light** in Settings (off, soft or full) puts a glow in the cover's colours around the edges of the window. It moves with the music. It works with every theme except Terminal. Set **Effects** to "calm" for slower light, or to "off" for none.
+
+`v` opens 24 visualizers. Some show the notes, others the kick drum, the snare, the hi-hats and the voice.
+
 ## More keys
 
 | Key | What it does |
 | --- | --- |
 | `/` or `ctrl+E` | Search |
-| `E` | Equalizer |
+| `E` `S` | Equalizer and hearing profile, surround sound |
 | `v` `z` | Visualizers, full screen |
+| `W` | Describe what you want to hear |
+| `y` | Karaoke |
+| `X` `Y` | Repeat a part, speed and pitch |
+| `N` | Focus timer |
+| `C` | Listen together |
+| `B` | The best version of a song |
 | `T` | Stop after this song, or a sleep timer |
 | `M` | A mix from a YouTube song |
 | `d` | Save the song to this PC |
 | `L` | Lyrics in the middle |
-| `t` | Themes: 9 of our own, and 31 with the colours of [Omarchy](https://github.com/omacom/omarchy) |
+| `t` | Themes |
 
 The play, pause and skip keys on your keyboard work too, also when TermiPlay is in the background.
+
+## Limits
+
+**Needs Spotify Premium:** sound from Spotify itself, signing in to Spotify, and saving playlists to your Spotify account.
+
+**Nobody has tried yet:**
+
+- Listening together with two real PCs in a room, and the Bluetooth link.
+- The signed-in pages of All of YouTube with a real account.
+- Signing in to Apple Music. It is prepared, but hidden.
+
+**Good to know:**
+
+- Karaoke leaves a part of the voice. It only works for songs recorded with the voice in the middle, and other instruments in the middle get quieter too. Mono songs stay as they are.
+- The hearing test isn't a medical test. It can't say how good your hearing is.
+- Words in languages other than English are mostly not understood in descriptions.
+- Memory can go over 80 MB for a short time when you bring in a very large Apple library file while a YouTube song is being looked up.
+- Don't run an old and a new TermiPlay at the same time. Playlists can get lost.
 
 ## Build
 
