@@ -49,7 +49,7 @@ def packed(frames):
 
 
 # Drawn by the program, but not on the page now.
-UNUSED = {15, 16}
+UNUSED = {5, 15, 16}
 groups = [{"themes": g["themes"], "colors": g["colors"], "screens": [None if i in UNUSED else packed(s) for i, s in enumerate(g["screens"])]} for g in d["groups"]]
 out = {"w": W, "h": H, "dots": d["dots"], "signs": {k: png(v) for k, v in d["signs"].items()}, "groups": groups}
 more = [g["screens"][1:] for g in groups]

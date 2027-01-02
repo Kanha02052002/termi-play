@@ -42,10 +42,10 @@ $('.other').hidden = !system || /win/i.test(system) || matchMedia('(pointer: coa
 
 const touch = matchMedia('(pointer: coarse)').matches;
 all('.copy').forEach(b => b.onclick = async () => {
-  const done = $('.done'), row = b.closest('.line'), command = $('code', row);
-  try { await navigator.clipboard.writeText(command.textContent); b.textContent = done.textContent = 'Copied'; row.classList.add('hit'); document.dispatchEvent(new Event('copied')); }
-  catch { getSelection().selectAllChildren(command); b.textContent = touch ? 'Hold to copy' : 'Press Ctrl+C'; done.textContent = touch ? 'Selected. Press and hold it to copy.' : 'Selected. Press Ctrl+C to copy.'; }
-  setTimeout(() => { b.textContent = 'Copy'; done.textContent = ''; row.classList.remove('hit'); }, 2500);
+  const row = b.closest('.line'), command = $('code', row), next = $('.steps p', row.parentElement);
+  try { await navigator.clipboard.writeText(command.textContent); b.textContent = 'Copied'; next.textContent = 'Copied. Now do this:'; row.classList.add('hit'); document.dispatchEvent(new Event('copied')); }
+  catch { getSelection().selectAllChildren(command); b.textContent = touch ? 'Hold to copy' : 'Press Ctrl+C'; next.textContent = touch ? 'Hold the line, copy, then:' : 'Press Ctrl+C, then:'; }
+  setTimeout(() => { b.textContent = 'Copy'; row.classList.remove('hit'); }, 2500);
 });
 if (matchMedia('(pointer: coarse) and (max-width: 860px)').matches) {
   const address = location.href.split('#')[0];
