@@ -80,7 +80,7 @@ Press `i` to sign in, or to see what each service can do.
 
 Bring the same playlists in again later, and only the new songs are added. `u` takes them out again.
 
-**From Apple Music:** paste a public link to a song, an album or a playlist, one at a time. For your whole library, drop in the file that iTunes or the Music app on a Mac makes (File, Library, Export Library). Private playlists can't be opened by link.
+**From Apple Music:** paste a public link to a song, an album or a playlist, one at a time. For your whole library, drop in the file that iTunes or the Music app on a Mac makes (File, Library, Export Library). Private playlists can't be opened by link. To find missing lengths and artists, TermiPlay asks Apple for the songs by their number, and for a few by title and artist.
 
 <details>
 <summary>Going back to an older TermiPlay after using Apple Music</summary>
