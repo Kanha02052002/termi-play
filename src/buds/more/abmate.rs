@@ -36,6 +36,8 @@ const BOAT: &[&str] = &[
 struct Abmate {
     model: String,
     rows: &'static [Row],
+    /// Headphones and neckbands: only the first value counts.
+    one: bool,
     /// Whether it is known that they speak this.
     sure: bool,
     pieces: Pieces,
@@ -68,7 +70,11 @@ impl Abmate {
                 _ if *tag == BATTERY => {
                     // One alone doesn't say which it is.
                     let part = |n: usize| if value.len() < 2 { None } else { value.get(n).and_then(|c| charge(*c)) };
-                    (state.left, state.right, state.case) = (part(0), part(1), part(2));
+                    if self.one {
+                        state.whole = value.first().and_then(|c| charge(*c));
+                    } else {
+                        (state.left, state.right, state.case) = (part(0), part(1), part(2));
+                    }
                     state.model = Some(self.model.clone());
                 }
                 [one] => {
@@ -143,7 +149,7 @@ impl Talk for Abmate {
 }
 
 pub fn find(name: &str, _services: &[u128]) -> Option<Box<dyn Talk>> {
-    let new = |model: String, rows, sure| Some(Box::new(Abmate { model, rows, sure, pieces: Pieces::default(), count: 0, parts: Default::default() }) as Box<dyn Talk>);
+    let new = |model: String, rows, sure| Some(Box::new(Abmate { one: model.contains("Rockerz"), model, rows, sure, pieces: Pieces::default(), count: 0, parts: Default::default() }) as Box<dyn Talk>);
     if let Some(model) = known(name, "boAt", BOAT) {
         return new(format!("boAt {model}"), BOAT_ROWS, true);
     }
@@ -153,7 +159,8 @@ pub fn find(name: &str, _services: &[u128]) -> Option<Box<dyn Talk>> {
     let mut words = low.split_whitespace();
     let brand = matches!(words.next(), Some("goboult" | "boult"));
     let earphones = words.any(|w| matches!(w, "buds" | "audio" | "anc" | "z20" | "z40" | "z60"));
-    if brand && earphones { new(name.trim().to_string(), GOBOULT_ROWS, false) } else { None }
+    let speaker = ["soundbar", "bassbox"].iter().any(|s| low.replace([' ', '-'], "").contains(s));
+    if brand && earphones && !speaker { new(name.trim().to_string(), GOBOULT_ROWS, false) } else { None }
 }
 
 #[cfg(test)]

@@ -1,8 +1,10 @@
 //! Airoha's language (RACE): 05, kind, length, number, value; lengths and numbers with the low byte first. 5A asks, 5B
 //! answers, 5D tells. Only one earphone has the connection; what the other one is to hear is passed on by the first.
 //! The numbers that matter are each brand's own, so a model has to be known by name.
-use super::super::{State, Talk, What};
-use super::{Cut, LONGEST, ON_OFF, Pieces, hide, known, once, percent, said, show, wanted};
+use super::super::{Charge, State, Talk, What};
+use super::{Cut, LONGEST, ON_OFF, Pieces, Seldom, hide, known, once, percent, said, show, unsure, wanted};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 pub const RACE: u128 = 0x00000000_0000_0000_0099_aabbccddeeff;
 
@@ -81,6 +83,7 @@ struct Boat {
     waiting: Option<Vec<u8>>,
     /// It was asked for that number. What they say without that is not answered.
     asked: bool,
+    touched: Seldom,
 }
 
 impl Boat {
@@ -140,6 +143,11 @@ impl Talk for Boat {
         for f in self.pieces.add(bytes, cut) {
             match parts(&f) {
                 Some((TELLS, BATTERY, value)) => self.battery(0, value, state),
+                // Refused. Only the earphone with the connection is asked directly.
+                Some((ANSWER, BATTERY, &[1..=255, ..])) => {
+                    self.percents[0] = None;
+                    self.told(state);
+                }
                 Some((TELLS, PASS_ON, [5, _, inner @ ..])) => {
                     if let Some((TELLS, BATTERY, value)) = parts(inner) {
                         self.battery(1, value, state);
@@ -161,6 +169,13 @@ impl Talk for Boat {
                 }
                 Some((ANSWER, MODULE, &[5, 0, 0, filter, ..])) if self.has != Has::Nothing => self.filter(filter, state),
                 Some((ANSWER, MODULE, &[6, 0, 0, on, ..])) if self.has != Has::Nothing => said(state, What::LowDelay, ON_OFF, 2, on),
+                Some((ANSWER, MODULE, &[5, _, 1..=255, ..])) => {
+                    unsure(state, What::Noise);
+                    hide(state, What::Strength);
+                }
+                Some((ANSWER, MODULE, &[6, _, 1..=255, ..])) => unsure(state, What::LowDelay),
+                // Something was changed with a finger. What it is now has to be asked for.
+                Some((0x5c | TELLS, MODULE, _)) if self.has != Has::Nothing && self.touched.now() => once(&mut out, frame(MODULE, &[5, 0])),
                 Some((ANSWER, SWITCHED, &[which @ (0 | 1), on])) if matches!(self.has, Has::Tried | Has::Switches) => {
                     let what = if which == 0 { What::InEar } else { What::TwoDevices };
                     // 2 means that they don't have it.
@@ -232,16 +247,25 @@ struct Technics {
     sure: bool,
     /// Whether the earphone with the connection is the right one.
     right: Option<bool>,
-    /// Mode, strength of the noise cancelling, and how much of the surroundings. They are only written together.
-    sounds: Option<[u8; 3]>,
+    /// Mode, strength of the noise cancelling, and how much of the surroundings are only written together. So an order waits
+    /// until they said how things are now; otherwise it could turn on again what was turned off by touch.
+    wishes: [Option<u8>; 3],
+    wished: Option<Instant>,
+    /// Whose battery was asked for, in this order: a refusal doesn't say which it means.
+    roles: VecDeque<u8>,
+    touched: Seldom,
 }
+
+/// As long as their own app waits for an answer.
+const PATIENCE: Duration = Duration::from_secs(6);
 
 impl Technics {
     fn headphones(&self) -> bool {
         matches!(self.model, "EAH-A800" | "EAH-A1000")
     }
 
-    fn questions(&self) -> Vec<Vec<u8>> {
+    fn questions(&mut self) -> Vec<Vec<u8>> {
+        self.roles = if self.headphones() { [0].into() } else { [0, 1].into() };
         let mut out = match self.headphones() {
             true => vec![frame(BATTERY, &[0])],
             false => vec![frame(SIDE, &[]), frame(BATTERY, &[0]), frame(BATTERY, &[1]), frame(CASE, &[])],
@@ -254,12 +278,39 @@ impl Technics {
         out
     }
 
-    fn hear(&mut self, kind: u8, number: u16, value: &[u8], state: &mut State) {
+    fn battery(&self, role: u8, left: Option<Charge>, state: &mut State) {
+        match self.right {
+            _ if self.headphones() => {
+                if role == 0 {
+                    state.whole = left;
+                }
+            }
+            Some(right) if right == (role == 0) => state.right = left,
+            Some(_) => state.left = left,
+            None => {}
+        }
+    }
+
+    /// Carries out what was wished, now that it is known how things are.
+    fn carry_out(&mut self, mut sounds: [u8; 3]) -> Vec<Vec<u8>> {
+        let wishes = std::mem::take(&mut self.wishes);
+        let in_time = self.wished.take().is_some_and(|at| at.elapsed() < PATIENCE);
+        for (now, wish) in sounds.iter_mut().zip(wishes) {
+            *now = wish.unwrap_or(*now);
+        }
+        if !in_time || wishes == [None; 3] || sounds[0] > 2 || sounds[1..].iter().any(|level| *level > 100) {
+            return Vec::new();
+        }
+        // Their own app never writes 0, but 1.
+        vec![frame(SET_SOUNDS, &[sounds[0], sounds[1].max(1), sounds[2].max(1)]), frame(SOUNDS, &[])]
+    }
+
+    fn hear(&mut self, kind: u8, number: u16, value: &[u8], state: &mut State) -> Vec<Vec<u8>> {
         match (kind, number, value) {
-            (ANSWER, SIDE, &[0, side]) => {
-                let right = match side {
-                    0 => Some(false),
-                    1 => Some(true),
+            (ANSWER, SIDE, &[well, ref side @ ..]) => {
+                let right = match *side {
+                    [0] if well == 0 => Some(false),
+                    [1] if well == 0 => Some(true),
                     _ => None,
                 };
                 if right != self.right {
@@ -268,35 +319,38 @@ impl Technics {
                 self.right = right;
             }
             (TELLS, BATTERY, &[well, role @ (0 | 1), left]) => {
-                let left = if well == 0 { percent(left, false) } else { None };
-                match self.right {
-                    _ if self.headphones() => {
-                        if role == 0 {
-                            state.whole = left;
-                        }
-                    }
-                    Some(right) if right == (role == 0) => state.right = left,
-                    Some(_) => state.left = left,
-                    None => {}
-                }
+                self.battery(role, if well == 0 { percent(left, false) } else { None }, state);
             }
+            (ANSWER, BATTERY, &[well, ..]) => match self.roles.pop_front() {
+                Some(role) if well != 0 => self.battery(role, None, state),
+                _ => {}
+            },
             (ANSWER, CASE, &[well, ref left @ ..]) if !self.headphones() => state.case = if well == 0 { left.first().and_then(|p| percent(*p, false)) } else { None },
             (ANSWER, DELAY, &[0, mode]) => said(state, What::LowDelay, DELAYS, 3, mode),
+            (ANSWER, DELAY, &[1..=255, ..]) => unsure(state, What::LowDelay),
+            // Changed by touch. How the rest of this message is laid out nobody has written down.
+            (TELLS, SOUNDS, _) if self.model != "EAH-AZ40" && self.touched.now() => return vec![frame(SOUNDS, &[])],
+            (ANSWER, SOUNDS, &[1..=255, ..]) => {
+                self.wishes = [None; 3];
+                for what in [What::Noise, What::Strength, What::Ambient] {
+                    unsure(state, what);
+                }
+            }
             (ANSWER, SOUNDS, &[0, mode, strength, ambient, ..]) if self.model != "EAH-AZ40" => {
-                // Their own app never writes 0, but 1.
-                self.sounds = (strength <= 100 && ambient <= 100).then_some([mode, strength.max(1), ambient.max(1)]);
                 said(state, What::Noise, MODES, 3, mode);
                 // The levels are written together with the mode, so they can't be changed while that is unknown.
-                if mode > 2 || self.sounds.is_none() {
+                if mode > 2 || strength > 100 || ambient > 100 {
                     hide(state, What::Strength);
                     hide(state, What::Ambient);
                 } else if self.model != "EAH-AZ40M2" {
                     said(state, What::Strength, LEVELS, 4, strength);
                     said(state, What::Ambient, LEVELS, 4, ambient);
                 }
+                return self.carry_out([mode, strength, ambient]);
             }
             _ => {}
         }
+        Vec::new()
     }
 }
 
@@ -314,7 +368,9 @@ impl Talk for Technics {
         for f in self.pieces.add(bytes, cut) {
             let Some((kind, number, value)) = parts(&f) else { continue };
             if self.sure {
-                self.hear(kind, number, value, state);
+                for message in self.hear(kind, number, value, state) {
+                    once(&mut out, message);
+                }
             } else if let (ANSWER, MODEL, [0, 0x10 | 0x13 | 0x14 | 0x41 | 0x42 | 0x50..=0x53 | 0x60..=0x63 | 0x70..=0x73 | 0x80..=0x83 | 0x90..=0x93 | 0xa0..=0xa3 | 0xc0..=0xc2, 0, ..]) = (kind, number, value) {
                 self.sure = true;
                 state.model = Some(format!("Technics {}", self.model));
@@ -335,13 +391,17 @@ impl Talk for Technics {
         if what == What::LowDelay {
             return vec![frame(SET_DELAY, &[value]), frame(DELAY, &[])];
         }
-        let Some(mut sounds) = self.sounds else { return Vec::new() };
-        sounds[match what {
+        // What was wished too long ago is forgotten.
+        if self.wished.is_none_or(|at| at.elapsed() >= PATIENCE) {
+            self.wishes = [None; 3];
+        }
+        self.wishes[match what {
             What::Noise => 0,
             What::Strength => 1,
             _ => 2,
-        }] = value;
-        vec![frame(SET_SOUNDS, &sounds), frame(SOUNDS, &[])]
+        }] = Some(value);
+        self.wished = Some(Instant::now());
+        vec![frame(SOUNDS, &[])]
     }
 
     fn ask(&mut self) -> Vec<Vec<u8>> {
@@ -352,7 +412,7 @@ impl Talk for Technics {
 pub fn find(name: &str, _services: &[u128]) -> Option<Box<dyn Talk>> {
     if let Some(model) = known(name, "boAt", &BOAT.iter().map(|m| m.0).collect::<Vec<_>>()) {
         let has = BOAT.iter().find(|m| m.0 == model)?.1;
-        return Some(Box::new(Boat { model, has, pieces: Pieces::default(), percents: [None; 2], waiting: None, asked: false }));
+        return Some(Box::new(Boat { model, has, pieces: Pieces::default(), percents: [None; 2], waiting: None, asked: false, touched: Seldom::default() }));
     }
     let model = TECHNICS.iter().find(|m| known(name, "Technics", TECHNICS) == Some(**m))?;
     Some(Box::new(Technics { model, ..Default::default() }))

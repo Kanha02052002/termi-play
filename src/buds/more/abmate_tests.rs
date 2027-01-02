@@ -141,3 +141,21 @@ fn what_is_left_out_or_unknown_is_cleared() {
     assert_eq!((s.left, s.right, s.case), (None, None, None));
     assert!(find("GOBOULT Z400", &[]).is_none() && find("boAtAirdopes 441", &[]).is_none());
 }
+
+#[test]
+fn headphones_have_one_battery() {
+    for name in ["boAt Rockerz 255 Max", "boAt Rockerz 351 ANC", "boAt Rockerz Plus 450 ANC"] {
+        let mut s = State::default();
+        talk(name).read(&told(2, "01 03 5A 5A 00"), &mut s);
+        assert_eq!((s.whole, s.left, s.right, s.case), (full(90), None, None, None), "{name}");
+        talk(name).read(&told(2, "01 01 50"), &mut s);
+        assert_eq!(s.whole, full(80));
+    }
+}
+
+#[test]
+fn goboults_speakers_are_left_alone() {
+    for other in ["GOBOULT Soundbar Audio", "Boult Audio BassBox X500", "Boult Audio Sound Bar", "Boult Audio Bass Box"] {
+        assert!(find(other, &[]).is_none(), "{other}");
+    }
+}

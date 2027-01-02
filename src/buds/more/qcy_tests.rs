@@ -20,7 +20,7 @@ const N65_BATTERY: &str = "FE DC BA 00 FF 00 07 00 02 2F 03 64 64 19 EF";
 const N65_NOISE: &str = "FE DC BA 00 FF 00 07 00 03 17 03 01 03 01 EF";
 
 fn allowed_item(f: &[u8]) -> bool {
-    matches!(f, [0xfe, 1, 6 | 9 | 0x17 | 0x2c | 0x2f] | [6 | 9, 1, 1 | 2] | [0x17, 3, 2, 0, 0] | [0x17, 3, 1, 4 | 5, 0] | [0x17, 3, 1, 1..=3, 2] | [0x17, 3, 3, 1, 4] | [0x2c, 3 | 4, 1 | 2, ..])
+    matches!(f, [0xfe, 1, 6 | 9 | 0x17 | 0x2c | 0x2f] | [6 | 9, 1, 1 | 2] | [0x17, 3, 2, 0, 0] | [0x17, 3, 1 | 3, 0..=5, 0..=6] | [0x2c, 3 | 4, 1 | 2, ..])
 }
 
 fn allowed(f: &[u8]) -> bool {
@@ -139,12 +139,26 @@ fn what_is_left_out_or_unknown_is_cleared() {
 #[test]
 fn nobody_makes_them_ask_endlessly() {
     let mut t = talk("QCY MeloBuds N65");
+    // They say that something changed, but not what.
     let sent = t.read(&hex(&"FE DC BA 80 C4 00 02 33 01 EF".repeat(50)), &mut State::default());
-    assert!(sent.is_empty());
+    assert_eq!(sent, [hex("FE DC BA C0 C1 00 05 01 00 00 01 21 EF")]);
     let sent = t.read(&hex("FE DC BA C0 C4 00 02 33 01 EF"), &mut State::default());
     assert_eq!(sent, [hex("FE DC BA 00 C4 00 02 00 33 EF")]);
     let (mut t, mut s) = (talk("QCY T13 ANC2"), State::default());
     t.read(&hex(T13), &mut s);
     t.read(&hex("FE DC BA 00 C1 00 08 00 01 02 05 09 02 08 09 EF"), &mut s);
     assert_eq!((now(&s, What::LowDelay), now(&s, What::InEar)), (None, None));
+}
+
+#[test]
+fn each_noise_mode_keeps_its_level() {
+    let mut t = talk("QCY MeloBuds N70");
+    let (mut s, _) = play(&mut *t, &N70);
+    t.read(&hex("ff051703030106 ff051703020000"), &mut s);
+    assert_eq!(choose(&mut *t, &s, What::Noise, "Noise cancelling")[0], hex("ff051703010302"));
+    assert_eq!(choose(&mut *t, &s, What::Noise, "Transparency")[0], hex("ff051703030106"));
+    // What is no level is not sent back.
+    t.read(&hex("ff0517030301C8 ff051703017702"), &mut s);
+    assert_eq!(choose(&mut *t, &s, What::Noise, "Transparency")[0], hex("ff051703030106"));
+    assert_eq!(choose(&mut *t, &s, What::Noise, "Noise cancelling")[0], hex("ff051703010302"));
 }

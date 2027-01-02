@@ -1,6 +1,7 @@
 //! Smaller brands. Many of them use the language of the chip's maker, so the files here are by language, with a table for
 //! each brand: `gaia` (Qualcomm), `race` (Airoha), `abmate` (Bluetrum). What they all need is in this file.
 use super::{Charge, Control, State, Talk, What};
+use std::time::{Duration, Instant};
 
 pub mod abmate;
 pub mod baseus;
@@ -91,6 +92,31 @@ pub fn hide(state: &mut State, what: What) {
     state.controls.retain(|c| c.what != what);
 }
 
+/// The earphones would not say it: what was shown may no longer be so.
+pub fn unsure(state: &mut State, what: What) {
+    if let Some(control) = state.controls.iter_mut().find(|c| c.what == what) {
+        control.now = None;
+    }
+}
+
+/// For a question that the earphones' own messages bring about: at most once a second, or they could make us ask for ever.
+#[derive(Default)]
+pub struct Seldom(Option<Instant>);
+
+impl Seldom {
+    pub fn now(&mut self) -> bool {
+        self.at(Instant::now())
+    }
+
+    fn at(&mut self, now: Instant) -> bool {
+        let yes = self.0.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1));
+        if yes {
+            self.0 = Some(now);
+        }
+        yes
+    }
+}
+
 /// A switch with a fixed table of words and the earphones' numbers. Only the first `sure` are always offered; the others
 /// only while the earphones say that one is on, because not every model has them.
 pub fn said(state: &mut State, what: What, table: &'static [(&'static str, u8)], sure: usize, value: u8) {
@@ -125,3 +151,7 @@ pub fn known<'a>(name: &str, brand: &str, models: &[&'a str]) -> Option<&'a str>
     let name = name.strip_prefix(&format!("{} ", brand.to_lowercase())).unwrap_or(&name).trim_start();
     models.iter().copied().find(|m| m.to_lowercase() == name)
 }
+
+#[cfg(test)]
+#[path = "more/more_tests.rs"]
+mod tests;

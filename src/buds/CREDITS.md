@@ -39,7 +39,8 @@ SOFTWARE.
 ## Baseus
 
 baseus-desktop (MIT, Copyright (c) 2026 baseus_rebuild contributors; github.com/elaxptr/baseus-desktop): numbers, recorded messages, and the four curves
-of the BP1 Ultra, which are taken over as they are. bp1pro-linux (MIT, Copyright (c) 2026 ryann-g; github.com/ryann-g/bp1pro-linux): noise cancelling
+of the BP1 Ultra, which are taken over as they are; the text of the MIT License under "Apple AirPods and Beats" holds for them too, with this copyright
+line. bp1pro-linux (MIT, Copyright (c) 2026 ryann-g; github.com/ryann-g/bp1pro-linux): noise cancelling
 and in-ear detection of the BP1 Pro.
 
 ## boAt
