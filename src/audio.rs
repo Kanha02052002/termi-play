@@ -330,6 +330,12 @@ impl Output {
         let out = (self.shared.played.load(Relaxed) as f64 - inside as f64).max(0.0);
         f64::from_bits(self.shared.from.load(Relaxed)) + out / RATE as f64
     }
+
+    /// Seconds into the song that come out of the speakers now. `position` is ahead of that by what the device has taken.
+    pub fn heard_place(&self) -> f64 {
+        let on_its_way = if self.paused() { 0 } else { self.shared.late.load(Relaxed) };
+        self.position() - on_its_way as f64 / 1e6
+    }
     /// The song before is still heard.
     pub fn fading(&self) -> bool {
         self.shared.ring.lock().unwrap().old.is_some()
@@ -628,6 +634,26 @@ mod tests {
     }
 
     /// The visualizers must see what is heard at this moment, not what the device has taken for later.
+    #[test]
+    fn the_place_that_is_heard_is_behind_the_one_that_is_sent() {
+        let o = Output::new();
+        let mut d = Dsp::new(RATE);
+        let turn = o.start(50.0);
+        o.feed().push(turn, &vec![0.1; RATE as usize * 2]);
+        o.shared.late.store(200_000, Relaxed);
+        (0..10).for_each(|_| fill(&o.shared, &mut d, &mut vec![0.0; RATE as usize / 50]));
+        // The sound effects hold some of it back, karaoke far more than the rest. That counts once.
+        let held = |d: &Dsp| d.delay() as f64 / RATE as f64;
+        assert!((o.heard_place() - (50.1 - 0.2 - held(&d))).abs() < 0.001, "{} {}", o.position(), o.heard_place());
+        let before = d.delay();
+        o.set_karaoke(karaoke::Settings { on: true, strength: 90 });
+        (0..50).for_each(|_| fill(&o.shared, &mut d, &mut vec![0.0; RATE as usize / 50]));
+        assert!(d.delay() > before + 500, "{}", d.delay());
+        assert!((o.heard_place() - (50.6 - 0.2 - held(&d))).abs() < 0.001, "{} {}", o.position(), o.heard_place());
+        o.set_paused(true);
+        assert_eq!(o.heard_place(), o.position(), "nothing is on its way any more");
+    }
+
     #[test]
     fn what_is_shown_is_what_is_heard_now() {
         let o = Output::new();

@@ -70,6 +70,7 @@ impl Pick {
 
 #[derive(Clone)]
 struct Before {
+    uid: u64,
     added: Vec<Entry>,
     context: Option<Context>,
     history: Vec<Played>,
@@ -184,7 +185,7 @@ impl Queue {
 
     /// The picked song has started. Returns how many songs of the list were skipped.
     pub fn commit(&mut self, pick: Pick) -> usize {
-        let before = Before { added: self.added.clone(), context: self.context.clone(), history: self.history.clone(), forward: self.forward.clone(), now: self.now.clone() };
+        let before = Before { uid: self.uid, added: self.added.clone(), context: self.context.clone(), history: self.history.clone(), forward: self.forward.clone(), now: self.now.clone() };
         let (mut skipped, replaces) = (0, self.replaces(&pick));
         let left = self.now.take();
         match pick.how {
@@ -281,6 +282,19 @@ impl Queue {
         self.uid
     }
 
+    /// A song that the user didn't add here: undo leaves it alone and keeps its steps for what the user did.
+    pub fn put(&mut self, track: &Track, first: bool) -> u64 {
+        self.uid += 1;
+        let e = Entry { uid: self.uid, track: track.clone() };
+        if first { self.added.insert(0, e) } else { self.added.push(e) }
+        self.uid
+    }
+
+    /// There is nothing to undo any more.
+    pub fn forget_past(&mut self) {
+        self.undo.clear();
+    }
+
     /// Add these songs at the end, as one step.
     pub fn add_all(&mut self, tracks: &[Track]) {
         let from = self.uid + 1;
@@ -371,7 +385,8 @@ impl Queue {
     }
 
     pub fn restore(&mut self, added: Vec<Entry>, context: Option<Context>, now: Option<Track>) {
-        self.uid = added.iter().map(|e| e.uid).max().unwrap_or(0);
+        // A number that was used before would make an old step of undo take out the wrong song.
+        self.uid = added.iter().map(|e| e.uid).max().unwrap_or(0).max(self.uid);
         self.added = added;
         self.context = context.filter(|c| c.pos < c.order.len() && c.order.iter().all(|&i| (i as usize) < c.list.tracks.len()));
         self.now = now.map(|track| Played { track, context: self.here() });
@@ -412,7 +427,9 @@ impl Queue {
                 Undone::Done(m)
             }
             Some(Undo::Jump(b)) => {
-                let b = *b;
+                let mut b = *b;
+                // What others put in since then stays.
+                b.added.extend(self.added.iter().filter(|e| e.uid > b.uid).cloned());
                 (self.added, self.context, self.history, self.forward, self.now) = (b.added, b.context, b.history, b.forward, b.now);
                 self.playing().cloned().map_or(Undone::Nothing, Undone::Replay)
             }
@@ -522,6 +539,18 @@ mod tests {
         let empty = Queue::new(7);
         let p = empty.pick_in_list(&new, 0).unwrap();
         assert!(!empty.replaces(&p));
+    }
+
+    #[test]
+    fn an_old_step_never_takes_out_a_newer_song() {
+        let mut q = started(5, 2);
+        q.add_all(&[t("x"), t("y")]);
+        // Both are gone, and the queue is set up anew with the song that plays, as after a room.
+        q.added.clear();
+        q.restore(Vec::new(), None, Some(t("r")));
+        q.put(&t("mine"), true);
+        q.undo();
+        assert_eq!(ids(&q), ["mine"]);
     }
 
     #[test]

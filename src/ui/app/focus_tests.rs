@@ -693,6 +693,30 @@ fn what_is_chosen_in_a_break_plays_on() {
 }
 
 #[test]
+fn what_was_described_in_a_break_plays_on_like_any_other_choice() {
+    let mut d = Desk::new();
+    d.calm(3);
+    d.a.focus_job(FocusJob::Turn);
+    d.clock(25 * MIN);
+    d.pass(6.0);
+    assert_eq!(&*d.a.now().unwrap().id, "calm0");
+    d.a.described.list = Arc::new(List { from: crate::queue::DESCRIBED.into(), name: "calm".into(), tracks: songs("said", 4) });
+    d.a.described_job(Wanted::Play);
+    d.pass(0.1);
+    assert_eq!(&*d.a.now().unwrap().id, "said0");
+    // One step back is the break's music again, and then what was chosen once more.
+    d.a.undo();
+    d.pass(0.1);
+    assert_eq!(&*d.a.now().unwrap().id, "calm0");
+    d.a.described_job(Wanted::Play);
+    d.pass(0.1);
+    // Work begins, and it plays on.
+    d.clock(5 * MIN);
+    d.pass(6.0);
+    assert!(&*d.a.now().unwrap().id == "said0" && d.a.sounding());
+}
+
+#[test]
 fn a_song_chosen_in_a_break_is_not_lost() {
     // One song plays when the break ends: it comes next.
     let mut d = Desk::resting(true);

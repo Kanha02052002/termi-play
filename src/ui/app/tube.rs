@@ -6,7 +6,7 @@ use crate::tube::{self, Answer, Entry, MOST, Mark, Video, What};
 const DEEP: usize = 8;
 const TOPICS: usize = 6;
 /// Where a list from the account's own pages says it is from.
-const MINE: &str = "tube mine";
+pub(super) const MINE: &str = "tube mine";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum TubeJob {
@@ -398,6 +398,7 @@ impl App {
                 a.queue.forget_pick(p, MINE);
             }
             a.focus_forget(MINE);
+            a.room_forget(MINE);
         });
         (self.homes[slot(Service::YouTube)], self.homing[slot(Service::YouTube)]) = (None, false);
         self.tube_account();

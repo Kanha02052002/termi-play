@@ -275,7 +275,7 @@ impl App {
         o.extend([Dir, Name, Folders, AtOnce, Exists, PlaySaved, Tags, Cover, Words].map(Row::Set));
         o.extend([Row::Blank, head("LOOK")]);
         o.extend([Density, Effects, Turns, Ambient].map(Row::Set));
-        o.extend([press('t', "Themes"), press('v', "Visualizers"), Row::Blank, head("OTHER"), Row::Set(Listen), press('i', "Accounts and memory"), press('?', "Every key")]);
+        o.extend([press('t', "Themes"), press('v', "Visualizers"), Row::Blank, head("OTHER"), Row::Set(Listen), press('i', "Accounts and memory"), press('C', "Listen together"), press('?', "Every key")]);
         o
     }
 
@@ -499,7 +499,7 @@ impl App {
             self.cmds.push(Cmd::SaveHistory);
             self.show_history();
         }
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.follows() {
             return;
         }
         if self.set.skip {
@@ -542,7 +542,7 @@ impl App {
     /// Ask for similar songs when the queue ends with this one, once for each song.
     pub(super) fn ask_similar(&mut self) -> bool {
         let Some(now) = self.now().cloned() else { return false };
-        if self.next_up().is_some() || !self.goes_on() || self.asked_for.as_ref() == Some(&now.id) {
+        if self.follows() || self.next_up().is_some() || !self.goes_on() || self.asked_for.as_ref() == Some(&now.id) {
             return false;
         }
         (self.asked_for, self.asking) = (Some(now.id.clone()), true);

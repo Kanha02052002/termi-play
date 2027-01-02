@@ -436,6 +436,19 @@ fn the_song_that_fades_out_is_still_listened_to() {
 }
 
 #[test]
+fn a_song_joined_in_the_middle_is_the_one_that_jumps() {
+    // In a room another song comes at any place, and jumps right after that.
+    let (m, a, b) = (Moods::default(), song("a", 100), song("b", 100));
+    let beat = drums(steady(120.0, 0.1), 40.0, 0.5).stereo();
+    m.begin(1, &a, 0.0, 0);
+    m.begin(2, &b, 60.0, 0);
+    m.jump(3, 62.0);
+    feed(&m, 3, &beat);
+    m.end(3);
+    assert!(m.of(&a).is_none() && m.of(&b).is_some_and(|k| k.sure <= 0.5 && (k.bpm - 120.0).abs() < 0.1));
+}
+
+#[test]
 fn lyrics_tell_about_singing() {
     let (m, t) = (Moods::default(), song("a", 200));
     m.sung(&t, &Lyrics::Plain(vec!["la".into(); 40]));
@@ -633,10 +646,10 @@ fn what_is_known_is_written_and_read_again() {
 }
 
 /// What it costs, and what it says about real songs. Nothing is heard and nothing is kept.
-/// cargo test live_moods -- --ignored --nocapture. MOOD_FILES names files, divided by ;. MOOD_SONGS=1 streams some known songs from YouTube (needs the network and yt-dlp; set TERMI_PLAY_HOME to an empty folder).
+/// cargo test live_judged_songs -- --ignored --nocapture. MOOD_FILES names files, divided by ;. MOOD_SONGS=1 streams some known songs from YouTube (needs the network and yt-dlp; set TERMI_PLAY_HOME to an empty folder).
 #[test]
 #[ignore]
-fn live_moods() {
+fn live_judged_songs() {
     let show = |name: &str, mut s: Song| {
         let (at, mut e, mut used) = (Instant::now(), Ear::new(), Duration::ZERO);
         while s.next().is_ok_and(|n| n) {
