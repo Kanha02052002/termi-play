@@ -547,11 +547,41 @@ fn a_room_starts_its_songs_anew() {
     w.pass(20);
     assert!(w.waiting().is_empty(), "what was heard before the room doesn't belong to it");
     w.pass(85);
-    assert_eq!(w.waiting().len(), 1);
+    assert!(w.waiting().is_empty(), "nobody knows about its first minute");
     // The room plays it once more.
     room_plays(&mut w, n, 2, id, 0.3);
     w.pass(105);
-    assert_eq!(w.waiting().len(), 2);
+    assert_eq!(w.waiting().len(), 1);
+}
+
+#[test]
+fn private_stays_with_a_song_of_a_room_that_was_lost() {
+    // The room plays on meanwhile, it was paused, or it is at the very beginning.
+    for (private, away, at) in [(60, 5, 65.0), (60, 300, 60.0), (4, 1, 5.0)] {
+        let s = Shared::new();
+        let id = "00000000070";
+        let mut w = Win::new(&s);
+        w.private(true);
+        joins(&mut w, id, 0.0);
+        w.pass(private);
+        w.a.together_job(together::Near::Leave);
+        w.obey();
+        w.private(false);
+        w.a.clock += away;
+        joins(&mut w, id, at);
+        w.pass(150);
+        assert!(w.waiting().is_empty(), "{at}: {:?}", w.waiting());
+    }
+}
+
+#[test]
+fn another_song_with_the_same_number_takes_no_record() {
+    let mut a = playing(200);
+    a.scrobble.left = vec![(7, Listen::new(&song("b", 200)))];
+    a.scrobble_back(Some(7), &song("c", 200));
+    assert_eq!(a.scrobble.left.len(), 1);
+    a.scrobble_back(Some(7), &song("b", 200));
+    assert!(a.scrobble.left.is_empty() && a.scrobble.now.as_ref().unwrap().of(&song("b", 200)));
 }
 
 #[test]

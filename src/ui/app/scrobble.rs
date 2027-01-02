@@ -4,6 +4,8 @@ use crate::scrobble::{Listen, News, Order, Play, Secret, Site, State, check};
 
 /// Songs must be longer than this, in seconds.
 const SHORT: u32 = 30;
+/// A song without a record that starts later than this, in seconds, isn't sent: nobody knows whether its beginning was private.
+const BEGUN: f64 = 10.0;
 
 #[derive(Default)]
 pub struct Scrobble {
@@ -37,13 +39,20 @@ impl App {
     /// This song starts at `at`. One that goes on keeps what was heard of it before, and when.
     pub(super) fn scrobble_start(&mut self, t: &Track, at: f64) {
         if at <= 0.0 || !self.scrobble.now.as_ref().is_some_and(|l| l.of(t)) {
-            self.scrobble.now = Some(Listen::new(t));
+            let mut l = Listen::new(t);
+            if at > BEGUN {
+                l.forget();
+            } else if at > 0.0 {
+                l.now(self.clock, at);
+            }
+            self.scrobble.now = Some(l);
         }
     }
 
     /// The song with this number in the queue starts. One that was left in the middle goes on.
-    pub(super) fn scrobble_back(&mut self, uid: Option<u64>) {
-        if let Some(i) = self.scrobble.left.iter().position(|l| Some(l.0) == uid) {
+    pub(super) fn scrobble_back(&mut self, uid: Option<u64>, t: &Track) {
+        // Another queue can have a song with the same number.
+        if let Some(i) = self.scrobble.left.iter().position(|l| Some(l.0) == uid && l.1.of(t)) {
             self.scrobble.now = Some(self.scrobble.left.remove(i).1);
         }
     }

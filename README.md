@@ -172,6 +172,22 @@ Everybody plays from their own accounts. A song that somebody can't play is look
 
 </details>
 
+## Coming in the next version
+
+These are in the source here, but not yet in the released version that the install line gets. To have them now, [build it yourself](#build).
+
+**Even loudness:** quiet and loud songs sound equally loud. TermiPlay measures each song while it plays, so a new one gets there slowly the first time, and is right from the start after that. Songs that Spotify itself plays are evened out by Spotify's own player. Turn it off in Settings or in the equalizer (`E`).
+
+**Smart playlists** fill themselves. On the Playlists page choose Smart playlist, then start from Most played, Long not heard or Added lately, or choose up to six rules: how often and when played, when added, artist, title, length, mood, tempo, singing, or on this PC. Press `O` in the list to change its rules, or to freeze it. TermiPlay notes when a song was added from this version on. It knows mood, tempo and singing only for songs it has listened to.
+
+**Offline playlists:** open a playlist of your own or one from YouTube, press `O` and choose "Keep it offline". TermiPlay tells you how many songs that is and how much space they need, and starts after your yes. Songs you add later are saved too. Under Settings you decide whether it may do that on battery and with limited data. Songs you take out of the playlist stay on your PC until you let TermiPlay move them to the Recycle Bin. Songs of Spotify and Apple Music can't be kept offline.
+
+**Followed artists:** press `o` on a song and choose Follow, or open "Artists you follow" at the end of Home. New singles and albums then show on Home. TermiPlay looks at YouTube Music at most once a day, without an account, and not by itself on battery or with limited data. You can follow up to 100 artists, and the list stays on this PC.
+
+**Podcasts:** open the Podcasts page and press `/` to find one by name, or paste the address of its feed. You need no account. An episode goes on where it stopped, and each podcast keeps its own speed. `,` goes back 15 seconds, `.` goes on 30. Names are looked up in Apple's list; everything else comes straight from the podcast. Episodes can't be saved to this PC.
+
+**ListenBrainz and Last.fm:** TermiPlay can add the songs you hear to your list there. It is off until you sign in: press `i`, then "ListenBrainz and Last.fm". It sends title, artist, album if known, length and time, and nothing else. This includes YouTube videos and names taken from your files. A private switch stops it for as long as you like. Last.fm needs a free key of your own.
+
 ## From any other terminal
 
 While TermiPlay is open:
@@ -279,6 +295,7 @@ The play, pause and skip keys on your keyboard work too, also when TermiPlay is 
 - Listening together with two real PCs in a room, and the Bluetooth link.
 - The signed-in pages of All of YouTube with a real account.
 - Signing in to Apple Music. It is prepared, but hidden.
+- From the next version: sending plays to ListenBrainz and Last.fm with real accounts, and saving songs for offline while Spotify itself plays.
 
 **Good to know:**
 

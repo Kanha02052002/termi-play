@@ -3734,7 +3734,7 @@ impl App {
         match e {
             Event::Started(t) => {
                 let Some(p) = self.pending.take_if(|p| p.track == t) else { return };
-                self.scrobble_back(p.pick.as_ref().and_then(Pick::uid));
+                self.scrobble_back(p.pick.as_ref().and_then(Pick::uid), &t);
                 self.room_song_is_back(p.pick.as_ref());
                 let replaces = p.pick.as_ref().is_some_and(|k| self.queue.replaces(k));
                 let skipped = self.held(0, |a| p.pick.map_or(0, |k| a.queue.commit(k)));
