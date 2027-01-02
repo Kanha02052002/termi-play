@@ -14,6 +14,7 @@ use crate::model::{Service, Track, clock};
 use crate::queue::Repeat;
 
 mod focus;
+mod podcast;
 mod tube;
 mod follow;
 
@@ -69,6 +70,7 @@ impl Draw<'_> {
                 Service::YouTube => ("YT", H1),
                 Service::Local => ("PC", H5),
                 Service::Apple => ("AM", H2),
+                Service::Podcast => ("PO", H4),
             };
             self.s.text(x, y, 2, t, self.th.pen(r).on(bg).bold());
         }
@@ -394,6 +396,7 @@ impl Draw<'_> {
                 // The empty line under a song that has scrolled out still belongs to it.
                 if at[i] + 1 == off {
                     self.tube_below(r, x, y + 1, w, bg);
+                    self.pod_below(r, x, y + 1, w, bg);
                 }
                 continue;
             };
@@ -423,6 +426,7 @@ impl Draw<'_> {
         let say = match (&a.lyrics, a.now()) {
             _ if !a.set.lyrics => "Lyrics are off. They are turned on in Settings.",
             (_, None) => "The words of the song show up here.",
+            (_, Some(t)) if t.service == Service::Podcast => "An episode has no lyrics.",
             (None, _) if !a.means_to_play() => "The words show up when the song plays.",
             (None, _) => "Looking for the lyrics...",
             (Some(Lyrics::Instrumental), _) => "This song has no words.",
@@ -703,6 +707,7 @@ impl Draw<'_> {
             }
             Row::Eq(e) => self.eq_row(*e, i, from, y, room, bg, sel),
             Row::Sur(e) => self.surround_row(*e, i, from, y, room, bg, sel),
+            Row::Song(t, f @ (From::Episode(_) | From::Going(_))) => self.pod_song(p, i, t, *f, x, y, w, bg, sel),
             Row::Song(t, From::Tube(n)) => self.tube_song(p, i, t, *n, x, y, w, bg, sel),
             Row::Tube(e) => self.tube_row(*e, i, x, y, w, bg, sel),
             Row::Song(t, From::News(n)) => self.follow_song(p, i, t, *n, x, y, w, bg, sel),
@@ -1300,8 +1305,9 @@ impl Draw<'_> {
                         Some(Row::Save(_)) => ("x", "stop or remove", Some(Char('x')), true),
                         _ => ("enter", "open", Some(Enter), true),
                     };
-                    vec![what, ("[ ]", "other pages", Some(Char(']')), true), ("/", "search", Some(Char('/')), true), if q == Page::Home { tab } else { ("esc", if a.tube_deep() { "back" } else { "Home" }, Some(Esc), true) }]
+                    vec![what, ("[ ]", "other pages", Some(Char(']')), true), ("/", "search", Some(Char('/')), true), if q == Page::Home { tab } else { ("esc", if a.tube_deep() || a.pod_deep() { "back" } else { "Home" }, Some(Esc), true) }]
                 }
+                (_, Mode::Page(Page::Podcasts)) => vec![("enter", "play", Some(Enter), true), ("a", "add", Some(Char('a')), true), ("A", "play next", Some(Char('A')), true), ("x", if matches!(r, Some(Row::Song(t, _)) if a.pod_done(t)) { "not finished" } else { "finished" }, Some(Char('x')), true), ("/", "find a podcast", Some(Char('/')), true), ("esc", if a.pod_deep() { "back" } else { "Home" }, Some(Esc), true)],
                 (_, Mode::Themes | Mode::Visualizers) => vec![("up/down", "try", None, true), ("enter", "keep", Some(Enter), true), esc],
                 (_, Mode::Help) => vec![("up/down", "scroll", None, true), esc],
                 (_, Mode::Equalizer) => vec![("left/right", "change", None, true), ("enter", "back to normal", Some(Enter), true), ("up/down", "next line", None, true), esc],

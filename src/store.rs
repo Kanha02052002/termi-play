@@ -308,7 +308,7 @@ pub fn strange() -> Option<String> {
 /// Every file is read here. Songs of an unknown service are left out, instead of refusing everything else with them.
 fn read<T: DeserializeOwned>(name: &str, b: &[u8]) -> Option<T> {
     const SERVICE: &[u8] = b"\"service\":\"";
-    let known = |r: &[u8]| ["Spotify\"", "YouTube\"", "Local\"", "Apple\""].iter().any(|s| r.starts_with(s.as_bytes()));
+    let known = |r: &[u8]| ["Spotify\"", "YouTube\"", "Local\"", "Apple\"", "Podcast\""].iter().any(|s| r.starts_with(s.as_bytes()));
     // Inside a title the quotes would have a sign before them, so this only finds songs.
     if !b.windows(SERVICE.len()).enumerate().any(|(i, w)| w == SERVICE && !known(&b[i + SERVICE.len()..])) {
         return serde_json::from_slice(b).ok();

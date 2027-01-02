@@ -9,6 +9,8 @@ pub enum Service {
     Local,
     /// Only ever a song of a list: its sound comes from YouTube or Spotify.
     Apple,
+    /// An episode of a podcast. Nothing that is meant for songs happens to it.
+    Podcast,
 }
 
 impl Service {
@@ -18,6 +20,7 @@ impl Service {
             Service::YouTube => "YouTube",
             Service::Local => "this PC",
             Service::Apple => "Apple Music",
+            Service::Podcast => "podcasts",
         }
     }
 }

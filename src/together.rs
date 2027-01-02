@@ -136,6 +136,10 @@ fn known(at: At, id: &str) -> bool {
 
 impl Song {
     pub fn of(t: &Track) -> Option<Song> {
+        // An episode isn't a song that the others could find.
+        if t.service == Service::Podcast {
+            return None;
+        }
         let at = match t.service {
             Service::YouTube if known(At::YouTube, &t.id) => At::YouTube,
             Service::Spotify if known(At::Spotify, &t.id) => At::Spotify,

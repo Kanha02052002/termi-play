@@ -51,6 +51,7 @@ impl App {
 
     /// A room begins: the song is played as it is. Returns what there is to say about it.
     pub(super) fn practice_away(&mut self) -> &'static str {
+        self.pod_pace(None);
         let p = &mut self.practice;
         let (pace, part) = ((p.speed, p.pitch), p.part.take());
         if pace != (100, 0) {
@@ -62,6 +63,9 @@ impl App {
             self.practice.waits = self.now().cloned().map(|t| (t, part));
             self.cmds.push(Cmd::Mark(Mark::Off));
         }
+        if self.pod_on() {
+            return " Only songs are shared, not the episode that plays.";
+        }
         if pace != (100, 0) || part.is_some() { " Your speed, pitch or repeated part comes back afterwards." } else { "" }
     }
 
@@ -71,6 +75,8 @@ impl App {
             (self.practice.speed, self.practice.pitch) = (speed, pitch);
             self.cmds.push(Cmd::Pace(speed, pitch));
         }
+        let now = self.now().cloned();
+        self.pod_pace(now.as_ref());
     }
 
     /// The part of the song that is put aside, also one that still waits from before a room.
@@ -146,6 +152,7 @@ impl App {
             _ => return self.loop_key(),
         }
         self.cmds.push(Cmd::Pace(self.practice.speed, self.practice.pitch));
+        self.pod_paced();
     }
 
     /// Enter on one of the rows.
@@ -159,6 +166,7 @@ impl App {
             _ => return self.loop_key(),
         }
         self.cmds.push(Cmd::Pace(self.practice.speed, self.practice.pitch));
+        self.pod_paced();
     }
 
     pub(super) fn practice_rows(&self) -> Vec<Row<'_>> {
@@ -168,7 +176,7 @@ impl App {
             Row::Set(SetRow::Pitch),
             Row::Set(SetRow::Loop),
             Row::Blank,
-            note("Speed and pitch stay for the next songs, until TermiPlay closes."),
+            note(if self.pod_on() { "An episode plays: the speed is kept for its podcast. Your songs have their own." } else { "Speed and pitch stay for the next songs, until TermiPlay closes." }),
             note("X works everywhere: once where a part starts, once where it ends, and once more to go on with the song."),
         ]
     }

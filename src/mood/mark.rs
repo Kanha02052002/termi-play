@@ -179,6 +179,11 @@ impl Marks {
         self.opens(key(t), Song::stamp_of(std::fs::metadata(file)))
     }
 
+    /// The same for what isn't a file of this PC. It has a stamp of its own.
+    pub fn hears(&self, t: &Track, stamp: u64) -> Option<Here> {
+        self.opens(key(t), stamp)
+    }
+
     #[cfg(test)]
     pub fn refuses(&self, t: &Track, file: &Path) -> bool {
         self.plays(t, file).is_none()

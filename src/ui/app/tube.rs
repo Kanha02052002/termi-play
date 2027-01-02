@@ -233,7 +233,7 @@ impl App {
     /// The artists and channels heard last. What came from this PC stays there.
     fn topics(&self) -> Vec<String> {
         let mut o: Vec<String> = Vec::new();
-        for t in self.recent.iter().chain(&self.most).filter(|t| t.service != Service::Local) {
+        for t in self.recent.iter().chain(&self.most).filter(|t| !matches!(t.service, Service::Local | Service::Podcast)) {
             let a = t.artist.split(',').next().unwrap_or("").trim();
             let a = a.strip_suffix(" - Topic").or(a.strip_suffix("VEVO")).unwrap_or(a);
             if !a.is_empty() && !o.iter().any(|x| x.eq_ignore_ascii_case(a)) {

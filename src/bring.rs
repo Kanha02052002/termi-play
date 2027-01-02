@@ -650,7 +650,7 @@ pub fn find(r: Found, pasted: bool, ask: &Ask) -> Result<Brought, String> {
     let one = |w: &Wanted| match &w.track {
         Some(t) => match t.service {
             Service::Spotify | Service::YouTube => (ask.title)(t).map(Some),
-            Service::Local | Service::Apple => Ok(None),
+            Service::Local | Service::Apple | Service::Podcast => Ok(None),
         },
         None => (ask.search)(&playlist::words(w)).map(|v| playlist::best(w, &v).map(|i| v[i].clone())),
     };

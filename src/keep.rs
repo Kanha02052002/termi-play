@@ -265,7 +265,7 @@ pub fn plan(lists: &[Songs], place: impl Fn(&str) -> Place, ready: impl Fn(&str)
         for t in tracks {
             match t.service {
                 Service::Local => c.here += 1,
-                Service::Spotify | Service::Apple => c.online += 1,
+                Service::Spotify | Service::Apple | Service::Podcast => c.online += 1,
                 Service::YouTube => {
                     p.wanted.insert(t.id.clone());
                     let at = place(&t.id);

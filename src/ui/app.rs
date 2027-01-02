@@ -19,6 +19,7 @@ pub mod follow;
 pub mod offline;
 mod scrobble;
 pub mod smart;
+pub mod podcast;
 use crate::explore;
 use crate::history::{self, History};
 use crate::link;
@@ -211,6 +212,8 @@ pub enum Cmd {
     Offline(crate::keep::Order),
     /// Sending what was played.
     Scrobble(crate::scrobble::Order),
+    /// Something about podcasts.
+    Pod(crate::podcast::Order),
 }
 
 #[derive(Clone, Debug)]
@@ -276,6 +279,7 @@ pub enum Event {
     Follow(crate::follow::News),
     Offline(Box<crate::keep::News>),
     Scrobble(crate::scrobble::News),
+    Pod(crate::podcast::News),
 }
 
 /// The pages of the middle pane.
@@ -286,6 +290,7 @@ pub enum Page {
     Explore,
     YouTube,
     Spotify,
+    Podcasts,
     Pc,
     Played,
     Settings,
@@ -303,7 +308,7 @@ impl Page {
 }
 
 /// Every page with its name, and a short one for narrow windows.
-pub const PAGES: [(Page, &str, &str); 8] = [(Page::Home, "Home", "Home"), (Page::Playlists, "Playlists", "Lists"), (Page::Explore, "Explore", "New"), (Page::YouTube, "YouTube", "YT"), (Page::Spotify, "Spotify", "SP"), (Page::Pc, "This PC", "PC"), (Page::Played, "Played", "Past"), (Page::Settings, "Settings", "Settings")];
+pub const PAGES: [(Page, &str, &str); 9] = [(Page::Home, "Home", "Home"), (Page::Playlists, "Playlists", "Lists"), (Page::Explore, "Explore", "New"), (Page::YouTube, "YouTube", "YT"), (Page::Spotify, "Spotify", "SP"), (Page::Podcasts, "Podcasts", "Pods"), (Page::Pc, "This PC", "PC"), (Page::Played, "Played", "Past"), (Page::Settings, "Settings", "Settings")];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum SetRow {
@@ -336,6 +341,8 @@ pub enum SetRow {
     Battery,
     Metered,
     Smart(smart::SmartRow),
+    /// The speed of the podcast that is open.
+    Talk,
 }
 
 /// A song held by the mouse.
@@ -424,6 +431,7 @@ pub enum Ask {
     ScrobbleKey,
     ScrobbleSecret,
     Smart(smart::Words),
+    Podcast,
 }
 
 impl Ask {
@@ -449,6 +457,7 @@ impl Ask {
             Ask::ScrobbleKey => "Paste the API key, then enter",
             Ask::ScrobbleSecret => "Paste the shared secret, then enter",
             Ask::Smart(w) => w.hint(),
+            Ask::Podcast => "Name of a podcast, or the address of its feed, then enter",
         }
     }
 }
@@ -564,6 +573,7 @@ pub enum Job {
     Offline(offline::OfflineJob),
     Scrobble(scrobble::ScrobbleJob),
     Smart(smart::SmartJob),
+    Pod(podcast::PodJob),
 }
 
 /// What to do with a description.
@@ -593,6 +603,9 @@ pub enum From {
     Described(usize),
     /// A new song of a followed artist.
     News(usize),
+    /// An episode of the open podcast, and one that was begun.
+    Episode(usize),
+    Going(usize),
 }
 
 pub enum Row<'a> {
@@ -826,7 +839,7 @@ pub struct App {
     // ---- pages, lyrics, downloads ----
     /// The page that lists and searches go back to, and where the cursor was on each.
     pub page: Page,
-    spots: [(usize, usize); 8],
+    spots: [(usize, usize); 9],
     pub explore: Option<Result<Vec<explore::Shelf>, String>>,
     /// The services' own home pages: Spotify's, YouTube's.
     pub homes: [Option<Result<Vec<explore::Shelf>, String>>; 2],
@@ -921,6 +934,7 @@ pub struct App {
     offline: offline::Offline,
     pub scrobble: scrobble::Scrobble,
     smart: smart::Smarts,
+    pub pods: podcast::Pods,
 }
 
 fn count(n: usize, one: &str) -> String {
@@ -998,7 +1012,7 @@ impl App {
             clicked: (-9999.0, None),
             quit: false,
             page: Page::Home,
-            spots: [(0, 0); 8],
+            spots: [(0, 0); 9],
             explore: None,
             homes: [None, None],
             homing: [false; 2],
@@ -1091,6 +1105,7 @@ impl App {
             offline: Default::default(),
             scrobble: Default::default(),
             smart: Default::default(),
+            pods: Default::default(),
             set,
             library,
             apple: Default::default(),
@@ -1118,6 +1133,7 @@ impl App {
         if let Some(t) = self.now().cloned() {
             // A song that was all but over starts again.
             self.at = if t.secs > 0 && s.at > t.secs as f64 - 5.0 { 0.0 } else { s.at.max(0.0) };
+            self.pod_restored(&t);
             if t.service == Service::YouTube || !crate::spotify::remembered() {
                 self.cmds.push(Cmd::Warm);
             }
@@ -1227,7 +1243,7 @@ impl App {
         match r {
             Row::Song(..) | Row::Shelf(_) if self.set.roomy => 2,
             Row::Sur(SurRow::Map) => MAP,
-            Row::Song(_, From::Tube(_)) | Row::Tube(tube::TubeRow::Video(_)) => 2,
+            Row::Song(_, From::Tube(_) | From::Episode(_) | From::Going(_)) | Row::Tube(tube::TubeRow::Video(_)) => 2,
             Row::Logo if self.lines(1) >= 16 => 4,
             _ => 1,
         }
@@ -1239,7 +1255,7 @@ impl App {
 
     fn linked(t: &str) -> bool {
         let t = t.trim();
-        crate::apple::asked(t).is_some() || !t.contains(' ') && (t.starts_with("https://") || t.starts_with("http://") || youtube::is_address(t) || crate::spotify::address(t).is_some() || t.starts_with("open.spotify.com/") || t.starts_with("music.apple.com/"))
+        crate::apple::asked(t).is_some() || crate::podcast::is_address(t) || !t.contains(' ') && (t.starts_with("https://") || t.starts_with("http://") || youtube::is_address(t) || crate::spotify::address(t).is_some() || t.starts_with("open.spotify.com/") || t.starts_with("music.apple.com/"))
     }
 
     /// The playlist or album in the pasted address.
@@ -1430,6 +1446,7 @@ impl App {
                 o.push(Row::Do(Job::OpenLink, if song.is_some() { format!("Open the {what} it belongs to") } else { format!("Open this {} {what}", s.name()) }, Some(s)));
             } else if song.is_none() {
                 o.push(Row::Note("This link isn't a song, album or playlist from YouTube, Spotify or Apple Music.".into()));
+                o.push(self.pod_link());
                 o.push(Row::Note("With a short link, open it in the browser first and copy the full address.".into()));
             }
             return o;
@@ -1656,7 +1673,7 @@ impl App {
     /// The song that plays and everything after it.
     fn in_queue(&self) -> Vec<Track> {
         let q = &self.queue;
-        q.playing().into_iter().chain(q.added.iter().map(|e| &e.track)).chain(q.upcoming().map(|u| u.1)).take(crate::playlist::MAX_SONGS).cloned().collect()
+        q.playing().into_iter().chain(q.added.iter().map(|e| &e.track)).chain(q.upcoming().map(|u| u.1)).filter(|t| t.service != Service::Podcast).take(crate::playlist::MAX_SONGS).cloned().collect()
     }
 
     /// Copy the songs of a playlist into one made here.
@@ -1863,7 +1880,7 @@ impl App {
 
     /// Lines that have to be seen of a selected row. Under a song in a roomy list is nothing but air.
     fn tall(&self, r: &Row) -> usize {
-        if matches!(r, Row::Sur(SurRow::Map) | Row::Song(_, From::Tube(_)) | Row::Tube(_)) { self.height(r) } else { 1 }
+        if matches!(r, Row::Sur(SurRow::Map) | Row::Song(_, From::Tube(_) | From::Episode(_) | From::Going(_)) | Row::Tube(_)) { self.height(r) } else { 1 }
     }
 
     /// Move the selection to a row that can be selected, and the view to the selection.
@@ -2021,12 +2038,16 @@ impl App {
         self.whole = None;
         self.mix_anew();
         let at = self.room_left_at(pick.as_ref(), at);
+        let at = self.pod_from(&track, at);
         self.pending = Some(Pending { track: track.clone(), pick, at, hold: auto && self.focus_holds(), since: self.t, auto });
         self.cmds.push(Cmd::Start(track, at));
     }
 
     /// The song that is heard fades out when the next one starts.
     fn fade_over(&mut self) {
+        if self.pod_on() {
+            return;
+        }
         if let (true, false, false, Some(now)) = (self.loaded, self.paused, self.over, self.now()) {
             let left = if now.secs > 0 { (now.secs as f64 - self.at).max(0.0) / self.pace() } else { f64::MAX };
             self.cmds.push(Cmd::Fade((self.set.switch as f64).min(left) as f32));
@@ -2035,7 +2056,7 @@ impl App {
 
     pub(super) fn play(&mut self, pick: Pick) {
         // A file may only have been on a drive that wasn't plugged in.
-        if pick.track.service == Service::Local {
+        if matches!(pick.track.service, Service::Local | Service::Podcast) {
             self.failed.remove(&pick.track.id);
         }
         if self.is_failed(&pick.track) {
@@ -2277,6 +2298,9 @@ impl App {
     }
 
     fn keep(&mut self, t: &Track) {
+        if self.pod_out(&mut vec![t.clone()]) {
+            return;
+        }
         let saved = &mut self.library.saved;
         let m = if let Some(i) = saved.iter().position(|s| s == t) {
             saved.remove(i);
@@ -2484,6 +2508,7 @@ impl App {
             self.show_page(self.page);
         } else if self.mode == Mode::Page(Page::Explore) && self.mood.is_some() {
             self.page_job(Job::AllExplore);
+        } else if self.pod_back() {
         } else if self.tube_back() {
         } else if self.mode != Mode::Page(Page::Home) {
             self.show_page(Page::Home);
@@ -2506,6 +2531,9 @@ impl App {
         self.follow_open();
         if matches!(p, Page::Home | Page::Explore) && self.explore.is_none() && !std::mem::replace(&mut self.exploring, true) {
             self.cmds.push(Cmd::Explore(None));
+        }
+        if p == Page::Podcasts {
+            self.pod_shown();
         }
         if p == Page::YouTube && self.set.tube.all {
             self.tube_show();
@@ -2712,7 +2740,7 @@ impl App {
             Do::Song(t, f) => {
                 let pick = match f {
                     From::List(i) => self.queue.pick_in_list(&self.list, i),
-                    From::Found => Some(self.queue.pick_single(&t)),
+                    From::Found | From::Episode(_) | From::Going(_) => Some(self.queue.pick_single(&t)),
                     From::Added(u) => self.queue.pick_added(u),
                     From::Upcoming(i) => self.queue.pick_upcoming(i),
                     From::Return => self.queue.next(&|_| false),
@@ -2855,7 +2883,10 @@ impl App {
         }
     }
 
-    fn put_into(&mut self, id: u64, tracks: Vec<Track>) {
+    fn put_into(&mut self, id: u64, mut tracks: Vec<Track>) {
+        if self.pod_out(&mut tracks) {
+            return;
+        }
         let Some(name) = self.own.get(id).map(|p| p.name.clone()) else { return };
         let all = tracks.len();
         let new = self.own.add_all(id, &tracks);
@@ -2919,6 +2950,7 @@ impl App {
             Ask::Artist => self.follow_named(text),
             Ask::ScrobbleToken | Ask::ScrobbleKey | Ask::ScrobbleSecret => self.scrobble_answer(a, text),
             Ask::Smart(w) => self.smart_answer(w, text),
+            Ask::Podcast => self.pod_typed(&text),
         }
     }
 
@@ -3103,7 +3135,7 @@ impl App {
             }
             return;
         }
-        let can = self.rows(1).get(self.sel[1]).is_some_and(|r| matches!(r, Row::Song(..) | Row::Do(Job::OpenLink, ..))) || self.follow_typed();
+        let can = self.rows(1).get(self.sel[1]).is_some_and(|r| matches!(r, Row::Song(..) | Row::Do(Job::OpenLink | Job::Pod(_), ..))) || self.follow_typed();
         self.want = false;
         // Enter pressed before the song of a pasted link is here means that song.
         let can = can && !(self.link_song().is_some() && self.waiting());
@@ -3168,6 +3200,10 @@ impl App {
             self.close_all();
             self.work = Some(format!("Bringing in {}...", count(songs.len(), "song")));
             return self.cmds.push(Cmd::Links(songs, left));
+        }
+        // Half an address leads nowhere.
+        if s.trim().chars().count() > 400 && !s.trim().contains(char::is_whitespace) && s.contains("://") {
+            return self.warn("This address is longer than 400 characters, so it can't be used here.");
         }
         let s: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(400).collect();
         let s = s.trim();
@@ -3403,6 +3439,8 @@ impl App {
             }
             Key::Char('p') => self.previous(),
             Key::Char('/') if self.tube_open() => self.ask(Ask::Tube),
+            Key::Char('/') if self.pod_page() => self.ask(Ask::Podcast),
+            Key::Char(c @ ('o' | 'f' | 'B' | 'd')) if self.pod_stays(c) => {}
             Key::Char('/') => self.open_search(),
             Key::Char('w') => self.find_playing(),
             Key::Char('t') => self.overlay(Mode::Themes),
@@ -3500,8 +3538,8 @@ impl App {
                 });
                 self.fix(0);
             }
-            Key::Char(',') => self.seek(self.at - 10.0),
-            Key::Char('.') => self.seek(self.at + 10.0),
+            Key::Char(',') => self.seek(self.at - self.hops().0),
+            Key::Char('.') => self.seek(self.at + self.hops().1),
             Key::Char('-') => self.volume(self.set.volume as i32 - 5),
             Key::Char('=') => self.volume(self.set.volume as i32 + 5),
             Key::Char('m') => {
@@ -3532,7 +3570,7 @@ impl App {
                     self.drop_item(i);
                 }
             }
-            Key::Char('x') | Key::Delete if self.leave_out() || self.follow_drop() || self.smart_drop() => {}
+            Key::Char('x') | Key::Delete if self.leave_out() || self.follow_drop() || self.smart_drop() || self.pod_x() => {}
             Key::Char('x') | Key::Delete => match self.song() {
                 Some((t, From::Recent(_) | From::Most(_))) => {
                     self.history.forget(&t);
@@ -3764,6 +3802,7 @@ impl App {
             Event::Started(t) => {
                 let Some(p) = self.pending.take_if(|p| p.track == t) else { return };
                 self.scrobble_back(p.pick.as_ref().and_then(Pick::uid), &t);
+                let anew = self.pod_starts(&t, p.at);
                 self.room_song_is_back(p.pick.as_ref());
                 let replaces = p.pick.as_ref().is_some_and(|k| self.queue.replaces(k));
                 let skipped = self.held(0, |a| p.pick.map_or(0, |k| a.queue.commit(k)));
@@ -3772,7 +3811,7 @@ impl App {
                     self.say("Playing what you described. Press u to go back to what played before.");
                 }
                 // Songs from the quick answers learn their length when they start.
-                if let Some(n) = self.queue.now.as_mut().filter(|n| n.track.secs == 0) {
+                if let Some(n) = self.queue.now.as_mut().filter(|n| n.track.secs == 0 || (t.service == Service::Podcast && t.secs > 0)) {
                     n.track.secs = t.secs;
                 }
                 self.loaded = true;
@@ -3796,7 +3835,7 @@ impl App {
                 if p.at == 0.0 && self.set.visualizer_turns == "song" {
                     self.turn_vis();
                 }
-                if p.at == 0.0 || self.lyrics.is_none() {
+                if p.at == 0.0 || self.lyrics.is_none() || anew {
                     self.fresh_song(&t);
                 }
                 self.tint_song(&t);
@@ -3812,6 +3851,7 @@ impl App {
                 let Some(p) = self.pending.take_if(|p| p.track == t) else {
                     // The song that is playing broke off.
                     if self.now() == Some(&t) && self.loaded {
+                        self.pod_mark();
                         self.loaded = false;
                         self.paused = true;
                         self.practice.part = None;
@@ -3845,6 +3885,7 @@ impl App {
             Event::Mixing(t, at) => self.mix_news(t, at),
             Event::Mixed(t) => self.mixed(t),
             Event::Scrobble(n) => self.scrobble_news(n),
+            Event::Pod(n) => self.pod_news(n),
             Event::Prepared(t) => {
                 if self.prep.as_ref().is_some_and(|p| p.0 == t) {
                     self.prep = Some((t, Ready::Yes));
@@ -3859,6 +3900,7 @@ impl App {
                 if !self.loaded {
                     return;
                 }
+                self.pod_ended();
                 if self.sleep == Some(Sleep::AfterSong) {
                     self.sleep = None;
                     self.ended = true;
@@ -4197,6 +4239,7 @@ impl App {
             self.shown += ms / 1000.0 * self.pace();
         }
         self.along(ms);
+        self.pod_tick();
         let d = self.at - self.shown;
         self.shown = if still || d.abs() < 0.05 { self.at } else { self.shown + d * (1.0 - (-ms / 70.0).exp()) };
         if !self.msg.is_empty() && !self.bad && self.t - self.msg_at >= NOTE_MS {
@@ -4242,7 +4285,7 @@ impl App {
         }
         let (t, _) = self.song()?;
         // A file needs no time to open, and one that is only online would be fetched by merely scrolling past.
-        (t.service != Service::Local && (t.service == Service::YouTube || !self.spotify_in()) && self.now() != Some(&t) && !self.failed.contains(&t.id)).then_some(t)
+        (!matches!(t.service, Service::Local | Service::Podcast) && (t.service == Service::YouTube || !self.spotify_in()) && self.now() != Some(&t) && !self.failed.contains(&t.id)).then_some(t)
     }
 
     fn rest_wait(&self) -> f64 {
@@ -4327,6 +4370,7 @@ const HELP_A: &[(&str, &str)] = &[
     ("space", "pause or play"),
     ("n  p", "next, previous"),
     (",  .", "back or forward 10 seconds"),
+    ("", "in an episode 15 back, 30 forward"),
     ("-  =  m", "volume (up to 200%), mute"),
     ("E  S", "equalizer, surround sound"),
     ("y", "karaoke: turn the singer down"),
@@ -4340,7 +4384,7 @@ const HELP_A: &[(&str, &str)] = &[
 const HELP_B: &[(&str, &str)] = &[
     ("QUEUE", ""),
     ("a  A", "add to the end, play next"),
-    ("x", "remove"),
+    ("x", "remove; an episode: finished, or not"),
     ("J  K", "move down, move up, or drag"),
     ("c", "clear the songs you added"),
     ("u", "undo, step by step"),

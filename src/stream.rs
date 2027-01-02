@@ -309,6 +309,9 @@ fn front(head: &[u8], place: u64) -> Option<Vec<u8>> {
 type Reader = (Box<dyn FormatReader>, u32);
 
 fn reader(s: Box<dyn MediaSource>, kind: &str) -> Result<Reader, String> {
+    if kind.starts_with("podcast-") {
+        return with_track(crate::podcast::reader(s, kind).ok_or("This episode's sound can't be read.")?);
+    }
     let mut hint = Hint::new();
     hint.with_extension(kind);
     let mss = MediaSourceStream::new(s, MediaSourceStreamOptions { buffer_len: 64 * 1024 });
@@ -321,14 +324,19 @@ fn with_track(format: Box<dyn FormatReader>) -> Result<Reader, String> {
     Ok((format, track))
 }
 
-/// Move a reader to a second, counted from where it begins.
+fn decoder(r: &dyn FormatReader) -> Result<Box<dyn AudioDecoder>, String> {
+    let params = r.default_track(TrackType::Audio).and_then(|t| t.codec_params.as_ref()?.audio()).ok_or("This song has no audio.")?;
+    Ok(symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default()).map_err(|_| "This song's audio can't be read.")?)
+}
+
+/// Move a reader to a second, counted from where it begins. Never `Coarse`: that divides by the length which an mp3's header says, and ends the program when it says 0.
 fn jump((format, track): &mut Reader, secs: f64) -> Result<(), String> {
     let time = Time::try_from_secs_f64(secs).ok_or("That place doesn't exist.")?;
     format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(*track) }).map_err(|_| "Couldn't jump there.")?;
     Ok(())
 }
 
-type Source = Box<dyn Fn() -> Option<Box<dyn MediaSource>> + Send>;
+pub(crate) type Source = Box<dyn Fn() -> Option<Box<dyn MediaSource>> + Send>;
 
 /// A song that is open and ready to give sound.
 pub struct Song {
@@ -358,6 +366,10 @@ pub struct Song {
     pub stamp: u64,
     /// The YouTube song that plays in place of another service's.
     pub copy: Option<String>,
+    /// An mp3 of a podcast: often several files joined together, each with a sound of its own kind.
+    joined: bool,
+    /// The kind of the last one.
+    sort: Option<(u32, bool)>,
 }
 
 impl Song {
@@ -394,14 +406,21 @@ impl Song {
         Ok(s)
     }
 
+    /// An episode of a podcast. `again` opens it from its start, without asking for what is there already.
+    pub(crate) fn open_with(again: Source, kind: &str) -> Result<Song, String> {
+        let mut s = Song::from_source(again().ok_or("No connection.")?, kind)?;
+        s.secs = crate::podcast::secs(&*s.reader.0, kind);
+        (s.again, s.joined) = (Some((again, kind.into())), kind.starts_with("podcast-mp3"));
+        Ok(s)
+    }
+
     fn from_source(s: Box<dyn MediaSource>, kind: &str) -> Result<Song, String> {
         Song::from_reader(reader(s, kind)?)
     }
 
     fn from_reader(reader: Reader) -> Result<Song, String> {
-        let params = reader.0.default_track(TrackType::Audio).and_then(|t| t.codec_params.as_ref()?.audio()).ok_or("This song has no audio.")?;
-        let decoder = symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default()).map_err(|_| "This song's audio can't be read.")?;
-        Ok(Song { reader, decoder, fit: None, enter: None, again: None, raw: Vec::new(), out: Vec::new(), secs: 0, stamp: 0, copy: None, web: None, top: Arc::default(), begins: 0.0, heard: 0.0, ended: false, renew: RENEW })
+        let decoder = decoder(&*reader.0)?;
+        Ok(Song { reader, decoder, fit: None, enter: None, again: None, raw: Vec::new(), out: Vec::new(), secs: 0, stamp: 0, copy: None, web: None, top: Arc::default(), begins: 0.0, heard: 0.0, ended: false, renew: RENEW, joined: false, sort: None })
     }
 
     /// The next bit of sound in `out`. False at the end of the song.
@@ -431,6 +450,13 @@ impl Song {
                 let end = Timestamp::new(p.pts.get().saturating_add(p.dur.get() as i64));
                 let base = self.reader.0.tracks().iter().find(|t| t.id == p.track_id).and_then(|t| t.time_base);
                 self.heard = self.begins + base.and_then(|b| b.calc_time(end)).map_or(0.0, |t| t.as_secs_f64());
+            }
+            if self.joined {
+                let sort = crate::podcast::sort(&p.data);
+                if self.sort.is_some() && self.sort != sort {
+                    self.decoder = decoder(&*self.reader.0)?;
+                }
+                self.sort = sort;
             }
             // The decoder leaves out what the encoder put before the song.
             let begins = p.pts.saturating_add(p.trim_start);
@@ -489,11 +515,12 @@ impl Song {
             let new = part.and_then(|(place, begins)| there(Some(place), begins)).or_else(|| if self.begins > 0.0 { None } else { there(None, 0.0) });
             (self.reader, self.top, self.begins) = new.ok_or("Couldn't jump there.")?;
         } else {
-            if let Some((open, kind)) = self.again.as_ref().filter(|_| self.ended) {
+            if let Some((open, kind)) = self.again.as_ref().filter(|_| self.ended && !self.joined) {
                 let s = open().and_then(|s| Song::from_source(s, kind).ok()).ok_or("Couldn't jump there.")?;
                 (self.reader, self.decoder) = (s.reader, s.decoder);
             }
-            jump(&mut self.reader, (from - self.begins).max(0.0))?;
+            let to = (from - self.begins).max(0.0);
+            jump(&mut self.reader, to)?;
         }
         self.ended = false;
         self.decoder.reset();
@@ -557,6 +584,19 @@ pub mod tests {
             let _ = std::fs::remove_file(&path);
             assert_eq!(fine.is_ok(), rate == 44_100, "{rate}");
         }
+    }
+
+    /// Such a header once ended the whole program, but only in the rough kind of jump.
+    #[test]
+    fn a_song_whose_header_knows_no_frames_can_be_jumped_in() {
+        let mut b = include_bytes!("samples/jump.mp3").to_vec();
+        b[49..53].fill(0);
+        let path = std::env::temp_dir().join(format!("termi-play-zero-{}.mp3", std::process::id()));
+        std::fs::write(&path, b).unwrap();
+        let mut s = Song::open_file(&path).unwrap();
+        let _ = (s.next(), s.seek(0.0), s.next(), s.seek(1.0), s.next());
+        drop(s);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A repeated part starts where it was marked, so a jump has to land on the very sample.

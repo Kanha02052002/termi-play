@@ -49,6 +49,7 @@ impl App {
             Page::Explore => self.explore_rows(),
             Page::YouTube => self.youtube_rows(),
             Page::Spotify => self.service_rows(Service::Spotify),
+            Page::Podcasts => self.pod_rows(),
             Page::Pc => self.pc_rows(),
             Page::Played => self.played_rows(),
             Page::Settings => self.set_rows(),
@@ -64,6 +65,9 @@ impl App {
         if p == Page::YouTube && self.set.tube.all {
             return self.tube_can_renew();
         }
+        if p == Page::Podcasts {
+            return self.pod_can_renew();
+        }
         matches!(p, Page::Home | Page::Explore | Page::YouTube | Page::Pc) || (p == Page::Spotify && self.spotify_in())
     }
 
@@ -72,13 +76,14 @@ impl App {
             Page::Home => self.exploring,
             Page::Explore => if let Some((_, v)) = &self.mood { v.is_none() } else { self.exploring },
             Page::YouTube if self.set.tube.all => self.tube_waits(),
+            Page::Podcasts => self.pod_renewing(),
             _ => p.service().is_some_and(|s| self.homing[slot(s)]),
         }
     }
 
     /// Get the page again. What is there stays until the new one has arrived.
     pub(super) fn renew(&mut self) {
-        let Mode::Page(p) = self.mode else { return self.say("Only Home, Explore, YouTube, Spotify and This PC can be refreshed.") };
+        let Mode::Page(p) = self.mode else { return self.say("Only Home, Explore, YouTube, Spotify, Podcasts and This PC can be refreshed.") };
         if !self.can_renew(p) {
             return self.say(if p == Page::Spotify { "Connect Spotify first: press i." } else { "This page is always up to date." });
         }
@@ -87,6 +92,7 @@ impl App {
         }
         match p {
             Page::Pc => self.page_job(Job::Rescan),
+            Page::Podcasts => self.pod_renew(),
             Page::Explore if self.mood.is_some() => self.page_job(Job::Again),
             Page::Home | Page::Explore => {
                 self.exploring = true;
@@ -172,7 +178,7 @@ impl App {
             o.extend(self.most.iter().take(FEW).enumerate().map(|(i, t)| Row::Song(t, From::Most(i))));
             o.push(Row::Blank);
         }
-        o.extend([head("MORE"), Row::Do(Job::Press('W'), "Describe what you want to hear".into(), None), go(Page::Pc, "This PC: downloads and your own music"), go(Page::Settings, "Settings")]);
+        o.extend([head("MORE"), Row::Do(Job::Press('W'), "Describe what you want to hear".into(), None), go(Page::Podcasts, "Podcasts"), go(Page::Pc, "This PC: downloads and your own music"), go(Page::Settings, "Settings")]);
         o.push(self.follow_link());
         o
     }
@@ -313,6 +319,7 @@ impl App {
             SetRow::Ambient => ("Ambient light", self.ambient_set().into(), "the cover's colours around the edges: off, soft or full"),
             SetRow::Speed | SetRow::Pitch | SetRow::Loop => self.practice_row(r),
             SetRow::Smart(r) => self.smart_setting(r),
+            SetRow::Talk => self.pod_speed_row(),
             SetRow::Listen => ("Listen ahead", on(s.listen == Some(true)), "listen to the music on this PC in the background, to find songs by a description"),
             SetRow::Even => self.even_row(),
             SetRow::Battery | SetRow::Metered => self.offline_setting(r),
@@ -359,6 +366,7 @@ impl App {
             SetRow::Effects => return self.next_effects(),
             SetRow::Speed | SetRow::Pitch | SetRow::Loop => return self.practice_change(r, d),
             SetRow::Focus(l) => s.focus.change(l, d),
+            SetRow::Talk => return self.pod_speed(d),
             SetRow::Turns => s.visualizer_turns = turn(["never", "song", "time"], match s.visualizer_turns.as_str() { "song" => "song", "time" => "time", _ => "never" }, v).into(),
             SetRow::Ambient => return self.next_ambient(d),
             SetRow::Smart(r) => return self.smart_change(r, d),
@@ -502,6 +510,11 @@ impl App {
         if self.mode == Mode::Lyrics {
             self.off[1] = 0;
         }
+        // An episode has neither words nor parts that are left out.
+        if t.service == Service::Podcast {
+            self.lyrics = Some(Lyrics::None);
+            return;
+        }
         if self.set.lyrics {
             self.cmds.push(Cmd::Lyrics(t.clone()));
         }
@@ -517,7 +530,7 @@ impl App {
         if !self.sounding() {
             return;
         }
-        let Some(now) = self.now().cloned() else { return };
+        let Some(now) = self.now().cloned().filter(|t| t.service != Service::Podcast) else { return };
         // While the PC slept nothing was heard.
         let secs = (ms / 1000.0).min(STEP);
         self.listened += secs * self.pace();
@@ -562,7 +575,7 @@ impl App {
         if own(&now) && next.as_ref().is_some_and(|p| own(&p.track)) {
             return;
         }
-        if let Some(p) = next.filter(|p| matches!(&self.prep, Some((t, Ready::Yes)) if *t == p.track)) {
+        if let Some(p) = next.filter(|p| p.track.service != Service::Podcast && matches!(&self.prep, Some((t, Ready::Yes)) if *t == p.track)) {
             self.faded = Some(now.id);
             self.cmds.push(Cmd::Fade(left.max(0.5) as f32));
             self.launch(Some(p.clone()), p.track, 0.0, true);
@@ -593,7 +606,7 @@ impl App {
 
     /// Similar songs may follow: wanted, and nothing repeats.
     fn goes_on(&self) -> bool {
-        self.set.endless && self.queue.repeat != Repeat::Song && !self.queue.loops()
+        self.set.endless && !self.pod_on() && self.queue.repeat != Repeat::Song && !self.queue.loops()
     }
 
     /// Another window saved songs too.
@@ -611,7 +624,10 @@ impl App {
     // ---- saving songs ----
 
     /// Save these songs; the ones from Spotify as YouTube has them.
-    pub(super) fn save_songs(&mut self, tracks: Vec<Track>, list: &str) {
+    pub(super) fn save_songs(&mut self, mut tracks: Vec<Track>, list: &str) {
+        if self.pod_out(&mut tracks) {
+            return;
+        }
         let one = (tracks.len() == 1).then(|| cut(&tracks[0].title, 40));
         let (mut new, mut ask, mut here) = (0, Vec::new(), 0);
         for t in tracks {
@@ -780,6 +796,7 @@ impl App {
             Job::Offline(j) => self.offline_job(j),
             Job::Scrobble(j) => self.scrobble_job(j),
             Job::Smart(j) => self.smart_job(j),
+            Job::Pod(j) => self.pod_job(j),
             _ => {}
         }
     }
