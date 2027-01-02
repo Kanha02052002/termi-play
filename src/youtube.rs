@@ -24,6 +24,15 @@ const LOOKUP_MB: usize = 30;
 // ---- search and lists ----
 
 pub(crate) fn ask(what: &str, body: Value, cookies: Option<&Cookies>) -> Result<Value, String> {
+    send(what, body, cookies)?.body_mut().with_config().limit(12 << 20).read_json().map_err(|_| "YouTube sent something unexpected.".into())
+}
+
+/// The same without an account, and without the parts nobody reads: pictures, menus and tracking are never held in memory.
+pub(crate) fn lean(what: &str, body: Value) -> Result<Value, String> {
+    crate::tube::light(send(what, body, None)?.body_mut().as_reader())
+}
+
+fn send(what: &str, body: Value, cookies: Option<&Cookies>) -> Result<ureq::http::Response<ureq::Body>, String> {
     let mut all = json!({"context": {"client": {"clientName": "WEB_REMIX", "clientVersion": "1.20261214.01.00", "hl": "en"}}});
     if let (Some(a), Value::Object(b)) = (all.as_object_mut(), body) {
         a.extend(b);
@@ -32,11 +41,8 @@ pub(crate) fn ask(what: &str, body: Value, cookies: Option<&Cookies>) -> Result<
     if let Some(c) = cookies {
         r = r.header("cookie", &c.header).header("authorization", c.sign()).header("x-goog-authuser", "0");
     }
-    let mut r = r.send_json(&all).map_err(|e| net::plain(&e))?;
-    if !r.status().is_success() {
-        return Err(format!("YouTube answered {}.", r.status().as_u16()));
-    }
-    r.body_mut().with_config().limit(12 << 20).read_json().map_err(|_| "YouTube sent something unexpected.".into())
+    let r = r.send_json(&all).map_err(|e| net::plain(&e))?;
+    if r.status().is_success() { Ok(r) } else { Err(format!("YouTube answered {}.", r.status().as_u16())) }
 }
 
 /// Every value stored under `key`, at any depth.

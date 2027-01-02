@@ -306,6 +306,24 @@ pub fn forget_secret(name: &str) {
     unsafe { CredDeleteW(wide(&format!("termi-play/{name}")).as_ptr(), CRED_TYPE_GENERIC, 0) };
 }
 
+/// Whether Windows says that this connection costs by the amount, has a limit, or is abroad. False when it can't say.
+pub fn metered() -> bool {
+    use windows::Win32::Networking::NetworkListManager::{INetworkCostManager, NLM_CONNECTION_COST_FIXED, NLM_CONNECTION_COST_OVERDATALIMIT, NLM_CONNECTION_COST_ROAMING, NLM_CONNECTION_COST_VARIABLE, NetworkListManager};
+    use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+    let costs = [NLM_CONNECTION_COST_FIXED, NLM_CONNECTION_COST_OVERDATALIMIT, NLM_CONNECTION_COST_ROAMING, NLM_CONNECTION_COST_VARIABLE].iter().fold(0, |all, c| all | c.0 as u32);
+    unsafe {
+        let mine = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let mut cost = 0;
+        if let Ok(m) = CoCreateInstance::<_, INetworkCostManager>(&NetworkListManager, None, CLSCTX_ALL) {
+            let _ = m.GetCost(&mut cost, std::ptr::null());
+        }
+        if mine {
+            CoUninitialize();
+        }
+        cost & costs != 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -14,6 +14,7 @@ use crate::bring;
 pub mod tube;
 mod describe;
 mod mix;
+pub mod follow;
 use crate::explore;
 use crate::history::{self, History};
 use crate::link;
@@ -194,6 +195,8 @@ pub enum Cmd {
     Unmix,
     /// A song that came in beat on beat has its own tempo from now on.
     Steady,
+    /// Followed artists: their file, and questions about them.
+    Follow(crate::follow::Order),
 }
 
 #[derive(Clone, Debug)]
@@ -256,6 +259,7 @@ pub enum Event {
     Mixing(Track, Option<f64>),
     /// It has.
     Mixed(Track),
+    Follow(crate::follow::News),
 }
 
 /// The pages of the middle pane.
@@ -365,6 +369,10 @@ pub enum Mode {
     Practice,
     /// Work and breaks in turns.
     Focus,
+    /// The followed artists.
+    Artists,
+    /// Which artist is meant.
+    Which,
 }
 
 /// What the line at the top asks for when it isn't a search.
@@ -384,6 +392,7 @@ pub enum Ask {
     RoomAddress,
     RoomName,
     Describe,
+    Artist,
 }
 
 impl Ask {
@@ -404,6 +413,7 @@ impl Ask {
             Ask::RoomAddress => "The address the room shows, then enter",
             Ask::RoomName => "The name the others see, then enter",
             Ask::Describe => "For example: calm, no singing, 2 hours",
+            Ask::Artist => "Name of an artist, then enter",
         }
     }
 }
@@ -515,6 +525,7 @@ pub enum Job {
     Focus(focus::FocusJob),
     Tube(tube::TubeJob),
     Described(Wanted),
+    Follow(follow::FollowJob),
 }
 
 /// What to do with a description.
@@ -542,6 +553,8 @@ pub enum From {
     Tube(usize),
     /// A song that a description found.
     Described(usize),
+    /// A new song of a followed artist.
+    News(usize),
 }
 
 pub enum Row<'a> {
@@ -569,11 +582,12 @@ pub enum Row<'a> {
     /// Service picture row 0 to 2 (3 is Apple Music's), name, state.
     Account(Option<Service>, String, String),
     Tube(tube::TubeRow),
+    Follow(follow::FollowRow),
 }
 
 impl Row<'_> {
     pub fn can(&self) -> bool {
-        matches!(self, Row::Song(..) | Row::Shelf(_) | Row::Fold(_) | Row::Do(..) | Row::Theme(_) | Row::Vis(_) | Row::Eq(_) | Row::Sur(_) | Row::Find | Row::Open(..) | Row::Set(_) | Row::Save(_) | Row::Tube(_))
+        matches!(self, Row::Song(..) | Row::Shelf(_) | Row::Fold(_) | Row::Do(..) | Row::Theme(_) | Row::Vis(_) | Row::Eq(_) | Row::Sur(_) | Row::Find | Row::Open(..) | Row::Set(_) | Row::Save(_) | Row::Tube(_) | Row::Follow(_))
     }
 }
 
@@ -623,6 +637,9 @@ enum Step {
     Brought(Vec<u64>, Vec<(u64, Vec<Track>)>),
     /// Songs that gave way to other copies.
     Swap(mend::Home, Vec<crate::repair::Change>),
+    /// An artist that was followed, and one that no longer is.
+    Followed(String),
+    Unfollowed(Box<crate::follow::Artist>),
 }
 
 /// The list that is copied, where to, and the songs that go in with it.
@@ -858,6 +875,7 @@ pub struct App {
     /// The focus timer, and what it did to the music.
     rounds: focus::Rounds,
     mixing: mix::Mixing,
+    pub artists: follow::Artists,
 }
 
 fn count(n: usize, one: &str) -> String {
@@ -1024,6 +1042,7 @@ impl App {
             practice: Default::default(),
             rounds: Default::default(),
             mixing: Default::default(),
+            artists: Default::default(),
             set,
             library,
             apple: Default::default(),
@@ -1245,6 +1264,8 @@ impl App {
                 Mode::Hearing => self.hear_rows(),
                 Mode::Practice => self.practice_rows(),
                 Mode::Focus => self.focus_rows(),
+                Mode::Artists => self.follow_rows(),
+                Mode::Which => self.which_rows(),
             }),
         }
     }
@@ -1375,6 +1396,7 @@ impl App {
             }
             o.push(Row::Blank);
         }
+        o.extend(self.follow_typed_row());
         o
     }
 
@@ -1529,6 +1551,9 @@ impl App {
         let open = self.own_open().map(|p| p.id).filter(|_| self.adding.len() > 1);
         o.extend(self.own.all.iter().rev().filter(|p| Some(p.id) != open).map(|p| Row::Do(Job::Into(p.id), format!("{}   {}", p.name, count(p.tracks.len(), "song")), None)));
         o.push(Row::Do(Job::NewList, "New playlist".into(), None));
+        if let [t] = &self.adding[..] {
+            o.extend([Row::Blank, self.follow_song_row(t)]);
+        }
         if self.adding.len() == 1 {
             let mut theirs = self.account_lists();
             if !theirs.is_empty() {
@@ -1882,10 +1907,11 @@ impl App {
         match r {
             Row::Song(t, From::Added(u)) => Same::Song(t.service, t.id.clone(), *u),
             // The same song can be in two lists of a page.
-            Row::Song(t, f) => Same::Song(t.service, t.id.clone(), match f { From::Recent(_) => 1, From::Most(_) => 2, From::Shelf(..) => 3, From::Tube(_) => 4, _ => 0 }),
+            Row::Song(t, f) => Same::Song(t.service, t.id.clone(), match f { From::Recent(_) => 1, From::Most(_) => 2, From::Shelf(..) => 3, From::Tube(_) => 4, From::News(_) => 5, _ => 0 }),
             Row::Do(j, ..) => Same::Job(*j),
             Row::Shelf(n) => Same::Shelf(self.shelves[*n].id.key()),
             Row::Fold(g) => Same::Fold(*g),
+            Row::Follow(f) => self.follow_same(*f, i),
             _ => Same::Other(i),
         }
     }
@@ -2151,6 +2177,8 @@ impl App {
                 self.say(format!("Took {} out again.", count(songs.len(), "song")));
             }
             Some(Step::Swap(h, done)) => self.swap_back(h, done),
+            Some(Step::Followed(id)) => self.follow_undone(id),
+            Some(Step::Unfollowed(a)) => self.follow_back(a),
             Some(Step::Brought(made, added)) => {
                 made.iter().for_each(|id| drop(self.own.remove(*id)));
                 added.iter().for_each(|(id, songs)| self.own.take_out(*id, songs));
@@ -2333,6 +2361,7 @@ impl App {
     }
 
     fn close_overlay(&mut self) {
+        self.follow_seen();
         if self.mode == Mode::AddTo {
             self.adding.clear();
         }
@@ -2432,6 +2461,7 @@ impl App {
 
     /// Remember the cursor of the page that is about to go.
     fn mind(&mut self) {
+        self.follow_seen();
         if let Mode::Page(p) = self.mode {
             self.spots[p as usize] = (self.sel[1], self.off[1]);
         }
@@ -2583,6 +2613,7 @@ impl App {
             Open(usize, usize),
             Set(SetRow),
             Tube(tube::TubeRow),
+            Follow(follow::FollowRow),
             /// A song that isn't being saved now, with its list when it should be tried again.
             Saved(Option<(Track, Option<String>)>),
         }
@@ -2599,6 +2630,7 @@ impl App {
             Some(Row::Open(s, i)) => Do::Open(*s, *i),
             Some(Row::Set(r)) => Do::Set(*r),
             Some(Row::Tube(r)) => Do::Tube(*r),
+            Some(Row::Follow(r)) => Do::Follow(*r),
             Some(Row::Save(i)) => Do::Saved(self.items.get(*i).filter(|i| !busy(&i.state)).map(|i| (i.track.clone(), matches!(i.state, save::State::Failed(_) | save::State::Stopped).then(|| i.list.clone())))),
             _ => return,
         };
@@ -2611,6 +2643,7 @@ impl App {
                     From::Upcoming(i) => self.queue.pick_upcoming(i),
                     From::Return => self.queue.next(&|_| false),
                     From::Tube(i) => self.tube_pick(&t, i),
+                    From::News(n) => self.follow_pick(n),
                     From::Recent(_) | From::Most(_) | From::Shelf(..) | From::Described(_) => self.page_list(f).and_then(|(l, i)| self.queue.pick_in_list(&l, i)),
                 };
                 if let Some(pick) = pick {
@@ -2652,6 +2685,7 @@ impl App {
             Do::Set(r @ (SetRow::Speed | SetRow::Pitch | SetRow::Loop)) => self.practice_reset(r),
             Do::Set(r) => self.set_change(r, 1),
             Do::Tube(r) => self.tube_enter(r),
+            Do::Follow(r) => self.follow_enter(r),
             Do::Saved(Some((t, Some(list)))) => self.save_songs(vec![t], &list),
             Do::Saved(Some((t, None))) => {
                 let pick = self.queue.pick_single(&t);
@@ -2807,6 +2841,7 @@ impl App {
                 self.start_link(Service::YouTube, link::App { id, secret: text });
             }
             Ask::Describe => self.described_as(text),
+            Ask::Artist => self.follow_named(text),
         }
     }
 
@@ -2965,6 +3000,7 @@ impl App {
             Job::AppleIn | Job::AppleOut => self.apple_job(j == Job::AppleIn),
             Job::Together(n) => self.together_job(n),
             Job::Hearing(j) => self.hear_job(j),
+            Job::Follow(j) => self.follow_job(j),
             j => self.page_job(j),
         }
         self.fix(1);
@@ -2988,7 +3024,7 @@ impl App {
             }
             return;
         }
-        let can = self.rows(1).get(self.sel[1]).is_some_and(|r| matches!(r, Row::Song(..) | Row::Do(Job::OpenLink, ..)));
+        let can = self.rows(1).get(self.sel[1]).is_some_and(|r| matches!(r, Row::Song(..) | Row::Do(Job::OpenLink, ..))) || self.follow_typed();
         self.want = false;
         // Enter pressed before the song of a pasted link is here means that song.
         let can = can && !(self.link_song().is_some() && self.waiting());
@@ -3418,6 +3454,7 @@ impl App {
                 }
             }
             Key::Char('x') | Key::Delete if self.leave_out() => {}
+            Key::Char('x') | Key::Delete if self.follow_drop() => {}
             Key::Char('x') | Key::Delete => match self.song() {
                 Some((t, From::Recent(_) | From::Most(_))) => {
                     self.history.forget(&t);
@@ -3561,6 +3598,7 @@ impl App {
                             self.drop_item(n);
                         }
                     }
+                    Act::Button(1, _) if self.follow_drop() => {}
                     Act::Button(..) => match self.song() {
                         Some((_, From::Added(u))) => self.remove(u),
                         Some((t, _)) => self.add(&t, false),
@@ -3902,6 +3940,7 @@ impl App {
             }
             Event::Together(n, e) => self.held(1, |a| a.together_news(n, e)),
             Event::Tones(t, c) => self.tint_news(&t, c),
+            Event::Follow(n) => self.follow_news_in(n),
             e => self.page_news(e),
         }
     }
@@ -4088,6 +4127,7 @@ impl App {
             }
         }
         self.focus_tick();
+        self.follow_tick();
         if let Some(a) = self.asked {
             let (text, link) = (self.text.trim().to_string(), self.is_link());
             let ask = !text.is_empty() && (!link || self.link_song().is_some());
@@ -4220,7 +4260,7 @@ const HELP_B: &[(&str, &str)] = &[
     ("", ""),
     ("PLAYLISTS", ""),
     ("P", "play a playlist from the start"),
-    ("o", "put the song into a playlist"),
+    ("o", "put the song into a playlist, follow its artist"),
     ("O", "copy, export, repair, delete"),
     ("B", "the best version of a song"),
     ("M", "a mix from a YouTube song"),

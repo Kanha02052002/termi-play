@@ -15,6 +15,7 @@ use crate::queue::Repeat;
 
 mod focus;
 mod tube;
+mod follow;
 
 const TAB: [super::theme::Role; 3] = [H4, H2, H6];
 const HZ: [&str; 10] = ["31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz"];
@@ -245,6 +246,8 @@ impl Draw<'_> {
             Mode::Lyrics => "Lyrics",
             Mode::Focus => "Focus",
             Mode::Describe => "Describe it",
+            Mode::Artists => "Artists you follow",
+            Mode::Which => "Which artist",
             _ => "",
         };
         // The pages side by side, where there is room for their names.
@@ -679,6 +682,8 @@ impl Draw<'_> {
             Row::Sur(e) => self.surround_row(*e, i, from, y, room, bg, sel),
             Row::Song(t, From::Tube(n)) => self.tube_song(p, i, t, *n, x, y, w, bg, sel),
             Row::Tube(e) => self.tube_row(*e, i, x, y, w, bg, sel),
+            Row::Song(t, From::News(n)) => self.follow_song(p, i, t, *n, x, y, w, bg, sel),
+            Row::Follow(f) => self.follow_row(*f, p, i, x, y, w, bg, sel),
             Row::Song(t, f) => self.song(p, i, t, *f, x, y, w, bg, sel),
         }
     }
