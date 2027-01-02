@@ -393,14 +393,23 @@ pub struct Spotify {
     pub session: Session,
     player: Arc<Player>,
     turns: Arc<Turns>,
+    /// Its songs are evened out, and what a new player needs to say otherwise.
+    even: bool,
+    way: (Feed, Sender<Msg>),
 }
 
 impl Spotify {
-    pub fn new(session: Session, feed: Feed, tx: Sender<Msg>) -> Spotify {
+    pub fn new(session: Session, feed: Feed, tx: Sender<Msg>, even: bool) -> Spotify {
+        let (player, turns) = Spotify::player(&session, feed.clone(), tx.clone(), even);
+        Spotify { session, player, turns, even, way: (feed, tx) }
+    }
+
+    /// Whether it evens out its songs is settled when a player is made.
+    fn player(session: &Session, feed: Feed, tx: Sender<Msg>, even: bool) -> (Arc<Player>, Arc<Turns>) {
         let _in = runtime().enter();
         let turns = Arc::new(Turns::default());
         let pipe = Pipe { feed: feed.clone(), turns: turns.clone(), buf: Vec::new() };
-        let config = PlayerConfig { bitrate: Bitrate::Bitrate320, normalisation: true, ..PlayerConfig::default() };
+        let config = PlayerConfig { bitrate: Bitrate::Bitrate320, normalisation: even, ..PlayerConfig::default() };
         let player = Player::new(config, session.clone(), Box::new(NoOpVolume), move || Box::new(pipe));
         let (mut events, t) = (player.get_player_event_channel(), turns.clone());
         std::thread::spawn(move || {
@@ -427,7 +436,21 @@ impl Spotify {
                 }
             }
         });
-        Spotify { session, player, turns }
+        (player, turns)
+    }
+
+    /// From the next song on. To be asked right before one is loaded: what the player was doing ends.
+    pub fn even(&mut self, on: bool) {
+        if self.even == on {
+            return;
+        }
+        let (player, turns) = Spotify::player(&self.session, self.way.0.clone(), self.way.1.clone(), on);
+        self.stop();
+        self.even = on;
+        self.turns = turns;
+        let old = std::mem::replace(&mut self.player, player);
+        // It waits for its own thread.
+        std::thread::spawn(move || drop(old));
     }
 
     pub fn load(&self, id: &str, at: f64, turn: u64) {

@@ -661,11 +661,13 @@ pub struct Play {
     tape: Tape,
     /// The tempo of a song that came in beat on beat, until it is its own again.
     pub glide: Option<crate::mix::Glide>,
+    /// The song's own gain, so that it goes with it through every fade, mix and part.
+    pub even: crate::even::Lift,
 }
 
 impl Play {
     pub fn new(at: u64) -> Play {
-        Play { stretch: Stretch::new(), tape: Tape { at, part: None, rest: None, since: 0, was: None, all: 0, tail: [[0.0; 2]; JOIN], again: false, told: false }, glide: None }
+        Play { stretch: Stretch::new(), tape: Tape { at, part: None, rest: None, since: 0, was: None, all: 0, tail: [[0.0; 2]; JOIN], again: false, told: false }, glide: None, even: crate::even::Lift::new() }
     }
 
     /// Take the part over from before a jump in the same song.
@@ -703,6 +705,7 @@ impl Play {
             }
         }
         let n = self.stretch.run(out, |b| self.tape.read(sound, b));
+        self.even.run(&mut out[..n]);
         out[n..].fill([0.0; 2]);
     }
 

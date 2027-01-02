@@ -6,6 +6,7 @@ mod browser;
 mod dsp;
 mod energy;
 mod engine;
+mod even;
 mod explore;
 mod focus;
 mod history;
@@ -269,6 +270,8 @@ fn run() -> Result<(), String> {
     mood::mark::all().open(&store::data_dir());
     main.engine.out.energy().heed(mood::mark::all());
     main.engine.out.energy().load();
+    main.engine.out.even().load();
+    main.engine.out.energy().level(&main.engine.out.even());
     if !youtube::has_tool() {
         main.app.warn(youtube::MISSING);
     }
@@ -285,6 +288,7 @@ fn run() -> Result<(), String> {
     main.app.dots = main.pictures.cell.0;
     main.app.hear.desk = main.engine.out.desk();
     main.command(Cmd::Hearing);
+    main.command(Cmd::Even);
     let keys = Mutex::new(main.tx.clone());
     main.panel = media::Panel::new(move |p| {
         let _ = keys.lock().unwrap().send(Msg::Press(p));
@@ -300,6 +304,7 @@ fn run() -> Result<(), String> {
     mood::mark::all().close();
     main.save_session(true);
     main.engine.out.energy().save();
+    main.engine.out.even().save();
     mood::all().save();
     Ok(())
 }
@@ -908,14 +913,20 @@ impl Main {
 
     fn command(&mut self, c: Cmd) {
         match c {
-            Cmd::Start(t, at) => self.engine.start(t, at),
+            Cmd::Start(t, at) => {
+                self.engine.out.even().album(self.app.album(&t));
+                self.engine.start(t, at)
+            }
             Cmd::Cancel => {
                 self.engine.fade = 0.0;
                 self.engine.cancel();
             }
             Cmd::Fade(s) => self.engine.fade = s,
             Cmd::Prepare(t) => self.engine.prepare(t),
-            Cmd::Mix(t, fade) => self.engine.mix(t, fade),
+            Cmd::Mix(t, fade) => {
+                self.engine.out.even().album(self.app.album(&t));
+                self.engine.mix(t, fade)
+            }
             Cmd::Unmix => _ = self.engine.uncue(),
             Cmd::Steady => self.engine.out.steady(),
             Cmd::Seek(at) => self.engine.seek(at),
@@ -940,6 +951,7 @@ impl Main {
             Cmd::Surround => self.engine.set_surround(&self.app.set.surround.clone()),
             Cmd::Karaoke => self.engine.out.set_karaoke(self.app.set.karaoke),
             Cmd::Hearing => self.engine.out.set_hearing(self.app.set.hearing.curves(audio::RATE)),
+            Cmd::Even => self.engine.set_even(self.app.set.even),
             Cmd::HearingTest => {
                 if let Err(e) = self.engine.test() {
                     self.app.test_lost(e);
@@ -1079,11 +1091,15 @@ impl Main {
                     let _ = tx.send(Msg::App(Event::Lyrics(t, r)));
                 });
             }
-            Cmd::Parts(t) => self.aside(move |tx| {
-                if let Ok(v) = skip::parts(&t.id, t.secs) {
-                    let _ = tx.send(Msg::App(Event::Parts(t, v)));
-                }
-            }),
+            Cmd::Parts(t) => {
+                let even = self.engine.out.even();
+                self.aside(move |tx| {
+                    if let Ok(v) = skip::parts(&t.id, t.secs) {
+                        even.parts(&t, &v);
+                        let _ = tx.send(Msg::App(Event::Parts(t, v)));
+                    }
+                })
+            }
             Cmd::Similar(t) => self.aside(move |tx| {
                 // Songs from elsewhere are looked up on YouTube first.
                 let r = if t.service == Service::YouTube { explore::similar(&t) } else {
@@ -1431,7 +1447,7 @@ impl Main {
             return s.shutdown();
         }
         self.engine.drop_spotify();
-        self.engine.spotify = Some(spotify::Spotify::new(s.clone(), self.engine.out.feed(), self.tx.clone()));
+        self.engine.spotify = Some(spotify::Spotify::new(s.clone(), self.engine.out.feed(), self.tx.clone(), self.app.set.even));
         self.app.hear(Event::Account(Service::Spotify, Account::In(name)));
         let stop = self.spotify_try.1.clone();
         self.aside(move |tx| {
@@ -1569,9 +1585,10 @@ impl Main {
             return;
         }
         self.measured = Instant::now();
-        let e = self.engine.out.energy();
+        let (e, even) = (self.engine.out.energy(), self.engine.out.even());
         self.aside(move |_| {
             e.save();
+            even.save();
             mood::all().save();
         });
     }
@@ -1580,9 +1597,12 @@ impl Main {
         if self.app.set != self.kept.0 {
             // Another window may have signed in or out since; only a change made here counts.
             if let Some(s) = store::news("config.json", &self.kept.0) {
-                let was = (self.app.set.listen, self.app.set.mixes());
+                let (was, even) = ((self.app.set.listen, self.app.set.mixes()), self.app.set.even);
                 if self.app.set.theirs(&self.kept.0, s) {
                     self.app.cmds.push(Cmd::Hearing);
+                }
+                if self.app.set.even != even {
+                    self.app.cmds.push(Cmd::Even);
                 }
                 if (self.app.set.listen, self.app.set.mixes()) != was {
                     self.app.cmds.push(Cmd::Learn);

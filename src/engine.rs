@@ -87,6 +87,8 @@ pub struct Engine {
     cue: Option<Cue>,
     /// A song that was about to come in and didn't. Its decoder waits for another turn.
     kept: Option<(Track, Player, u64)>,
+    /// Spotify's own player evens out its songs too.
+    even: bool,
     /// The speakers are left out.
     #[cfg(test)]
     deaf: bool,
@@ -277,7 +279,7 @@ impl Engine {
     pub fn new(tx: Sender<Msg>, eq: Equalizer, around: Surround, volume: u16) -> Engine {
         let out = Output::new();
         out.set_volume(volume);
-        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), asked: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, twins: Twins::default(), next: None, owed: None, again: false, later: None, copy: None, sound: 0, cue: None, kept: None, #[cfg(test)] deaf: false }
+        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), asked: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, twins: Twins::default(), next: None, owed: None, again: false, later: None, copy: None, sound: 0, cue: None, kept: None, even: false, #[cfg(test)] deaf: false }
     }
 
     /// What plays or is about to must be found again.
@@ -334,6 +336,12 @@ impl Engine {
     pub fn set_surround(&mut self, s: &Surround) {
         self.around = s.clone();
         self.out.set_surround(s);
+    }
+
+    /// Quiet and loud songs equally loud. A song that Spotify plays stays as it is, and the next one follows.
+    pub fn set_even(&mut self, on: bool) {
+        self.even = on;
+        self.out.set_even(on);
     }
 
     /// Get the speakers ready for the tones of the hearing test.
@@ -566,13 +574,14 @@ impl Engine {
         let copy = song.copy.clone().map(|c| (c, song.secs));
         // The same song can come from another file than before, and a Spotify song from YouTube isn't the same recording.
         let other = crate::mood::other(&t, song.stamp);
+        let loud = crate::even::sound(&t, song.stamp, song.copy.as_deref());
         let name = t.clone();
-        self.begin(t, copy, other, |e, turn, at| e.decoder(&name, song, stop, turn, at));
+        self.begin(t, copy, (other, loud), |e, turn, at| e.decoder(&name, song, stop, turn, at));
     }
 
     /// The same with a song that was about to come in by itself.
     fn begin_kept(&mut self, (t, player, other): (Track, Player, u64)) {
-        self.begin(t, None, other, |_, turn, at| {
+        self.begin(t, None, (other, other), |_, turn, at| {
             if let Player::YouTube(tx, _) = &player {
                 let _ = tx.send((turn, at));
             }
@@ -590,7 +599,7 @@ impl Engine {
         Player::YouTube(tx, stop)
     }
 
-    fn begin(&mut self, t: Track, copy: Option<(String, u32)>, other: u64, player: impl FnOnce(&Engine, u64, f64) -> Player) {
+    fn begin(&mut self, t: Track, copy: Option<(String, u32)>, (other, loud): (u64, u64), player: impl FnOnce(&Engine, u64, f64) -> Player) {
         let at = self.wanted.as_ref().map_or(0.0, |w| w.1);
         if !self.device(&t) {
             return self.settle();
@@ -601,9 +610,10 @@ impl Engine {
         self.sound = other;
         self.out.energy().begin(self.turn, &t, at, other);
         self.out.moods().begin(self.turn, &t, at, other);
+        self.out.level(self.turn, &t, at, loud, &self.eq, &self.around);
         // A song on this PC can be read to its end now. From the web nothing is fetched for this.
         if let Some(f) = crate::mood::file_of(&t, &self.files) {
-            self.out.energy().read(&t, f, self.out.moods().want(&t, other));
+            self.out.energy().read(&t, f, self.out.moods().want(&t, other), self.out.even().want(&t, loud));
         }
         self.told = false;
         let again = self.began();
@@ -642,7 +652,8 @@ impl Engine {
         self.out.energy().begin(self.turn, &t, at, 0);
         self.told = false;
         self.out.set_paused(false);
-        if let Some(s) = &self.spotify {
+        if let Some(s) = &mut self.spotify {
+            s.even(self.even);
             s.load(&id, at, self.turn);
         }
         self.now = Some((t.clone(), Player::Spotify));
@@ -660,6 +671,10 @@ impl Engine {
         let Some(turn) = self.out.cue(plan) else { return };
         self.out.energy().early(turn, &t, other);
         self.out.moods().early(turn, &t, other);
+        // Spotify has evened out its own.
+        if self.spotify_id(&t).is_none() {
+            self.out.level(turn, &t, 0.0, other, &self.eq, &self.around);
+        }
         let player = if let Some((_, song, stop)) = self.ready.take_if(|r| r.0 == t) {
             self.decoder(&t, song, stop, turn, 0.0)
         } else if let Some((_, player, _)) = self.kept.take_if(|k| k.0 == t) {
@@ -668,7 +683,9 @@ impl Engine {
             }
             player
         } else {
-            if let (Some(s), Some(id)) = (&self.spotify, self.spotify_id(&t)) {
+            let id = self.spotify_id(&t);
+            if let (Some(s), Some(id)) = (&mut self.spotify, id) {
+                s.even(self.even);
                 s.load(&id, 0.0, turn);
             }
             Player::Spotify
@@ -718,7 +735,7 @@ impl Engine {
         self.out.energy().came(&c.track, c.other);
         self.out.moods().came(&c.track, c.other);
         if let Some(f) = crate::mood::file_of(&c.track, &self.files) {
-            self.out.energy().read(&c.track, f, self.out.moods().want(&c.track, c.other));
+            self.out.energy().read(&c.track, f, self.out.moods().want(&c.track, c.other), self.out.even().want(&c.track, c.other));
         }
         self.now = Some((c.track.clone(), c.player));
         self.hold();
@@ -734,6 +751,7 @@ impl Engine {
         let Some(c) = self.cue.take() else { return false };
         self.out.energy().forget(c.turn);
         self.out.moods().forget(c.turn);
+        self.out.even().forget(c.turn);
         match c.player {
             Player::Spotify => {
                 self.end(Player::Spotify);
@@ -1679,6 +1697,46 @@ mod tests {
         }
         for e in ["getaddrinfo failed", "timed out", "Sign in to confirm you're not a bot", "HTTP Error 503: Service Unavailable", "something new"] {
             assert!(!hopeless(&youtube::explain(e)), "{e}");
+        }
+    }
+
+    #[test]
+    fn each_song_begins_with_its_own_gain_however_it_begins() {
+        let mut p = two("gains");
+        let (a, b) = (p.a.clone(), p.b.clone());
+        p.e.deaf = true;
+        p.e.set_even(true);
+        for (t, lufs) in [(&a, -6.0), (&b, -18.0)] {
+            p.e.out.even().learn(t, lufs, Song::stamp_of(std::fs::metadata(&*t.id)));
+        }
+        // Chosen, then another place, and then the next one on the beat.
+        p.e.ready = Some((a.clone(), Box::new(Song::open_file(Path::new(&*a.id)).unwrap()), Arc::default()));
+        p.e.start(a, 50.0);
+        assert!((p.e.out.gain() + 8.0).abs() < 0.01, "{}", p.e.out.gain());
+        p.e.seek(50.0);
+        assert!((p.e.out.gain() + 8.0).abs() < 0.01);
+        p.e.ready = Some((b.clone(), Box::new(Song::open_file(Path::new(&*b.id)).unwrap()), Arc::default()));
+        p.e.mix(b, 5.0);
+        p.go(20.0, |e| e.settling());
+        assert!(p.e.out.fading() && (p.e.out.gain() - 4.0).abs() < 0.01, "{}", p.e.out.gain());
+    }
+
+    #[test]
+    fn another_video_in_place_of_a_song_is_another_sound() {
+        let mut p = two("videos");
+        p.e.deaf = true;
+        p.e.set_even(true);
+        let (file, t) = (p.a.id.to_string(), Track { service: Service::Apple, id: "apple:9".into(), ..p.a.clone() });
+        let stamp = Song::stamp_of(std::fs::metadata(&file));
+        p.e.out.even().learn(&t, -18.0, crate::even::sound(&t, stamp, Some("v1")));
+        for (video, raised) in [(Some("v2"), false), (None, false), (Some("v1"), true)] {
+            p.e.stop();
+            let mut s = Song::open_file(Path::new(&file)).unwrap();
+            s.copy = video.map(String::from);
+            p.e.ready = Some((t.clone(), Box::new(s), Arc::default()));
+            p.e.start(t.clone(), 0.0);
+            assert!(p.e.now.as_ref().is_some_and(|n| n.0 == t));
+            assert_eq!(p.e.out.gain() > 3.9, raised, "{video:?}: {}", p.e.out.gain());
         }
     }
 }

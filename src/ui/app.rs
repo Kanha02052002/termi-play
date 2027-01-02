@@ -14,6 +14,7 @@ use crate::bring;
 pub mod tube;
 mod describe;
 mod mix;
+mod even;
 use crate::explore;
 use crate::history::{self, History};
 use crate::link;
@@ -194,6 +195,8 @@ pub enum Cmd {
     Unmix,
     /// A song that came in beat on beat has its own tempo from now on.
     Steady,
+    /// Even loudness was switched.
+    Even,
 }
 
 #[derive(Clone, Debug)]
@@ -312,6 +315,7 @@ pub enum SetRow {
     Focus(crate::focus::Length),
     Listen,
     Beat,
+    Even,
 }
 
 /// A song held by the mouse.
@@ -1494,7 +1498,7 @@ impl App {
         let mut o = vec![Row::Eq(On), Row::Eq(Preset), Row::Blank];
         o.extend((0..10).map(|b| Row::Eq(Band(b))));
         o.push(Row::Blank);
-        o.extend([self.hear_line(), Row::Blank]);
+        o.extend([self.hear_line(), Row::Set(SetRow::Even), Row::Blank]);
         o.push(Row::Head("ADVANCED".into(), String::new()));
         o.extend([Preamp, Headroom, BandWidth, Width, Balance, Limiter].map(Row::Eq));
         o.push(Row::Blank);

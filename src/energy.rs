@@ -1,6 +1,7 @@
 //! How loud a song is at each place, for the progress line. Of every song only 120 small numbers are kept, never its sound.
 use crate::audio::RATE;
 use crate::model::Track;
+use crate::even::Even;
 use crate::mood::mark::Marks;
 use crate::mood::{Item, Next, Reading, State, Todo};
 use crate::stream::Song;
@@ -173,6 +174,8 @@ struct Job {
     to: Arc<Ahead>,
     /// Tempo and mood are found out in the same go.
     mood: Option<Reading>,
+    /// And how loud the whole song is.
+    loud: Option<crate::even::Reading>,
     /// The song, whatever file it is in.
     song: u64,
 }
@@ -181,8 +184,8 @@ struct Job {
 enum Order {
     /// The song that plays. It comes before everything else.
     Play(Job),
-    /// The song that plays next, for its tempo alone.
-    Soon(Next),
+    /// The song that plays next, for its tempo and its loudness, and which sound of it was measured already.
+    Soon(Next, Option<u64>),
     /// What there is to do beside that. Takes the place of the list before.
     Idle(Todo),
 }
@@ -201,6 +204,7 @@ struct Inner {
     reader: Option<Sender<Order>>,
     /// Files that are better left alone.
     marks: Marks,
+    even: Even,
 }
 
 impl Inner {
@@ -229,7 +233,7 @@ impl Inner {
     fn order(&mut self, o: Order) -> bool {
         if self.reader.is_none() {
             let (tx, rx) = channel();
-            if std::thread::Builder::new().name("energy".into()).spawn({ let marks = self.marks.clone(); move || reader(rx, marks) }).is_ok() {
+            if std::thread::Builder::new().name("energy".into()).spawn({ let (marks, even) = (self.marks.clone(), self.even.ahead()); move || reader(rx, marks, even) }).is_ok() {
                 self.reader = Some(tx);
             }
         }
@@ -270,6 +274,11 @@ impl Energy {
     /// Files that ended the program before are left out from now on. To be told before anything is read.
     pub fn heed(&self, m: &Marks) {
         self.lock().marks = m.clone();
+    }
+
+    /// Songs that are read for something else are measured for this too. To be told before anything is read.
+    pub fn level(&self, e: &Even) {
+        self.lock().even = e.clone();
     }
 
     pub fn load(&self) {
@@ -340,29 +349,31 @@ impl Energy {
     }
 
     /// Read a song on this PC ahead of its playing, until another one begins. One thread does this for all songs, so quick switching can't pile up more.
-    /// `mood` listens along for tempo and mood, and wants the whole song.
-    pub fn read(&self, t: &Track, file: PathBuf, mood: Option<Reading>) {
+    /// `mood` listens along for tempo and mood, and `loud` for even loudness. Both want the whole song.
+    pub fn read(&self, t: &Track, file: PathBuf, mood: Option<Reading>, loud: Option<crate::even::Reading>) {
         let mut i = self.lock();
         let k = i.key(t);
         if i.ahead.as_ref().is_some_and(|a| a.key == k) {
             return;
         }
-        let first = if mood.is_some() { Some(0) } else { i.book.get(k).map_or(Some(0), |s| s.iter().position(|v| *v == 0)) };
+        let first = if mood.is_some() || loud.is_some() { Some(0) } else { i.book.get(k).map_or(Some(0), |s| s.iter().position(|v| *v == 0)) };
         let Some(first) = first else { return };
         let from = first as f64 * t.secs as f64 / STEPS as f64;
         let tap = Tap::new(k, t.secs, from);
-        if tap.is_none() && mood.is_none() {
+        if tap.is_none() && mood.is_none() && loud.is_none() {
             return;
         }
         let to = Arc::new(Ahead { key: k, stop: AtomicBool::new(false), done: AtomicBool::new(false), steps: std::array::from_fn(|_| AtomicU8::new(0)) });
-        if i.order(Order::Play(Job { file, first, from, tap, to: to.clone(), mood, song: key(t, 0) })) {
+        if i.order(Order::Play(Job { file, first, from, tap, to: to.clone(), mood, loud, song: key(t, 0) })) {
             i.ahead = Some(to);
         }
     }
 
     /// Listen to the song that plays next, for its tempo.
     pub fn soon(&self, s: Next) {
-        self.lock().order(Order::Soon(s));
+        let mut i = self.lock();
+        let known = i.even.known(s.item.key());
+        i.order(Order::Soon(s, known));
     }
 
     /// Listen to these songs when there is nothing better to do. An empty list ends it.
@@ -416,9 +427,9 @@ pub(crate) fn turn(path: &Path) -> Option<File> {
 }
 
 /// The one thread that reads files: the song that plays, then the one that comes next, then those that wait.
-fn reader(orders: Receiver<Order>, marks: Marks) {
+fn reader(orders: Receiver<Order>, marks: Marks, even: crate::even::Ahead) {
     win::behind();
-    let mut r = Reader { orders, soon: None, todo: None, turn: None, seen: HashMap::new(), marks };
+    let mut r = Reader { orders, soon: None, todo: None, turn: None, seen: HashMap::new(), marks, even };
     let mut next: Option<Order> = None;
     // How long it is quiet before something is read that isn't playing.
     let mut rest = PAUSE;
@@ -449,19 +460,20 @@ const PAUSE: Duration = Duration::from_millis(500);
 
 struct Reader {
     orders: Receiver<Order>,
-    soon: Option<Next>,
+    soon: Option<(Next, Option<u64>)>,
     todo: Option<Todo>,
     /// Held as long as this window reads ahead.
     turn: Option<File>,
     /// What was read since the start, or couldn't be, each with its stamp: a list doesn't know yet what came of it.
     seen: HashMap<u64, u64>,
     marks: Marks,
+    even: crate::even::Ahead,
 }
 
 impl Reader {
     fn keep(&mut self, o: Order) {
         match o {
-            Order::Soon(s) => self.soon = Some(s),
+            Order::Soon(s, known) => self.soon = Some((s, known)),
             Order::Idle(t) => {
                 // The list before may have said something else a moment ago.
                 t.progress.set(t.first);
@@ -504,7 +516,7 @@ impl Reader {
     /// Read one song that isn't playing. Returns the order that came in between, and how long to rest.
     fn idle(&mut self) -> (Option<Order>, Duration) {
         if let Some(s) = self.soon.take() {
-            let o = if s.now() { self.listen(&s.item).1 } else { None };
+            let o = if s.0.now() { self.listen(&s.0.item, Some(s.1)).1 } else { None };
             // Only a song that plays takes its place.
             if self.soon.is_none() && o.as_ref().is_some_and(|o| matches!(o, Order::Idle(_))) {
                 self.soon = Some(s);
@@ -547,7 +559,7 @@ impl Reader {
             t.progress.set(State::Busy);
         }
         let from = Instant::now();
-        let (did, order) = if win::fixed(&s.file) { self.listen(&s) } else { (Did::Missed, None) };
+        let (did, order) = if win::fixed(&s.file) { self.listen(&s, None) } else { (Did::Missed, None) };
         match did {
             Did::Read if s.fresh() => {
                 t.room -= 1;
@@ -564,12 +576,16 @@ impl Reader {
     }
 
     /// Listen to a file for its tempo and mood, until something else is asked for. How loud it is at each place isn't kept: thousands of songs that may never play would push out those that did.
-    fn listen(&mut self, s: &Item) -> (Did, Option<Order>) {
+    /// `soon`: it plays next, so its loudness is reason enough, unless it is that of the sound that is known.
+    fn listen(&mut self, s: &Item, soon: Option<Option<u64>>) -> (Did, Option<Order>) {
         let stamp = Song::stamp_of(std::fs::metadata(&s.file));
         if self.seen.get(&s.key()) == Some(&stamp) {
             return (Did::Read, None);
         }
-        let Some(mut mood) = s.start(stamp) else { return (Did::Knew, None) };
+        let (mut mood, mut loud) = (s.start(stamp), self.even.read(s.key(), s.other(stamp), soon.flatten()));
+        if mood.is_none() && (loud.is_none() || soon.is_none()) {
+            return (Did::Knew, None);
+        }
         let Some(hold) = self.marks.begin(s.key(), stamp) else { return (Did::Missed, None) };
         let Ok(mut song) = Song::open_file(&s.file) else {
             hold.fine();
@@ -583,17 +599,29 @@ impl Reader {
                 Err(TryRecvError::Empty) => {}
             }
             match song.next() {
-                Ok(true) => mood.add(&song.out),
+                Ok(true) => {
+                    if let Some(m) = &mut mood {
+                        m.add(&song.out);
+                    }
+                    if let Some(l) = &mut loud {
+                        l.add(&song.out);
+                    }
+                }
                 Ok(false) => break true,
                 Err(_) => break false,
             }
-            if mood.enough(song.secs) {
+            if mood.as_ref().is_some_and(|m| m.enough(song.secs)) {
                 break false;
             }
         };
         hold.fine();
         self.seen.insert(s.key(), stamp);
-        mood.end(ended);
+        if let Some(m) = mood {
+            m.end(ended);
+        }
+        if let Some(l) = loud.filter(|_| ended) {
+            l.end();
+        }
         (Did::Read, None)
     }
 }
@@ -639,6 +667,12 @@ fn read_on(job: &mut Job) -> Result<(u64, bool), String> {
         if let Some(m) = &mut job.mood {
             m.add(&song.out);
         }
+        if let Some(l) = &mut job.loud {
+            l.add(&song.out);
+        }
+    }
+    if let Some(l) = job.loud.take().filter(|_| ended) {
+        l.end();
     }
     if let Some(t) = &mut job.tap {
         t.end(&mut set);
@@ -835,25 +869,25 @@ mod tests {
         let p = wav("ahead", 30);
         let (e, t) = (Energy::default(), song("file", 30));
         e.begin(1, &t, 0.0, 0);
-        e.read(&t, p.clone(), None);
-        e.read(&t, p.clone(), None);
+        e.read(&t, p.clone(), None, None);
+        e.read(&t, p.clone(), None, None);
         // A jump in the song doesn't end it.
         e.jump(2, 9.0);
         wait(&e);
         let s = e.steps(Some(&t));
         assert!(s.iter().all(|v| *v > 0) && level(s[10]) + 4 <= level(s[100]), "{s:?}");
         // Known songs aren't read again, and the next song ends the reading of this one.
-        e.read(&t, p.clone(), None);
+        e.read(&t, p.clone(), None, None);
         assert!(e.lock().ahead.is_none());
         let u = song("other", 30);
         e.begin(3, &u, 0.0, 0);
-        e.read(&u, p.clone(), None);
+        e.read(&u, p.clone(), None, None);
         e.begin(4, &t, 0.0, 0);
         assert!(e.lock().ahead.is_none());
         std::thread::sleep(Duration::from_millis(900));
         assert_eq!(e.steps(Some(&u)), [0; STEPS]);
         // A file that isn't there.
-        e.read(&u, p.with_extension("gone"), None);
+        e.read(&u, p.with_extension("gone"), None, None);
         wait(&e);
         let _ = std::fs::remove_file(p);
     }
@@ -943,7 +977,7 @@ mod tests {
         for n in 0..50 {
             let t = song(&format!("s{n}"), 10);
             e.begin(n, &t, 0.0, 0);
-            e.read(&t, p.clone(), None);
+            e.read(&t, p.clone(), None, None);
         }
         wait(&e);
         let known = (0..50).filter(|n| e.steps(Some(&song(&format!("s{n}"), 10))) != [0; STEPS]).collect::<Vec<_>>();
@@ -971,7 +1005,7 @@ mod tests {
             let secs = Song::open_file(&f).unwrap().secs;
             let (t, before) = (song("real", secs), win::memory_mb());
             let at = std::time::Instant::now();
-            e.read(&t, f, None);
+            e.read(&t, f, None, None);
             std::thread::sleep(Duration::from_millis(700));
             println!("memory {before} MB, while reading {} MB", win::memory_mb());
             wait(&e);
