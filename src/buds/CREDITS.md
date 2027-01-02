@@ -17,6 +17,12 @@ which has read boAt's and GOBOULT's apps.
 
 Facts from PairFree (GPL-3.0, Omega-Destroyer/PairFree) and, through it, Gadgetbridge (AGPL-3.0) for the Air S, Air Pro 4 and Free Pro 3.
 
+## QCY
+
+Recorded messages of a MeloBuds N70 from OpenQCY-Desktop (MIT, Copyright (c) 2026 GiorgioRafael); notes on the MeloBuds Pro from qcy-control (MIT,
+Copyright (c) 2026 Kangarroar) and 521C (MIT, Copyright (c) 2026 521C contributors). Facts from PairFree (GPL-3.0): which models have which chip,
+JieLi's frame, and owners' reports.
+
 ## SoundPEATS
 
 OpenPeats (MIT, Copyright (c) 2026 OpenPeats contributors; github.com/Wasabules/OpenPeats): the numbers and the recorded messages of an H3.
