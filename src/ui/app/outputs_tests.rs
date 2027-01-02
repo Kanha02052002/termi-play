@@ -101,7 +101,13 @@ fn headphones_that_are_gone_pause_and_space_goes_on() {
     a.output_moved(Halt::No, None);
     assert!(a.sounding());
     a.output_moved(Halt::Unsure, None);
-    assert!(!a.sounding() && a.msg.contains("doesn't say where"));
+    assert!(!a.sounding() && a.msg.starts_with("Paused: Windows doesn't answer"));
+    // Without the switch it goes on by itself once Windows answers.
+    a.key(Key::Char(' '));
+    a.set.habits.gone = false;
+    a.cmds.clear();
+    a.output_moved(Halt::Unsure, None);
+    assert!(a.sounding() && a.cmds.is_empty() && a.msg.starts_with("Windows doesn't answer"), "{}", a.msg);
 }
 
 #[test]

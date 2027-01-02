@@ -28,6 +28,17 @@ pub struct Moved {
 
 /// Windows needs milliseconds for the answer. After this the music doesn't wait for it.
 const PATIENCE: Duration = Duration::from_secs(3);
+/// After this it is asked once more, but no more than so many questions may hang at once.
+const AGAIN: Duration = Duration::from_secs(30);
+const HANGING: usize = 3;
+
+/// Windows is being asked which speakers are in use.
+struct Question {
+    answer: Receiver<(Answer, Option<cpal::Device>)>,
+    since: Instant,
+    /// Another one was answered meanwhile. It only counts as one that hangs.
+    old: bool,
+}
 
 pub enum News {
     Started(Track),
@@ -74,10 +85,14 @@ pub struct Engine {
     told: bool,
     /// None: ask at once.
     checked: Option<Instant>,
-    /// The answer to which speakers are in use, while Windows is asked, and since when.
-    asked: Option<(Receiver<(Answer, Option<cpal::Device>)>, Instant)>,
-    /// It takes too long, so the music didn't wait for it.
+    /// The oldest one first.
+    asked: Vec<Question>,
+    /// It takes too long, and that was told.
     tired: bool,
+    /// The output that was told of when the headphones were gone, while nobody can say which one it is.
+    left: Option<String>,
+    /// An output that took long and didn't open: how often, and when it is tried again.
+    stuck: Option<(String, usize, Instant)>,
     outputs: Arc<dyn place::World>,
     /// Where the music plays, as far as that is known.
     here: Option<Place>,
@@ -318,7 +333,7 @@ impl Engine {
     pub fn new(tx: Sender<Msg>, eq: Equalizer, around: Surround, volume: u16) -> Engine {
         let out = Output::new();
         out.set_volume(volume);
-        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Some(Instant::now()), asked: None, tired: false, outputs: Arc::new(place::Windows), here: None, go: None, unsure: None, volume, capped: false, guard: false, apart: false, moved: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, twins: Twins::default(), next: None, owed: None, again: false, later: None, copy: None, sound: 0, cue: None, kept: None, even: false, #[cfg(test)] deaf: false }
+        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Some(Instant::now()), asked: Vec::new(), tired: false, left: None, stuck: None, outputs: Arc::new(place::Windows), here: None, go: None, unsure: None, volume, capped: false, guard: false, apart: false, moved: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, twins: Twins::default(), next: None, owed: None, again: false, later: None, copy: None, sound: 0, cue: None, kept: None, even: false, #[cfg(test)] deaf: false }
     }
 
     /// What plays or is about to must be found again.
@@ -1036,17 +1051,29 @@ impl Engine {
         }
         if (self.now.is_some() || desk.on() || self.apart || self.out.broken()) && self.checked.is_none_or(|c| c.elapsed() > Duration::from_millis(wait)) {
             self.checked = Some(Instant::now());
-            if self.asked.is_none() {
-                let (tx, rx) = std::sync::mpsc::channel();
-                (self.asked, self.tired) = (Some((rx, Instant::now())), false);
+            let waits = self.asked.iter().rfind(|q| !q.old).is_some_and(|q| q.since.elapsed() < AGAIN);
+            if !waits && self.asked.len() < HANGING {
+                let (tx, answer) = std::sync::mpsc::channel();
+                self.asked.push(Question { answer, since: Instant::now(), old: false });
                 let (w, here) = (self.outputs.clone(), self.here.clone());
                 let _ = std::thread::Builder::new().name("speakers".into()).stack_size(512 << 10).spawn(move || tx.send((place::ask(here.as_ref(), &*w), w.device())));
             }
         }
         let was = self.here.as_ref().filter(|h| self.guard && h.private() && self.out.plays_on(&h.id)).is_some();
-        match self.asked.as_ref().map(|a| (a.0.try_recv(), a.1.elapsed())) {
-            Some((Ok((a, device)), _)) => {
-                self.asked = None;
+        let mut answer = None;
+        self.asked.retain(|q| match q.answer.try_recv() {
+            Ok(a) => {
+                if !q.old {
+                    answer = Some(a);
+                }
+                false
+            }
+            Err(e) => e == std::sync::mpsc::TryRecvError::Empty,
+        });
+        match answer {
+            Some((a, device)) => {
+                self.asked.iter_mut().for_each(|q| q.old = true);
+                self.tired = false;
                 let elsewhere = self.out.elsewhere(a.id.as_ref());
                 if elsewhere {
                     desk.lose();
@@ -1064,22 +1091,32 @@ impl Engine {
                 }
                 self.unsure = self.unsure.filter(|_| strange).or(strange.then(Instant::now));
                 let waits = self.unsure.is_some_and(|s| s.elapsed() < PATIENCE);
-                let gone = was && a.gone;
+                // Told once: whoever goes on then isn't stopped again.
+                let gone = was && a.gone && (a.id.is_none() || self.left != a.id);
+                if known || a.id.is_none() {
+                    self.left = None;
+                } else if gone {
+                    self.left = a.id.clone();
+                }
                 let needed = key.is_some() || elsewhere || self.out.held() || self.capped;
                 self.go = a.id.filter(|_| needed && !waits).map(|id| (id, !strange, device));
                 if gone || needed {
                     self.moved = Some(Moved { halt: if gone { Halt::Gone } else { Halt::No }, key });
                 }
             }
-            Some((Err(std::sync::mpsc::TryRecvError::Disconnected), _)) => self.asked = None,
-            // Nobody knows where it would be heard, so it stays silent, and paused. The answer may still come.
-            Some((_, since)) if since > PATIENCE && !self.tired && (self.out.broken() || self.out.held()) => {
+            // Nobody knows where it would be heard, so it stays silent. The answer may still come.
+            None if !self.tired && (self.out.broken() || self.out.held()) && self.asked.iter().any(|q| !q.old && q.since.elapsed() > PATIENCE) => {
                 self.tired = true;
                 self.go = None;
                 self.moved = Some(Moved { halt: Halt::Unsure, key: None });
             }
             _ => {}
         }
+    }
+
+    /// Whether nothing is heard because Windows doesn't say where the sound goes.
+    pub fn silent(&self) -> bool {
+        self.tired && (self.out.broken() || self.out.held())
     }
 
     /// Let the sound go where Windows plays now. Volume and equalizer are right by now, and it is paused if it has to be.
@@ -1097,10 +1134,18 @@ impl Engine {
             return self.out.set_hold(false);
         }
         // Windows isn't asked here. Should it have gone elsewhere since, that is noticed right afterwards.
-        if let Some(d) = device.filter(|_| self.now.is_some()) {
-            if self.out.open_known(d, id, &self.eq, &self.around) == Ok(true) {
+        // While one hangs, each try stops the screen for 2 s, so there are fewer and fewer of them.
+        let rests = self.stuck.as_ref().is_some_and(|s| s.0 == id && Instant::now() < s.2);
+        if let Some(d) = device.filter(|_| self.now.is_some() && !rests) {
+            let begun = Instant::now();
+            let opened = self.out.open_known(d, id.clone(), &self.eq, &self.around);
+            if opened == Ok(true) {
                 self.checked = None;
             }
+            self.stuck = (opened.is_err() && begun.elapsed() > Duration::from_secs(1)).then(|| {
+                let n = self.stuck.take().filter(|s| s.0 == id).map_or(0, |s| s.1 + 1);
+                (id, n, Instant::now() + Duration::from_secs([2, 10, 30][n.min(2)]))
+            });
         }
         self.out.set_hold(false);
     }
@@ -1230,7 +1275,7 @@ mod tests {
         e.checked = None;
         for _ in 0..2000 {
             e.watch();
-            if e.asked.is_none() || e.moved.is_some() {
+            if e.asked.iter().all(|q| q.old) || e.moved.is_some() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -1300,7 +1345,7 @@ mod tests {
         e.watch();
         assert!(e.moved.is_none());
         let Some(long) = Instant::now().checked_sub(PATIENCE * 2) else { return };
-        e.asked.as_mut().unwrap().1 = long;
+        e.asked[0].since = long;
         e.watch();
         assert_eq!(e.moved.take(), Some(Moved { halt: Halt::Unsure, key: None }));
         // It stays silent, and Windows isn't asked on this thread.
@@ -1308,6 +1353,76 @@ mod tests {
         assert!(e.out.broken() && e.out.plays_on("wasapi:head"));
         e.watch();
         assert!(e.moved.is_none(), "told once, and no second thread is started");
+    }
+
+    /// It says nothing the first times, then that these are speakers, and never more about them.
+    struct Sleepy(std::sync::atomic::AtomicUsize, usize);
+
+    impl place::World for Sleepy {
+        fn id(&self) -> Option<String> {
+            if self.0.fetch_add(1, Relaxed) < self.1 {
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            Some("wasapi:speakers".into())
+        }
+        fn look(&self) -> Option<crate::buds::output::Output> {
+            None
+        }
+        fn there(&self, _: &str) -> bool {
+            false
+        }
+        fn rest(&self) {}
+    }
+
+    #[test]
+    fn windows_is_asked_again_when_a_question_hangs() {
+        let Some(long) = Instant::now().checked_sub(AGAIN * 2) else { return };
+        for hangs in [1, 9] {
+            let (mut e, _outs) = in_headphones(false, false);
+            e.outputs = Arc::new(Sleepy(Default::default(), hangs));
+            e.out.break_off();
+            let (mut told, mut most) = (0, 0);
+            for _ in 0..6 {
+                e.checked = None;
+                e.watch();
+                most = most.max(e.asked.len());
+                e.asked.iter_mut().for_each(|q| q.since = long);
+                told += e.moved.take_if(|m| m.halt == Halt::Unsure).is_some() as u32;
+                if e.moved.is_some() {
+                    break;
+                }
+                assert!(told == 0 || e.silent());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(told, 1);
+            if hangs == 1 {
+                assert!(e.moved.take().is_some_and(|m| m.halt == Halt::No), "the second question is answered");
+                e.follow();
+                assert!(e.out.plays_on("wasapi:speakers") && !e.silent());
+            } else {
+                assert!(most == HANGING && e.silent(), "{most}");
+            }
+        }
+    }
+
+    #[test]
+    fn headphones_that_are_gone_are_told_once() {
+        let (mut e, outs) = in_headphones(true, true);
+        let halts = |e: &mut Engine| {
+            let m = asks(e).map(|m| m.halt);
+            e.follow();
+            m
+        };
+        for _ in 0..2 {
+            e.outputs = Arc::new(Sleepy(Default::default(), 0));
+            e.out.break_off();
+            assert_eq!([halts(&mut e), halts(&mut e), halts(&mut e)], [Some(Halt::Gone), Some(Halt::No), Some(Halt::No)]);
+            assert!(e.out.held());
+            // They are back, and the next time it is told again.
+            e.outputs = outs.clone();
+            assert_eq!(halts(&mut e), Some(Halt::No));
+            assert!(!e.out.held() && e.out.plays_on("wasapi:head"));
+        }
     }
 
     #[test]

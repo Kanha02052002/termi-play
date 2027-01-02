@@ -101,8 +101,16 @@ impl App {
     pub fn output_moved(&mut self, halt: Halt, key: Option<String>) {
         self.outputs.ears = Ears::default();
         if halt != Halt::No && (self.more || self.sounding() || self.means_to_play() || self.room_plays()) {
-            self.set_playing(false);
-            self.say(if halt == Halt::Gone { "Paused: the headphones are gone. Press space to go on." } else { "Paused: Windows doesn't say where the sound goes. Press space to go on." });
+            // Without the switch it only stays silent, and is heard again with the answer.
+            let pause = halt == Halt::Gone || self.set.habits.gone;
+            if pause {
+                self.set_playing(false);
+            }
+            match halt {
+                Halt::Gone => self.say("Paused: the headphones are gone. Press space to go on."),
+                _ if pause => self.say("Paused: Windows doesn't answer. Press space, and the music goes on when it does."),
+                _ => self.no_answer(),
+            }
         }
         let Some(key) = key else { return };
         let s = &mut self.set;
@@ -118,6 +126,11 @@ impl App {
         if self.set.habits.last != was.1 {
             self.cmds.push(Cmd::Save);
         }
+    }
+
+    /// It plays, and nothing is heard.
+    pub fn no_answer(&mut self) {
+        self.say("Windows doesn't answer. The music goes on when it does; if not, restart TermiPlay.");
     }
 
     // ---- time left ----

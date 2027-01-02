@@ -973,6 +973,8 @@ impl Main {
                 self.engine.out.set_paused(p);
                 if p {
                     win::trim();
+                } else if self.engine.silent() {
+                    self.app.no_answer();
                 }
             }
             Cmd::Volume(v) => self.engine.set_volume(v),
