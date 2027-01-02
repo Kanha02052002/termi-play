@@ -1,6 +1,6 @@
 'use strict';
 const root = document.documentElement, S = window.SCREENS, W = S.w, H = S.h;
-const calm = matchMedia('(prefers-reduced-motion: reduce)');
+const calm = matchMedia('(prefers-reduced-motion: reduce)'), narrow = matchMedia('(max-width: 860px), (max-width: 53em)');
 const $ = (q, e = document) => e.querySelector(q), all = (q, e = document) => [...e.querySelectorAll(q)];
 const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
 const smooth = v => { v = clamp(v); return v * v * (3 - 2 * v); };
@@ -115,7 +115,8 @@ class View {
     const c = this.x, { cw, ch } = this, p = this.look.pens[pen], [kind, a, b, d] = name.split(' '), X = x * cw, Y = y * ch;
     c.fillStyle = p.fg;
     if (kind === 'Line') {
-      const on = a / 10 * cw, thick = ch / 5, thin = ch / 14;
+      // Thicker where the song is loud, when that is known.
+      const on = a / 10 * cw, thin = ch * (b ? [.1, .1, .2, .2, .3, .3, .4, .4][b - 1] : 1 / 14), thick = Math.max(ch * (b ? [.2, .2, .3, .3, .4, .4, .5, .6][b - 1] : .2), b ? thin + 2 : 0);
       c.fillRect(X, Y + (ch - thick) / 2, on, thick);
       c.globalAlpha = .35;
       c.fillRect(X + on, Y + (ch - thin) / 2, cw * w - on, thin);
@@ -160,7 +161,8 @@ class Lens {
     this.cam = this.goal = null;
   }
   aim(el) {
-    const [x, y, w] = el.dataset.view.split(',').map(Number), which = +el.dataset.to, wear = el.dataset.wear ? dress(el.dataset.wear) : look;
+    // On phones a wide view would be too small to read, so there may be a nearer one.
+    const [x, y, w] = (narrow.matches && el.dataset.near || el.dataset.view).split(',').map(Number), which = +el.dataset.to, wear = el.dataset.wear ? dress(el.dataset.wear) : look;
     this.goal = { x, y, w };
     if (!this.cam || calm.matches) this.cam = { ...this.goal };
     if (which !== this.view.which || wear.name !== this.view.look.name) this.view.paint(wear, which, 280);
@@ -192,7 +194,7 @@ function drawBars(b, t, dt) {
   x.clearRect(0, 0, w, h);
   const cw = Math.max(26, innerWidth / 34), ch = cw * .62, n = Math.ceil(w / cw), left = k.getBoundingClientRect().left, beat = (t * 1.7) % 1;
   // The part of a hero bar that is hidden behind the window still counts as height.
-  const hidden = k.closest('.full') && innerWidth > 860 ? 192 : 0, rise = calm.matches ? 1 : 1 - (1 - clamp((t - b.born) / .7)) ** 4;
+  const hidden = k.closest('.full') && !narrow.matches ? 192 : 0, rise = calm.matches ? 1 : 1 - (1 - clamp((t - b.born) / .7)) ** 4;
   b.kick *= Math.exp(-dt * 5);
   for (let i = 0; i < n; i++) {
     const u = i / n, shift = b.far ? 2.4 : 0;
@@ -380,32 +382,41 @@ const steps = all('.walk li'), verse = all('.verse p'), links = all('.top nav a,
   const b = document.createElement('button');
   b.type = 'button';
   b.setAttribute('aria-label', $('h3', s).textContent);
-  b.onclick = () => { const r = s.getBoundingClientRect(), y = scrollY + r.top + (innerWidth > 860 ? r.height / 2 - innerHeight / 2 : 20 - innerHeight * .6); if (calm.matches) scrollTo(0, y); else glide(y); };
+  b.onclick = () => { held = null; const r = s.getBoundingClientRect(), y = scrollY + r.top + (!narrow.matches ? r.height / 2 - innerHeight / 2 : 20 - innerHeight * .6); if (calm.matches) scrollTo(0, y); else glide(y); };
   const tell = on => { $('.name').textContent = $('h3', on ? s : step).textContent; };
-  b.onpointerenter = b.onfocus = () => tell(true);
+  b.onpointerenter = () => tell(true);
+  // By keyboard, the strip brings it into view. A touch must not move it away from the finger.
+  b.onfocus = () => { tell(true); if (b.matches(':focus-visible')) centre(b); };
   b.onpointerleave = b.onblur = () => tell(false);
   return $('.place').appendChild(b);
 }), apart = $('.apart');
 let step = null, line = -2, part = -2;
+// An entry becomes the current one. One that was chosen with a button stays until the page is scrolled on.
+let held = null;
+function centre(dot) { const strip = dot.parentElement; strip.scrollLeft = dot.offsetLeft - strip.offsetLeft - (strip.clientWidth - dot.offsetWidth) / 2; }
+function enter(at) {
+  step = at;
+  steps.forEach((s, i) => { s.classList.toggle('now', s === at); if (s === at) dots[i].setAttribute('aria-current', 'step'); else dots[i].removeAttribute('aria-current'); });
+  tour.aim(at);
+  $('.name').textContent = $('h3', at).textContent;
+  // Where they don't all fit, the strip moves along.
+  centre(dots[steps.indexOf(at)]);
+}
 function follow() {
   played.style.transform = `scaleX(${clamp(scrollY / Math.max(1, root.scrollHeight - innerHeight))})`;
   // On phones the picture covers the upper half, so the text below it counts.
-  const mid = innerHeight * (innerWidth > 860 ? .55 : .66);
+  const mid = innerHeight * (!narrow.matches ? .55 : .66);
   const at = steps.findLast(s => s.getBoundingClientRect().top < mid) || steps[0];
-  if (at !== step) {
-    step = at;
-    steps.forEach((s, i) => { s.classList.toggle('now', s === at); if (s === at) dots[i].setAttribute('aria-current', 'step'); else dots[i].removeAttribute('aria-current'); });
-    tour.aim(at);
-    $('.name').textContent = $('h3', at).textContent;
-  }
+  if (held !== null && Math.abs(scrollY - held) > 40) held = null;
+  if (at !== step && held === null) enter(at);
   const sung = verse.findLastIndex(p => p.getBoundingClientRect().top < innerHeight * .62);
   if (sung !== line) { line = sung; verse.forEach((p, i) => { p.classList.toggle('sung', i <= sung); p.classList.toggle('now', i === sung); }); apart.dataset.line = sung; }
   const here = parts.findLastIndex(p => p.getBoundingClientRect().top < innerHeight * .4);
   if (here !== part) { part = here; links.forEach(a => a.hash === links[here]?.hash ? a.setAttribute('aria-current', 'true') : a.removeAttribute('aria-current')); }
 }
 
-const vis = $('.vis');
-all('.tries button').forEach(b => { b.onclick = () => { all('.tries button').forEach(o => o.setAttribute('aria-pressed', o === b)); vis.dataset.to = b.dataset.to; tour.aim(step = vis); }; });
+// An entry with more than one picture.
+all('.swap').forEach(s => { const tries = all('.tries button', s); tries.forEach(b => { b.onclick = () => { tries.forEach(o => o.setAttribute('aria-pressed', o === b)); s.dataset.to = b.dataset.to; if (b.dataset.view) { s.dataset.view = b.dataset.view; s.dataset.near = b.dataset.near || ''; } held = scrollY; enter(s); }; }); });
 
 // Each credit shows what came of it.
 const credits = all('.credits dl div');
@@ -460,7 +471,7 @@ function tick(ms) {
   }
   follow();
   if (!calm.matches) {
-    if (!paused && scrollY < innerHeight * 1.5 && innerWidth > 860) {
+    if (!paused && scrollY < innerHeight * 1.5 && !narrow.matches) {
       // The text drifts, and the bars sink behind the window, the far ones faster.
       words.style.transform = `translate3d(0, ${scrollY * .14}px, 0)`;
       for (const b of layers) b.canvas.style.transform = `translate3d(0, ${Math.min(scrollY * (b.far ? .34 : .18), 190)}px, 0)`;
@@ -519,7 +530,7 @@ ready.finally(() => {
   credit(credits[0]);
   all('[data-logo]').forEach(c => c.getContext('2d').drawImage(signs[c.dataset.logo], 0, 0, 48, 48));
   follow();
-  if (innerWidth <= 860) all('.pan').forEach(p => { p.scrollLeft = p.scrollWidth * .225; });
+  if (narrow.matches) all('.pan').forEach(p => { p.scrollLeft = p.scrollWidth * .225; });
   // Only now may anything hide, so a page whose script failed shows everything.
   waiting.forEach(e => { e.classList.add('wait'); arrive.observe(e); });
   root.classList.add('js');
