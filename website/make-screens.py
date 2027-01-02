@@ -1,4 +1,4 @@
-"""Packs the screens drawn by TermiPlay itself for the website.
+"""Packs the screens drawn by TermiPlay itself for the website: the first one in screens.js, the others in screens-more.js.
 
   SCREENS=screens.json cargo test export_screens -- --ignored
   python website/make-screens.py screens.json
@@ -48,8 +48,20 @@ def packed(frames):
     return {"text": text, "runs": first["runs"], "pics": first["pics"], "later": later}
 
 
-groups = [{"themes": g["themes"], "colors": g["colors"], "screens": [packed(s) for s in g["screens"]]} for g in d["groups"]]
+# Drawn by the program, but not on the page now.
+UNUSED = {15, 16}
+groups = [{"themes": g["themes"], "colors": g["colors"], "screens": [None if i in UNUSED else packed(s) for i, s in enumerate(g["screens"])]} for g in d["groups"]]
 out = {"w": W, "h": H, "dots": d["dots"], "signs": {k: png(v) for k, v in d["signs"].items()}, "groups": groups}
-to = pathlib.Path(__file__).with_name("screens.js")
-to.write_text("// Made by make-screens.py from TermiPlay's own drawing code.\nwindow.SCREENS = " + json.dumps(out, ensure_ascii=False, separators=(",", ":")) + ";\n", encoding="utf8", newline="\n")
-print(to, to.stat().st_size, "gzip", len(zlib.compress(to.read_bytes(), 9)))
+more = [g["screens"][1:] for g in groups]
+for g in groups:
+    del g["screens"][1:]
+
+
+def write(name, to, what):
+    to = pathlib.Path(__file__).with_name(to)
+    to.write_text(f"// Made by make-screens.py from TermiPlay's own drawing code.\nwindow.{name} = " + json.dumps(what, ensure_ascii=False, separators=(",", ":")) + ";\n", encoding="utf8", newline="\n")
+    print(to, to.stat().st_size, "gzip", len(zlib.compress(to.read_bytes(), 9)))
+
+
+write("SCREENS", "screens.js", out)
+write("MORE_SCREENS", "screens-more.js", more)
