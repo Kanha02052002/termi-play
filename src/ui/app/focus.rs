@@ -26,6 +26,8 @@ struct Aside {
     sleep: Option<Sleep>,
     undo: Vec<Step>,
     heard: (f64, bool),
+    /// The same for sending it.
+    listen: Option<crate::scrobble::Listen>,
     /// The repeated part of its song.
     part: Option<super::practice::Marked>,
     /// Where the list of the break says it is from.
@@ -526,7 +528,7 @@ impl App {
         }
         let sleep = self.sleep.take_if(|s| *s == Sleep::AfterSong);
         let undo = self.queue_steps();
-        self.rounds.aside.push(Aside { queue, at: self.at, next: self.pending.take(), sleep, undo, part, heard: (self.listened, self.counted), key, stays: false, stopped: false });
+        self.rounds.aside.push(Aside { queue, at: self.at, next: self.pending.take(), sleep, undo, part, heard: (self.listened, self.counted), listen: self.scrobble.now.take(), key, stays: false, stopped: false });
         self.silence();
         self.launch(None, first, 0.0, true);
     }
@@ -552,6 +554,7 @@ impl App {
             self.rounds.modes = Some((own.key, self.queue.shuffle, self.queue.repeat));
         }
         self.queue = own.queue;
+        self.scrobble.now = own.listen;
         self.steps_back(own.undo);
         for (t, first) in added.iter().map(|t| (t, false)).chain(one.iter().map(|t| (t, true))) {
             self.queue.add(t, first);
@@ -594,10 +597,10 @@ impl App {
 
     /// What the program goes on with next time: never the break's list, but what the user chose, and the queues that wait.
     pub(super) fn focus_session(&self) -> Session {
-        let part = |q: &Queue, at: f64| Session { added: q.added.clone(), context: q.context.clone(), now: q.playing().cloned(), at, shuffle: q.shuffle, repeat: q.repeat, looped: true, work: None, left: self.room_left(q), listens: Vec::new() };
+        let part = |q: &Queue, at: f64, l: Option<&crate::scrobble::Listen>| Session { added: q.added.clone(), context: q.context.clone(), now: q.playing().cloned(), at, shuffle: q.shuffle, repeat: q.repeat, looped: true, work: None, left: self.room_left(q), listen: self.scrobble_kept(l, q, at), left_heard: self.scrobble_left(q) };
         let (mut s, rest) = match self.rounds.aside.split_last() {
             Some((own, rest)) if self.lent() && !self.picked() => {
-                let mut s = part(&own.queue, own.at);
+                let mut s = part(&own.queue, own.at, own.listen.as_ref());
                 let uid = s.added.iter().map(|e| e.uid).max().unwrap_or(0);
                 let mut here: Vec<_> = self.added_here().into_iter().chain(self.extra()).zip(uid + 1..).map(|(track, uid)| crate::queue::Entry { uid, track }).collect();
                 if self.extra().is_some() {
@@ -608,14 +611,19 @@ impl App {
             }
             _ => {
                 // In a room it is what the guest put aside, never the room's.
-                let (q, at) = self.room_kept().unwrap_or((&self.queue, self.at));
-                (part(q, at), &self.rounds.aside[..])
+                let (q, at, l) = self.room_kept().unwrap_or((&self.queue, self.at, self.scrobble.now.as_ref()));
+                (part(q, at, l), &self.rounds.aside[..])
             }
         };
         for a in rest {
-            s.work = Some(Box::new(Session { work: s.work.take(), ..part(&a.queue, a.at) }));
+            s.work = Some(Box::new(Session { work: s.work.take(), ..part(&a.queue, a.at, a.listen.as_ref()) }));
         }
         s
+    }
+
+    /// What was heard of the songs that wait.
+    pub(super) fn focus_listens(&mut self) -> impl Iterator<Item = &mut crate::scrobble::Listen> {
+        self.rounds.aside.iter_mut().filter_map(|a| a.listen.as_mut())
     }
 
     /// Let go of lists from there in the queues that wait, too.
@@ -635,7 +643,8 @@ impl App {
             (queue.shuffle, queue.repeat) = (s.shuffle, s.repeat);
             queue.restore(s.added, s.context, s.now);
             self.room_restore(s.left);
-            self.rounds.aside.insert(0, Aside { queue, at: s.at.max(0.0), next: None, sleep: None, undo: Vec::new(), part: None, heard: (0.0, false), key: String::new(), stays: true, stopped: false });
+            self.scrobble_restore(None, s.left_heard);
+            self.rounds.aside.insert(0, Aside { queue, at: s.at.max(0.0), next: None, sleep: None, undo: Vec::new(), part: None, heard: (0.0, false), listen: s.listen, key: String::new(), stays: true, stopped: false });
             work = s.work;
         }
     }

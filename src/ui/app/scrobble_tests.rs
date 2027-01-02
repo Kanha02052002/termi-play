@@ -6,13 +6,18 @@ fn song(id: &str, secs: u32) -> Track {
 }
 
 fn playing(secs: u32) -> App {
-    let mut a = App::new(Settings::default(), Library { saved: vec![song("a", secs), song("b", 200)], ..Default::default() }, 7);
+    started(song("a", secs))
+}
+
+/// This song plays, and song "b" comes after it.
+fn started(t: Track) -> App {
+    let mut a = App::new(Settings::default(), Library { saved: vec![t.clone(), song("b", 200)], ..Default::default() }, 7);
     a.resize(160, 42);
     a.clock = 1_800_000_000;
     a.open_list(0);
     a.go(1);
     a.key(Key::Enter);
-    a.hear(Event::Started(song("a", secs)));
+    a.hear(Event::Started(t));
     a.cmds.clear();
     a
 }
@@ -303,33 +308,45 @@ fn a_long_song_that_was_sent_is_not_sent_again_after_breaking_off() {
     assert_eq!(s.waiting(), ["Song a"]);
 }
 
-#[test]
-fn private_stays_with_a_song_through_a_break() {
-    let s = Shared::new();
-    let mut w = Win::new(&s);
+/// A list of its own plays in breaks.
+fn calm(w: &mut Win) {
     let id = w.a.own.create("Calm");
-    for i in 0..3 {
+    for i in 0..30 {
         w.a.own.add(id, &song(&format!("calm{i}"), 300));
     }
     w.a.show_own();
     w.a.set.focus.list = Some(id);
-    let turn = |w: &mut Win, text: &str| {
-        w.a.key(Key::Char('N'));
-        choose(&mut w.a, text);
-        w.a.key(Key::Esc);
-        w.pass(8);
-    };
-    w.private(true);
-    w.pass(60);
-    turn(&mut w, "Start");
-    turn(&mut w, "Take the break now");
-    assert_eq!(&*w.a.now().unwrap().id, "calm0");
-    w.private(false);
-    w.pass(5);
-    turn(&mut w, "Back to work now");
-    assert_eq!(&*w.a.now().unwrap().id, "a");
-    w.pass(120);
-    assert!(w.waiting().is_empty(), "{:?}", w.waiting());
+}
+
+fn turn(w: &mut Win, text: &str) {
+    w.a.key(Key::Char('N'));
+    choose(&mut w.a, text);
+    w.a.key(Key::Esc);
+    w.pass(8);
+}
+
+#[test]
+fn private_stays_with_a_song_through_a_break() {
+    // Also through one with many songs.
+    for songs in [0, 25] {
+        let s = Shared::new();
+        let mut w = Win::new(&s);
+        calm(&mut w);
+        w.private(true);
+        w.pass(60);
+        turn(&mut w, "Start");
+        turn(&mut w, "Take the break now");
+        assert_eq!(&*w.a.now().unwrap().id, "calm0");
+        w.private(false);
+        for _ in 0..songs {
+            w.press('n');
+            w.pass(3);
+        }
+        turn(&mut w, "Back to work now");
+        assert_eq!(&*w.a.now().unwrap().id, "a");
+        w.pass(120);
+        assert!(w.waiting().is_empty(), "{songs}: {:?}", w.waiting());
+    }
 }
 
 #[test]
@@ -348,20 +365,30 @@ fn private_only_in_the_break_is_no_matter_for_the_song_of_the_work() {
     assert_eq!(w.waiting(), ["Song a"]);
 }
 
-/// Joins a room that plays another song, and returns its number.
-fn in_a_room(w: &mut Win) {
+/// Joins a room that plays this song, and returns its number.
+fn joins(w: &mut Win, id: &str, at: f64) -> u32 {
     w.a.key(Key::Char('C'));
     w.a.together_job(together::Near::Join);
     w.a.paste("acde fghj kmnp qrtw");
     w.a.key(Key::Enter);
     let n = w.a.cmds.iter().filter_map(|c| if let Cmd::Together(n, _) = c { Some(*n) } else { None }).next_back().unwrap();
     w.a.hear(Event::Together(n, Told::In));
-    let t = Track { id: "00000000070".into(), ..song("r", 200) };
-    w.a.hear(Event::Together(n, Told::Now(Moment { turn: 1, song: Song::of(&t), at: 60.0, when: Instant::now(), playing: true, loads: false, next: Vec::new() })));
+    w.a.key(Key::Esc);
+    room_plays(w, n, 1, id, at);
+    n
+}
+
+fn room_plays(w: &mut Win, n: u32, turn: u64, id: &str, at: f64) {
+    w.a.hear(Event::Together(n, Told::Now(Moment { turn, song: Song::of(&song(id, 200)), at, when: Instant::now(), playing: true, loads: false, next: Vec::new() })));
     w.a.advance(800.0, &[0.0; BANDS]);
     w.a.together_step(Instant::now(), None);
     w.obey();
-    assert_eq!(&*w.a.now().unwrap().id, "00000000070");
+    assert_eq!(&*w.a.now().unwrap().id, id);
+    assert!(w.a.sounding());
+}
+
+fn in_a_room(w: &mut Win) {
+    joins(w, "00000000070", 60.0);
 }
 
 #[test]
@@ -488,4 +515,100 @@ fn the_page_without_and_with_somebody() {
     choose(&mut a, "Paste the API key");
     a.paste(&"a1".repeat(16));
     assert!(!text(&a).contains("a1a1"), "the key is shown as dots");
+}
+
+#[test]
+fn private_stays_with_a_song_through_a_long_room() {
+    let s = Shared::new();
+    let mut w = Win::new(&s);
+    w.private(true);
+    w.pass(60);
+    let n = joins(&mut w, "00000000070", 10.0);
+    w.private(false);
+    for i in 1..26 {
+        w.pass(5);
+        room_plays(&mut w, n, i + 1, &format!("{:011}", 70 + i), 10.0);
+    }
+    w.a.together_job(together::Near::Leave);
+    w.obey();
+    w.press('n');
+    assert_eq!((&*w.a.now().unwrap().id, w.a.at), ("a", 60.0));
+    w.pass(135);
+    assert!(w.waiting().is_empty(), "{:?}", w.waiting());
+}
+
+#[test]
+fn a_room_starts_its_songs_anew() {
+    let s = Shared::new();
+    let id = "00000000070";
+    let mut w = Win::of(started(song(id, 200)), &s);
+    w.pass(90);
+    let n = joins(&mut w, id, 60.0);
+    w.pass(20);
+    assert!(w.waiting().is_empty(), "what was heard before the room doesn't belong to it");
+    w.pass(85);
+    assert_eq!(w.waiting().len(), 1);
+    // The room plays it once more.
+    room_plays(&mut w, n, 2, id, 0.3);
+    w.pass(105);
+    assert_eq!(w.waiting().len(), 2);
+}
+
+#[test]
+fn the_session_says_nothing_about_listening_unless_somebody_is_signed_in() {
+    let saved = |a: &App| serde_json::to_string(&a.session()).unwrap();
+    let times = |a: &App| saved(a).matches("\"spans\":[[").count();
+    let on = State { names: [Some("ana".into()), None], ..Default::default() };
+    let mut a = playing(200);
+    for s in [None, Some(State::default())] {
+        if let Some(s) = s {
+            a.hear(Event::Scrobble(News::State(s)));
+        }
+        pass(&mut a, 10);
+        assert!(!saved(&a).contains("\"spans\":["), "never turned on");
+    }
+    let mut a = playing(200);
+    a.hear(Event::Scrobble(News::State(on.clone())));
+    pass(&mut a, 20);
+    assert_eq!(times(&a), 1);
+    // One that was skipped doesn't go on.
+    a.key(Key::Char('n'));
+    a.hear(Event::Started(song("b", 200)));
+    pass(&mut a, 20);
+    assert_eq!(times(&a), 1);
+    let was = a.session();
+    a.job(Job::ClearPlayed);
+    assert!(times(&a) == 0 && !a.session().same(&was), "it is written");
+    assert!(pass(&mut a, 150).is_empty(), "forgotten is not sent");
+    assert_eq!(times(&a), 0);
+    // Signing out, also in the middle of a break and a room, leaves nothing.
+    let s = Shared::new();
+    for room in [false, true] {
+        let mut w = Win::of(playing(200), &s);
+        w.a.hear(Event::Scrobble(News::State(on.clone())));
+        calm(&mut w);
+        w.pass(30);
+        if room {
+            in_a_room(&mut w);
+        } else {
+            turn(&mut w, "Start");
+            turn(&mut w, "Take the break now");
+        }
+        assert_eq!(times(&w.a), 1, "room {room}");
+        w.a.hear(Event::Scrobble(News::State(State::default())));
+        assert!(!saved(&w.a).contains("\"spans\":["), "room {room}");
+        w.a.hear(Event::Scrobble(News::State(on.clone())));
+        assert_eq!(times(&w.a), 0, "room {room}");
+    }
+}
+
+#[test]
+fn signing_in_says_whether_private_is_on() {
+    for (private, text) in [(true, "Private is on"), (false, "Private is off")] {
+        let mut a = playing(200);
+        a.scrobble.busy[0] = true;
+        a.hear(Event::Scrobble(News::State(State { names: [Some("ana".into()), None], private, ..Default::default() })));
+        a.hear(Event::Scrobble(News::In(Site::ListenBrainz)));
+        assert!(a.msg.contains(text), "{}", a.msg);
+    }
 }

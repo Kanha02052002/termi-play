@@ -359,7 +359,7 @@ fn signing_out_deletes_the_login_and_its_songs() {
     for t in [TOKEN, SECRET, "session-of-bob", "Title 1", "ana"] {
         assert!(!b.windows(t.len()).any(|w| w == t.as_bytes()), "{t} can be read");
     }
-    let s = f.place.sign_out(ListenBrainz).unwrap();
+    let s = f.place.sign_out(ListenBrainz).unwrap().0;
     assert_eq!((s.names, s.waiting), ([None, Some("bob".into())], [0, 5]));
     assert!(!f.deliver(ListenBrainz, &mut Line::default()).0 && f.got().is_empty());
     f.place.sign_out(LastFm).unwrap();
@@ -601,4 +601,88 @@ fn without_a_login_there_is_nothing_to_switch() {
     f.place.change(|k| k.private = true).unwrap();
     assert!(files(&f).is_empty());
     assert!(matches!(&says(&f, &[Order::Look])[..], [News::State(s)] if *s == State::default()), "the page learns that nobody is signed in");
+}
+
+/// Nobody else can use this file while it is held.
+fn hold(p: &std::path::Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).share_mode(0).open(p).unwrap()
+}
+
+/// A window of its own: what it says to an order, within a while.
+struct One(Desk, std::sync::mpsc::Receiver<News>, std::sync::mpsc::Sender<News>);
+
+impl One {
+    fn new(f: &Fake) -> One {
+        let (tx, rx) = channel();
+        let mut o = One(Desk::at(f.place.clone()), rx, tx);
+        o.says(Order::Look);
+        o
+    }
+    fn says(&mut self, o: Order) -> Vec<News> {
+        let tx = Mutex::new(self.2.clone());
+        self.0.order(o, move |n| _ = tx.lock().unwrap().send(n));
+        let first = self.1.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        std::iter::once(first).chain(self.1.try_iter()).collect()
+    }
+}
+
+fn trouble(n: &[News]) -> String {
+    n.iter().filter_map(|n| if let News::Trouble(t) = n { Some(t.as_str()) } else { None }).collect::<Vec<_>>().join("|")
+}
+
+#[test]
+fn a_song_that_waited_in_memory_never_goes_to_somebody_else() {
+    let now = seconds();
+    // Who signs in afterwards, when by the clock of the PC, and whether the song was private.
+    for (who, since, private) in [("eve", now, false), ("eve", now + 5000, false), ("ana", now, true)] {
+        let f = fake(|_, _| Some((503, "", String::new()))).with(&[ListenBrainz], 0);
+        let mut w = One::new(&f);
+        if private {
+            w.says(Order::Private(true, now - 900));
+        }
+        let held = hold(&f.place.file);
+        assert!(!trouble(&w.says(Order::Heard(Play { spans: vec![(now - 500, now - 300)], ..play(1) }))).is_empty());
+        drop(held);
+        // In another window.
+        f.place.change(|k| (k.logins, k.private, k.periods, k.plays) = ([None, None], false, Vec::new(), Vec::new())).unwrap();
+        f.place.keep(ListenBrainz, Login { name: who.into(), since, ..login(ListenBrainz) }, &AtomicBool::new(false)).unwrap();
+        w.says(Order::Look);
+        assert_eq!(f.state().waiting, [0, 0], "{who} {since} {private}");
+    }
+    // It is kept for whoever heard it.
+    let f = fake(|_, _| Some((503, "", String::new()))).with(&[ListenBrainz], 0);
+    let mut w = One::new(&f);
+    let held = hold(&f.place.file);
+    w.says(Order::Heard(play(1)));
+    drop(held);
+    w.says(Order::Look);
+    assert_eq!(f.state().waiting, [1, 0]);
+}
+
+#[test]
+fn signed_out_is_told_though_a_damaged_file_stays() {
+    let f = fake(|_, _| None).with(&[ListenBrainz], 0);
+    let bad = f.place.file.with_extension("damaged");
+    std::fs::write(&bad, b"token").unwrap();
+    let held = hold(&bad);
+    let told = One::new(&f).says(Order::Out(ListenBrainz));
+    drop(held);
+    assert!(trouble(&told).contains("couldn't be deleted"));
+    assert!(told.iter().any(|n| matches!(n, News::State(s) if *s == State::default())), "the page learns it");
+}
+
+#[test]
+fn private_that_cannot_be_written_yet_is_written_later() {
+    let f = fake(|_, _| None).with(&[ListenBrainz], 0);
+    let mut w = One::new(&f);
+    let held = hold(&f.place.file);
+    assert_eq!(trouble(&w.says(Order::Private(true, 5))), "Private is on here. It is saved as soon as the file is free.");
+    drop(held);
+    // By itself, without another order.
+    assert!((0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        f.state().private
+    }));
 }

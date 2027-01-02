@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
@@ -30,6 +30,8 @@ const DAY: u64 = 24 * 60 * 60;
 /// Times in which private was on are kept for so long, and a song that took longer isn't sent.
 const KEEP: u64 = 8 * DAY;
 const PERIODS: usize = 100;
+/// What couldn't be written is tried again after this time.
+const RETRY: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(10) };
 /// Stretches in which one song was heard.
 const SPANS: usize = 32;
 /// How long the user may take in the browser.
@@ -88,7 +90,7 @@ pub struct Listen {
     pub id: Arc<str>,
     /// Seconds of the song, without what was repeated.
     pub heard: f64,
-    /// It was handed over, and counts only once.
+    /// It was handed over and counts only once, or it was forgotten and is never sent.
     pub sent: bool,
     pub spans: Vec<(u64, u64)>,
 }
@@ -96,6 +98,11 @@ pub struct Listen {
 impl Listen {
     pub fn new(t: &Track) -> Listen {
         Listen { service: t.service, id: t.id.clone(), heard: 0.0, sent: false, spans: Vec::new() }
+    }
+
+    /// Nothing about when or how long stays, only that it isn't sent.
+    pub fn forget(&mut self) {
+        (self.heard, self.sent, self.spans) = (0.0, true, Vec::new());
     }
 
     pub fn of(&self, t: &Track) -> bool {
@@ -205,7 +212,14 @@ struct Kept {
     more: Map<String, Value>,
 }
 
+/// Whose logins these are: a name, and when it signed in.
+type Who = [Option<(String, u64)>; 2];
+
 impl Kept {
+    fn who(&self) -> Who {
+        self.logins.each_ref().map(|l| l.as_ref().map(|l| (l.name.clone(), l.since)))
+    }
+
     fn state(&self) -> State {
         State {
             names: self.logins.each_ref().map(|l| l.as_ref().map(|l| l.name.clone())),
@@ -246,13 +260,34 @@ impl Kept {
         self.private || self.periods.iter().any(|p| spans.iter().any(|s| s.0 <= p.1 && p.0 <= s.1))
     }
 
+    /// What couldn't be written at once comes with the logins of that time, as far as they were known.
+    fn take(&mut self, o: &Order, then: Option<&Who>) {
+        let now = self.who();
+        match o {
+            Order::Heard(p) => self.add_for(p, then),
+            // Nobody switches off what somebody else switched on.
+            Order::Private(false, _) if then.is_some_and(|t| !(0..2).any(|i| t[i].is_some() && t[i] == now[i])) => {}
+            Order::Private(on, at) => self.switch(*on, *at),
+            _ => {}
+        }
+    }
+
+    #[cfg(test)]
     fn add(&mut self, p: &Play) {
+        self.add_for(p, None);
+    }
+
+    fn add_for(&mut self, p: &Play, then: Option<&Who>) {
         let (Some(began), Some(end)) = (p.spans.first().map(|s| s.0), p.spans.last().map(|s| s.1)) else { return };
         if self.secret(&p.spans) || began + KEEP - DAY < end {
             return;
         }
-        // A sign-in later than the whole song only means that the clock was set back.
-        let to = self.logins.each_ref().map(|l| l.as_ref().is_some_and(|l| l.since <= began || l.since > end));
+        let (who, clock) = (self.who(), seconds());
+        let to = [0, 1].map(|i| who[i].as_ref().is_some_and(|w| {
+            let known = then.map(|t| &t[i]);
+            // A sign-in that is still to come only means that the clock was set back. For a song that waited that holds only if the login is surely the same.
+            known.is_none_or(|k| k.is_none() || *k == who[i]) && (w.1 <= began || (w.1 > clock && known != Some(&None)))
+        }));
         let (title, artist) = (clean(&p.title), clean(p.artist.strip_suffix(" - Topic").unwrap_or(&p.artist)));
         // Both services want a title and an artist.
         if to == [false; 2] || title.is_empty() || artist.is_empty() {
@@ -519,13 +554,13 @@ impl Place {
         if kept { Ok(state) } else { Err("Stopped.".into()) }
     }
 
-    fn sign_out(&self, s: Site) -> Result<State, String> {
+    /// Also says when something else with a login couldn't be deleted.
+    fn sign_out(&self, s: Site) -> Result<(State, Option<String>), String> {
         let state = self.change(|k| {
             k.logins[s as usize] = None;
             k.done(s, |_| true);
         })?.1;
-        self.sweep()?;
-        Ok(state)
+        Ok((state, self.sweep().err()))
     }
 
     /// A damaged file and one that was never finished can hold a login too.
@@ -784,48 +819,7 @@ impl Desk {
                 let (place, wake) = (self.place.clone(), self.wake.clone());
                 let tx = self.orders.get_or_insert_with(|| {
                     let (tx, rx) = channel();
-                    std::thread::spawn(move || {
-                        // Songs and switches that couldn't be written yet, in their order: a switch that got lost would send a private song.
-                        let mut late: Vec<Order> = Vec::new();
-                        let mut said = None;
-                        for o in rx {
-                            let out = if let Order::Out(s) = o { Some(s) } else { None };
-                            if matches!(o, Order::Heard(_) | Order::Private(..)) {
-                                late.push(o);
-                            }
-                            let r = place.change(|k| late.iter().for_each(|o| match o {
-                                Order::Heard(p) => k.add(p),
-                                Order::Private(on, at) => k.switch(*on, *at),
-                                _ => {}
-                            }));
-                            if r.is_ok() {
-                                late.clear();
-                            } else if late.len() > PERIODS {
-                                // Songs are given up first.
-                                let i = late.iter().position(|o| matches!(o, Order::Heard(_))).unwrap_or(0);
-                                late.remove(i);
-                            }
-                            let r = out.map_or_else(|| r.map(|r| r.1), |s| place.sign_out(s));
-                            place.told(&*tell);
-                            match r {
-                                Ok(state) => {
-                                    said = None;
-                                    let waits = state.waiting != [0; 2];
-                                    tell(News::State(state));
-                                    if waits {
-                                        rouse(&wake, &place, &tell, None);
-                                    }
-                                }
-                                // The same isn't said with every song.
-                                Err(e) => {
-                                    if said.as_ref() != Some(&e) {
-                                        tell(News::Trouble(e.clone()));
-                                    }
-                                    said = Some(e);
-                                }
-                            }
-                        }
-                    });
+                    std::thread::spawn(move || keeper(&rx, &place, &wake, &tell));
                     tx
                 });
                 let _ = tx.send(o);
@@ -849,6 +843,81 @@ impl Desk {
                 Err(e) => tell(News::Failed(s, e)),
             }
         });
+    }
+}
+
+/// Writes down what the orders say, one after the other.
+fn keeper(rx: &Receiver<Order>, place: &Place, wake: &Mutex<Option<Sender<Option<Site>>>>, tell: &Tell) {
+    // Songs and switches that couldn't be written yet, in their order, and whose logins they belong to: a switch that got lost would send a private song.
+    let mut late: Vec<(Order, Who)> = Vec::new();
+    let mut who = Who::default();
+    let mut said = None;
+    loop {
+        let o = if late.is_empty() { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { rx.recv_timeout(RETRY) };
+        let o = match o {
+            Ok(o) => o,
+            Err(RecvTimeoutError::Timeout) => Order::Look,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let r = place.change(|k| {
+            late.iter().for_each(|(o, w)| k.take(o, Some(w)));
+            k.take(&o, None);
+            k.who()
+        });
+        let r = r.map(|(w, state)| {
+            late.clear();
+            who = w;
+            (state, None)
+        });
+        let r = match o {
+            Order::Out(s) => {
+                let r = place.sign_out(s);
+                if r.is_ok() {
+                    who[s as usize] = None;
+                }
+                r
+            }
+            _ => r,
+        };
+        place.told(&**tell);
+        match r {
+            Ok((state, left)) => {
+                said = None;
+                let waits = state.waiting != [0; 2];
+                tell(News::State(state));
+                if let Some(e) = left {
+                    tell(News::Trouble(e));
+                }
+                if waits {
+                    rouse(wake, place, tell, None);
+                }
+            }
+            Err(e) => {
+                let mut e = e;
+                if e == NEWER {
+                    // Trying again doesn't help, and nothing is sent.
+                    late.clear();
+                } else {
+                    if let Order::Private(on, _) = o {
+                        said = None;
+                        e = format!("Private is {} here. It is saved as soon as the file is free.", if on { "on" } else { "off" });
+                    }
+                    if matches!(o, Order::Heard(_) | Order::Private(..)) {
+                        late.push((o, who.clone()));
+                    }
+                    if late.len() > PERIODS {
+                        // Songs are given up first.
+                        let i = late.iter().position(|o| matches!(o.0, Order::Heard(_))).unwrap_or(0);
+                        late.remove(i);
+                    }
+                }
+                // The same isn't said with every song.
+                if said.as_ref() != Some(&e) {
+                    tell(News::Trouble(e.clone()));
+                }
+                said = Some(e);
+            }
+        }
     }
 }
 

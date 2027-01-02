@@ -4,8 +4,6 @@ use crate::scrobble::{Listen, News, Order, Play, Secret, Site, State, check};
 
 /// Songs must be longer than this, in seconds.
 const SHORT: u32 = 30;
-/// Songs that were interrupted and may go on.
-const PAST: usize = 20;
 
 #[derive(Default)]
 pub struct Scrobble {
@@ -15,9 +13,12 @@ pub struct Scrobble {
     failed: [Option<String>; 2],
     /// Last.fm's key, until its secret is there too.
     key: String,
-    /// The song that plays, and those that were interrupted, the latest last.
-    now: Option<Listen>,
-    past: Vec<Listen>,
+    /// What was heard of the song that plays. That of one that a break or a room interrupted is kept with its queue.
+    pub(super) now: Option<Listen>,
+    /// The same of songs that were left in the middle, by their number in the queue.
+    pub(super) left: Vec<(u64, Listen)>,
+    /// The session had some of that, and whether somebody is signed in isn't known yet.
+    unsure: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -35,12 +36,16 @@ impl App {
 
     /// This song starts at `at`. One that goes on keeps what was heard of it before, and when.
     pub(super) fn scrobble_start(&mut self, t: &Track, at: f64) {
-        let s = &mut self.scrobble;
-        s.past.extend(s.now.take());
-        let was = s.past.iter().position(|l| l.of(t)).map(|i| s.past.remove(i));
-        s.now = Some(was.filter(|_| at > 0.0).unwrap_or_else(|| Listen::new(t)));
-        let over = s.past.len().saturating_sub(PAST);
-        s.past.drain(..over);
+        if at <= 0.0 || !self.scrobble.now.as_ref().is_some_and(|l| l.of(t)) {
+            self.scrobble.now = Some(Listen::new(t));
+        }
+    }
+
+    /// The song with this number in the queue starts. One that was left in the middle goes on.
+    pub(super) fn scrobble_back(&mut self, uid: Option<u64>) {
+        if let Some(i) = self.scrobble.left.iter().position(|l| Some(l.0) == uid) {
+            self.scrobble.now = Some(self.scrobble.left.remove(i).1);
+        }
     }
 
     /// The same song plays once more from its start, and may count once more.
@@ -50,31 +55,47 @@ impl App {
         }
     }
 
-    /// For the next start of the program.
-    pub(super) fn scrobble_kept(&self) -> Vec<Listen> {
-        self.scrobble.past.iter().chain(&self.scrobble.now).cloned().collect()
+    /// For the next start of the program: only what goes on then, and only while somebody is signed in.
+    pub(super) fn scrobble_kept(&self, l: Option<&Listen>, q: &Queue, at: f64) -> Option<Listen> {
+        l.filter(|l| self.scrobble_saves() && at > 0.0 && q.playing().is_some_and(|t| l.of(t))).cloned()
     }
 
-    pub(super) fn scrobble_restore(&mut self, l: Vec<Listen>) {
-        self.scrobble.past = l;
+    pub(super) fn scrobble_left(&self, q: &Queue) -> Vec<(u64, Listen)> {
+        self.scrobble.left.iter().filter(|l| self.scrobble_saves() && q.added.iter().any(|e| e.uid == l.0 && l.1.of(&e.track))).cloned().collect()
+    }
+
+    fn scrobble_saves(&self) -> bool {
+        self.scrobble.unsure || self.scrobble.state.names.iter().any(Option::is_some)
+    }
+
+    pub(super) fn scrobble_restore(&mut self, now: Option<Listen>, left: Vec<(u64, Listen)>) {
+        self.scrobble.unsure |= now.is_some() || !left.is_empty() || self.focus_listens().next().is_some();
+        self.scrobble.left.extend(left);
+        if now.is_some() {
+            self.scrobble.now = now;
+        }
+    }
+
+    /// Nothing about what was heard until now is kept. Songs of which a part is forgotten are never sent: it may have been private.
+    pub(super) fn scrobble_forget(&mut self) {
+        self.scrobble.now.iter_mut().chain(self.scrobble.left.iter_mut().map(|l| &mut l.1)).for_each(Listen::forget);
+        self.room_listen().into_iter().for_each(Listen::forget);
+        self.focus_listens().for_each(Listen::forget);
     }
 
     /// This song was heard for so many seconds more. Whether any of it was private is decided where all windows write it down.
     pub(super) fn scrobble_along(&mut self, now: &Track, secs: f64) {
-        if !self.scrobble.now.as_ref().is_some_and(|l| l.of(now)) {
-            self.scrobble_start(now, self.at.max(0.1));
-        }
         let more = if self.looping() { 0.0 } else { secs * self.pace() };
         let clock = self.clock;
-        let Some(l) = &mut self.scrobble.now else { return };
+        let Some(l) = self.scrobble.now.as_mut().filter(|l| !l.sent && l.of(now)) else { return };
         l.now(clock, secs);
         l.heard += more;
         // A length of 0 isn't known, and then 4 minutes were heard.
-        if l.sent || !history::counts(now.secs, l.heard) || (1..=SHORT).contains(&now.secs) {
+        if !history::counts(now.secs, l.heard) || (1..=SHORT).contains(&now.secs) {
             return;
         }
         l.sent = true;
-        let spans = l.spans.clone();
+        let spans = std::mem::take(&mut l.spans);
         let album = if now.service == Service::Local { self.music.iter().find(|m| m.path.to_str() == Some(&*now.id)).map(|m| m.album.clone()) } else { None };
         self.cmds.push(Cmd::Scrobble(Order::Heard(Play { title: now.title.to_string(), artist: now.artist.to_string(), album: album.unwrap_or_default(), secs: now.secs, spans })));
     }
@@ -206,12 +227,21 @@ impl App {
 
     pub(super) fn scrobble_news(&mut self, n: News) {
         match n {
-            News::State(s) => self.held(1, |a| a.scrobble.state = s),
+            News::State(s) => {
+                self.scrobble.unsure = false;
+                if s.names.iter().all(Option::is_none) {
+                    self.scrobble_forget();
+                }
+                self.held(1, |a| a.scrobble.state = s);
+            }
             // Stopped in the moment in which it was done.
             News::In(s) if !self.scrobble.busy[s as usize] => self.cmds.push(Cmd::Scrobble(Order::Out(s))),
             News::In(s) => {
                 self.held(1, |a| (a.scrobble.busy[s as usize], a.scrobble.failed[s as usize]) = (false, None));
-                self.say(format!("Signed in to {}. What you play is sent there from the next song on.", s.name()));
+                self.say(match self.scrobble.state.private {
+                    true => format!("Signed in to {}. Private is on, so nothing is sent until you turn it off.", s.name()),
+                    false => format!("Signed in to {}. What you play is sent there from the next song on. Private is off.", s.name()),
+                });
             }
             News::Failed(s, e) => {
                 self.held(1, |a| (a.scrobble.busy[s as usize], a.scrobble.failed[s as usize]) = (false, Some(e.clone())));

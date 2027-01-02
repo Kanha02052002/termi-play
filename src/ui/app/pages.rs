@@ -721,6 +721,7 @@ impl App {
             }
             Job::ClearPlayed => {
                 self.history.clear();
+                self.scrobble_forget();
                 self.show_history();
                 self.cmds.push(Cmd::SaveHistory);
                 self.say("The history is empty.");

@@ -1062,7 +1062,7 @@ impl App {
         self.queue.restore(s.added, context, s.now);
         self.room_restore(s.left);
         self.focus_restore(s.work);
-        self.scrobble_restore(s.listens);
+        self.scrobble_restore(s.listen, s.left_heard);
         if let Some(t) = self.now().cloned() {
             // A song that was all but over starts again.
             self.at = if t.secs > 0 && s.at > t.secs as f64 - 5.0 { 0.0 } else { s.at.max(0.0) };
@@ -1076,7 +1076,7 @@ impl App {
     }
 
     pub fn session(&self) -> Session {
-        Session { listens: self.scrobble_kept(), ..self.focus_session() }
+        self.focus_session()
     }
 
     pub fn now(&self) -> Option<&Track> {
@@ -3663,6 +3663,7 @@ impl App {
         match e {
             Event::Started(t) => {
                 let Some(p) = self.pending.take_if(|p| p.track == t) else { return };
+                self.scrobble_back(p.pick.as_ref().and_then(Pick::uid));
                 self.room_song_is_back(p.pick.as_ref());
                 let replaces = p.pick.as_ref().is_some_and(|k| self.queue.replaces(k));
                 let skipped = self.held(0, |a| p.pick.map_or(0, |k| a.queue.commit(k)));
