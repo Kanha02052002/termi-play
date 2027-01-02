@@ -30,9 +30,14 @@ struct FastPair {
 }
 
 impl FastPair {
+    /// A message, or only its first four bytes when it is too long to mean anything.
     fn heard(&mut self, state: &mut State) {
         match (self.message[0], self.message[1]) {
-            (DEVICE, BATTERY) => self.battery = self.message[4..].to_vec(),
+            (DEVICE, BATTERY) => {
+                self.battery = self.message[4..].to_vec();
+                // What is no longer told is gone.
+                (state.left, state.right, state.case, state.whole) = (None, None, None, None);
+            }
             // They tell each change, so while they answer the last battery holds.
             (DEVICE, PARTS) => {}
             _ => return,
@@ -68,6 +73,7 @@ impl Talk for FastPair {
             let length = u16::from_be_bytes([high, low]) as usize;
             if length > LONGEST {
                 self.skip = length;
+                self.heard(state);
             } else if self.message.len() < 4 + length {
                 continue;
             } else {

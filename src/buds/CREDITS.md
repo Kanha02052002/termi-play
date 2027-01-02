@@ -55,7 +55,7 @@ their switches.
 - [bose-rfcomm](https://github.com/kaledcorona/bose-rfcomm), MIT, documentation CC BY 4.0, Copyright (c) 2026 Kaled Corona-Romero: recorded messages of a QC35, product numbers.
 - [PairFree](https://github.com/Omega-Destroyer/PairFree), GPL-3.0: only facts (product numbers, what each bit means, when the strength can be changed). No code, comments or structure.
 
-Left out: the earbuds of 2024 (another language, one source), the strength inside a mode of one's own (it would change the stored mode), spatial audio, and the service `00000000-deca-fade-deca-deafdecacaff` (it is for Apple devices).
+Left out: the earbuds of 2024 (another language, one source), the strength inside a mode of one's own (nobody has looked whether that changes the stored mode), spatial audio, and the service `00000000-deca-fade-deca-deafdecacaff` (it is for Apple devices).
 
 ## EarFun
 
@@ -154,10 +154,11 @@ A switch is used when two of them agree on its number and values for a model. Le
 
 ## Sennheiser (`sennheiser.rs`)
 
-- [momentum-control](https://github.com/Ariazonaa/momentum-control), MIT, Copyright (c) 2026 Ariazonaa: commands, order of the steps, presets, recorded messages of a MOMENTUM 4 and a MOMENTUM 5.
+- [momentum-control](https://github.com/Ariazonaa/momentum-control), MIT, Copyright (c) 2026 Ariazonaa: commands, order of the steps, recorded messages of a MOMENTUM 4 and a MOMENTUM 5.
 - [momentum-5-control](https://github.com/Asfax03L/momentum-5-control), MIT or Apache-2.0, Copyright (c) 2026 Asfax03L: noise control of the MOMENTUM 5.
 - [m4-ctl](https://github.com/flyingmetaspace/m4-ctl), MIT, Copyright (c) 2026 flyingmetaspace: compared with, for the MOMENTUM 4.
-- [sen-control](https://github.com/3ig/sen-control), Apache-2.0, Copyright Sen Control contributors: compared with.
+- [omarchy-momentum4](https://github.com/DanSmith888/omarchy-momentum4), MIT, Copyright (c) 2026 Daniel Smith: the values of the eight presets, which the other projects carry too.
+- [sen-control](https://github.com/3ig/sen-control), Apache-2.0, Copyright Sen Control contributors: the presets in this form, batteries of the earphones, which noise control each model has. It is based on [omarchy-momentumctl](https://github.com/timmo001/omarchy-momentumctl), Apache-2.0.
 - Only facts (numbers, layouts, values), because they have no licence: [sennheiser-control](https://github.com/xndbogdan/sennheiser-control), [hdb630-control-macos](https://github.com/hatemosphere/hdb630-control-macos), [sennheiser-desktop-client](https://github.com/Oein/sennheiser-desktop-client).
 - [PairFree](https://github.com/Omega-Destroyer/PairFree), GPL-3.0: only facts (names of models, which noise control each has). No code, comments or structure.
 
