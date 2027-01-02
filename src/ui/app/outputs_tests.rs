@@ -54,7 +54,7 @@ fn an_earphone_taken_out_pauses_and_goes_on() {
     assert!(a.sounding() && a.cmds.contains(&Cmd::Pause(false)));
     // Anything that is pressed leaves the rest to the user.
     type Do = fn(&mut App);
-    let all: [(&str, Do); 5] = [("a key", |a| a.key(Key::Down)), ("a click", |a| a.click(Act::Key(Key::Char('U')), 0.0)), ("a media key", |a| a.set_playing(false)), ("a jump", |a| a.jump(5.0)), ("the other output", |a| a.output_moved(false, None))];
+    let all: [(&str, Do); 5] = [("a key", |a| a.key(Key::Down)), ("a click", |a| a.click(crate::ui::app::Act::Key(Key::Char('U')), 0.0)), ("a media key", |a| a.set_playing(false)), ("a jump", |a| a.jump(5.0)), ("the other output", |a| a.output_moved(false, None))];
     for (name, press) in all {
         wear(&mut a, [true, true], 5000.0);
         wear(&mut a, [false, true], 5000.0);

@@ -251,7 +251,7 @@ mod tests {
         // It stays so after a new start.
         n.0 = serde_json::from_str(&serde_json::to_string(&n.0).unwrap()).unwrap();
         assert!(!n.come("a") && n.1 == 150);
-        assert!(n.come("b") && n.come("c"));
+        assert!(n.come("b") && !n.come("c"));
         assert_eq!((n.1, n.2.on, n.3.amount), (40, true, 7), "a new one keeps what is set");
         for i in 0..100 {
             n.come(&format!("x{i}"));

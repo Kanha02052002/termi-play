@@ -1185,7 +1185,7 @@ mod tests {
         assert!(e.out.feed().push(e.turn, &[0.1; 88200]));
         e.out.pretend("wasapi:head");
         e.checked = None;
-        assert!(answer(&mut e).is_some_and(|m| !m.gone && m.key.is_some()));
+        assert!(asks(&mut e).is_some_and(|m| !m.gone && m.key.is_some()));
         (e, outs)
     }
 
@@ -1196,7 +1196,7 @@ mod tests {
     }
 
     /// What is told after Windows was asked once.
-    fn answer(e: &mut Engine) -> Option<Moved> {
+    fn asks(e: &mut Engine) -> Option<Moved> {
         e.checked = None;
         for _ in 0..2000 {
             e.watch();
@@ -1223,7 +1223,7 @@ mod tests {
             e.out.pull(&mut rest, &mut tone, &mut out);
             assert!(out.iter().all(|x| *x == 0.0));
             assert!((e.out.position() - at).abs() < 0.02, "{} {at}", e.out.position());
-            let m = answer(&mut e).expect("it has to go elsewhere");
+            let m = asks(&mut e).expect("it has to go elsewhere");
             assert!(m.gone == gone && m.key.is_some(), "{guard} {there:?}");
             e.out.set_paused(m.gone);
             e.follow();
@@ -1242,7 +1242,7 @@ mod tests {
         assert!(out.iter().all(|x| *x == 0.0) && e.out.held());
         // Nothing plays yet, and still it is known which one it is.
         e.now = None;
-        assert!(answer(&mut e).is_some_and(|m| m.key.is_some()));
+        assert!(asks(&mut e).is_some_and(|m| m.key.is_some()));
         assert!(e.out.held(), "until the volume is set");
         e.follow();
         assert!(!e.out.held());

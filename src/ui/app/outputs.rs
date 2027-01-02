@@ -134,7 +134,7 @@ impl App {
         }
         // The one that is empty first counts.
         let left = (0..3).filter(|i| parts[*i].is_some() || !any && *i == 2).filter_map(|i| f[i].left(self.clock)).min();
-        Some(format!("{:<8}{}", "Lasts", left.map_or("not known yet. That takes about half an hour.".into(), habits::about)))
+        Some(format!("{:<8}{}", "Lasts", left.map_or("not known yet".into(), habits::about)))
     }
 
     pub(super) fn outputs_tick(&mut self) {
