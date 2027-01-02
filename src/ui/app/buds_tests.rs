@@ -80,7 +80,7 @@ fn the_last_line_shows_the_output_at_one_place() {
 
 #[test]
 fn every_kind_has_its_word_and_speakers_take_little_room() {
-    for (kind, word) in [(Kind::Speakers, "speakers"), (Kind::Wired, "wired"), (Kind::Usb, "USB"), (Kind::Screen, "screen"), (Kind::Wireless, "wireless"), (Kind::Buds, "earbuds")] {
+    for (kind, word) in [(Kind::Speakers, "speakers"), (Kind::Wired, "wired"), (Kind::Usb, "USB"), (Kind::Screen, "screen"), (Kind::Wireless, "wireless"), (Kind::Buds, "earbuds"), (Kind::Other, "output")] {
         let mut a = app(120, 30);
         tell(&mut a, View { output: Some(output(kind, "Name", None)), ..View::default() });
         assert!(last(&draw(&a, false)).contains(word));
@@ -162,6 +162,8 @@ fn switches_work_by_key_and_by_mouse() {
 fn the_page_says_what_is_not_possible_and_why() {
     let mut a = app(160, 42);
     a.key(Key::Char('U'));
+    assert_eq!(page(&a), "Looking...", "Windows hasn't answered yet");
+    tell(&mut a, View::default());
     assert!(page(&a).contains("no speakers or headphones"));
     let mut v = buds();
     for (line, says) in [(Line::Waiting(No::Refused), "on your phone"), (Line::Waiting(No::Silent), "didn't answer"), (Line::Waiting(No::Lost), "connection ended"), (Line::Waiting(No::Unknown), "don't offer"), (Line::Connecting, "Connecting..."), (Line::Off, "leaves them alone"), (Line::Listening, "PodPC")] {
@@ -181,6 +183,45 @@ fn the_page_says_what_is_not_possible_and_why() {
 }
 
 #[test]
+fn only_airpods_with_a_stem_are_pressed_there() {
+    let mut a = app(160, 42);
+    a.key(Key::Char('U'));
+    let mut v = View { line: Line::Listening, ..buds() };
+    v.controls.clear();
+    for (model, number, stem) in [(Some("AirPods Pro 2"), 0, true), (Some("AirPods Max 2"), 0, false), (Some("Beats Flex"), 0, false), (None, 0x2014, true), (None, 0x200a, false), (None, 1, false)] {
+        v.model = model.map(String::from);
+        v.output.as_mut().unwrap().product = Some((1, 0x4c, number));
+        tell(&mut a, v.clone());
+        assert!(page(&a).contains("only reads their battery"));
+        assert_eq!(page(&a).contains("the stem"), stem, "{model:?} {number:x}");
+    }
+}
+
+#[test]
+fn a_switch_without_an_answer_is_given_up() {
+    let mut a = app(120, 42);
+    let tick = |a: &mut App, secs: u64| {
+        a.clock += secs;
+        a.advance(30.0, &[0.0; BANDS]);
+    };
+    tell(&mut a, buds());
+    a.key(Key::Char('U'));
+    a.buds_job(BudsJob::Set(What::Noise, 1));
+    let waiting = View { wish: Some((What::Noise, 1)), ..buds() };
+    tell(&mut a, waiting.clone());
+    tick(&mut a, 15);
+    assert!(a.buds.view.wish.is_some() && a.msg.is_empty());
+    tick(&mut a, 1);
+    assert!(a.buds.view.wish.is_none() && a.msg.contains("stopped waiting: Noise control"), "{}", a.msg);
+    // The link still waits: that doesn't bring it back. A new wish is a new one.
+    tell(&mut a, waiting.clone());
+    assert!(a.buds.view.wish.is_none());
+    a.buds_job(BudsJob::Set(What::Noise, 1));
+    tell(&mut a, waiting);
+    assert!(a.buds.view.wish.is_some());
+}
+
+#[test]
 fn the_page_warns_before_and_asks_for_a_level() {
     let mut a = app(160, 42);
     let mut v = buds();
@@ -190,6 +231,7 @@ fn the_page_warns_before_and_asks_for_a_level() {
     a.key(Key::Char('U'));
     let p = page(&a);
     assert!(p.contains("stop the music for a few seconds") && p.contains("LDAC off") && p.contains("also switch to ambient") && !p.contains("not charging"), "{p}");
+    assert!(p.find("stop the music") < p.find("Connected to two devices"), "before it can be switched");
     a.buds_job(BudsJob::Set(What::Noise, 2));
     a.hear(Event::Buds(News::Unsent(What::Noise)));
     assert!(a.msg.contains("Choose a level under \"Sounds around you\" first") && a.buds.view.wish.is_none(), "{}", a.msg);
@@ -302,7 +344,7 @@ fn news_of_the_headphones_leave_the_selection_alone() {
 #[ignore]
 fn look_at_the_outputs() {
     use crate::ui::pic::{Icon, Pic, sample};
-    let all = [Icon::Volume, Icon::Speakers, Icon::Wired, Icon::Usb, Icon::Screen, Icon::Wireless, Icon::Buds];
+    let all = [Icon::Volume, Icon::Speakers, Icon::Wired, Icon::Usb, Icon::Screen, Icon::Wireless, Icon::Buds, Icon::Output];
     let (big, small) = (120, 20);
     let (w, h) = (big * all.len(), big + big);
     let mut dots = vec![20u8; w * h * 3];

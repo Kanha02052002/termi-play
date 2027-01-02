@@ -24,6 +24,7 @@ impl Draw<'_> {
             Kind::Screen => (Icon::Screen, "screen"),
             Kind::Wireless => (Icon::Wireless, "wireless"),
             Kind::Buds => (Icon::Buds, "earbuds"),
+            Kind::Other => (Icon::Output, "output"),
         };
         let levels: Vec<Level> = s.sides.map_or(s.whole.into_iter().collect(), |p| p[..2].iter().flatten().copied().collect());
         let low = levels.iter().any(|l| l.low && !l.old);
