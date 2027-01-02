@@ -38,7 +38,7 @@ struct Desk {
 impl Desk {
     /// The third song of the saved ones plays, at 1:17, with one song added to the queue.
     fn new() -> Desk {
-        let mut a = App::new(Settings::default(), Library { saved: songs("own", 8), playlists: vec![] }, 7);
+        let mut a = App::new(Settings::default(), Library { saved: songs("own", 8), playlists: vec![], ..Library::default() }, 7);
         a.clock = T;
         a.resize(120, 30);
         a.open_list(0);
@@ -914,20 +914,27 @@ fn a_whole_list_that_waits_goes_on_waiting_past_a_broken_song() {
 
 #[test]
 fn a_hearing_test_isnt_disturbed_and_brings_no_music() {
-    let mut d = Desk::new();
-    d.calm(3);
-    d.press("Start");
-    assert!(d.a.sounding());
-    d.a.hear_job(HearJob::Start);
-    d.answer();
-    d.clock(25 * MIN);
-    d.pass(3.0);
-    assert!(d.a.testing() && d.phase() == Some(Phase::Work), "the break waits for the end of the test");
-    d.a.key(Key::Esc);
-    d.clock(1);
-    d.pass(5.0);
-    assert_eq!((d.a.testing(), d.phase(), d.a.sounding()), (false, Some(Phase::Rest), false), "the music waits for somebody to start it");
-    d.clock(5 * MIN);
-    d.pass(5.0);
-    assert_eq!((d.phase(), d.a.sounding(), d.now().as_str()), (Some(Phase::Work), false, "mine0"), "also after the break");
+    // Before a break begins, and before one with a playlist ends.
+    for rest in [false, true] {
+        let mut d = if rest { Desk::resting(true) } else { Desk::new() };
+        if !rest {
+            d.calm(3);
+            d.press("Start");
+        }
+        let (phase, song) = (if rest { Phase::Rest } else { Phase::Work }, d.now());
+        d.a.hear_job(HearJob::Open);
+        d.a.hear_job(HearJob::Start);
+        d.pass(0.5);
+        assert!(d.a.testing() && !d.a.sounding());
+        d.clock(if rest { 5 * MIN } else { 25 * MIN });
+        d.pass(0.5);
+        assert!(d.a.testing(), "{rest}: nothing ends the test");
+        assert_eq!((d.phase(), d.now()), (Some(phase), song), "{rest}: what is due waits for the end of the test");
+        d.a.key(Key::Char('x'));
+        assert!(!d.a.testing());
+        d.clock(1);
+        d.pass(5.0);
+        assert_eq!((d.phase(), d.a.sounding()), (Some(if rest { Phase::Work } else { Phase::Rest }), false), "{rest}: the music waits for somebody to start it");
+        assert_eq!(d.now(), "own2", "{rest}: the song of the work is there");
+    }
 }

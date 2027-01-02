@@ -56,6 +56,10 @@ pub struct Settings {
     pub lyrics: bool,
     /// Folders with the user's own music.
     pub folders: Vec<PathBuf>,
+    /// What others see when listening together; empty until the user chooses one.
+    pub room_name: String,
+    /// Milliseconds by which the speakers are later than Windows knows, as some wireless ones are. Counts when listening together.
+    pub room_late: i16,
     /// Ambient light: off, soft or full. Empty until it is chosen: then it comes with the theme "Cover".
     pub ambient: String,
     /// What each ear gets a little more of.
@@ -64,11 +68,24 @@ pub struct Settings {
     pub focus: crate::focus::Plan,
     /// The group of Apple Music's lists on the left is folded in.
     pub closed_apple: bool,
+    pub tube: Tube,
+}
+
+/// How the YouTube page is used.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tube {
+    /// All of YouTube instead of its music.
+    pub all: bool,
+    /// Shorts are shown too.
+    pub shorts: bool,
+    /// It was said that videos are only heard.
+    pub told: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), karaoke: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), focus: Default::default(), ambient: String::new(), hearing: Default::default(), closed_apple: false }
+        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), karaoke: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), focus: Default::default(), ambient: String::new(), hearing: Default::default(), tube: Tube::default(), room_name: String::new(), room_late: 0, closed_apple: false }
     }
 }
 
@@ -95,6 +112,8 @@ impl Settings {
 pub struct Library {
     pub saved: Vec<Track>,
     pub playlists: Vec<(String, String)>,
+    /// YouTube channels followed here: (id, name).
+    pub channels: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -110,6 +129,8 @@ pub struct Session {
     pub looped: bool,
     /// The queue of the work, when something chosen in a break plays on.
     pub work: Option<Box<Session>>,
+    /// Added songs that a room interrupted, by their number, and where they go on.
+    pub left: Vec<(u64, Track, f64)>,
 }
 
 /// A file was damaged and has been put aside.

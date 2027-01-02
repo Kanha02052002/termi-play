@@ -29,6 +29,8 @@ mod spotify;
 mod store;
 mod stream;
 mod tab;
+mod together;
+mod tube;
 mod ui;
 mod update;
 mod win;
@@ -259,6 +261,7 @@ fn run() -> Result<(), String> {
         got: app.downloads.clone(),
         writer: None,
         unkept: false,
+        desk: Default::default(),
         engine: Engine::new(tx.clone(), app.set.equalizer.clone(), app.set.surround.clone(), app.set.volume),
         app,
         tx,
@@ -469,6 +472,8 @@ struct Main {
     writer: Option<std::thread::JoinHandle<()>>,
     /// The settings couldn't be saved, and that was said.
     unkept: bool,
+    /// The room in which others listen along.
+    desk: together::Desk,
     /// Keeps the round of work that runs in this window.
     rounds: focus::Keeper,
 }
@@ -570,6 +575,7 @@ impl Main {
             if self.engine.playing() && self.app.pending.is_none() {
                 self.app.at = self.engine.out.position();
             }
+            self.together();
             if (self.app.stage_seen() || self.app.glowing()) && self.app.sounding() && self.app.set.effects != "off" {
                 self.engine.heard(&mut sound);
                 levels.bands(&sound[..], &mut want);
@@ -639,6 +645,9 @@ impl Main {
             self.news();
             self.commands();
             self.news();
+            // A pause, a jump or a song that is ready is told, and followed, at once and not with the next picture.
+            self.together();
+            self.commands();
             pace.step("commands");
             if self.app.quit {
                 return;
@@ -704,6 +713,11 @@ impl Main {
                 };
             }
         }
+    }
+
+    /// Also while the next song loads, the one before is still heard somewhere.
+    fn together(&mut self) {
+        self.app.together_step(Instant::now(), self.engine.playing().then(|| self.engine.out.heard_place()));
     }
 
     /// Many different letters at once are a paste, not typing.
@@ -784,6 +798,7 @@ impl Main {
                     self.app.hear(Event::Started(t));
                     self.app.apple.from = self.app.now().filter(|t| t.service == Service::Apple).and_then(|t| Some((t.id.clone(), self.engine.source(t)?)));
                     self.app.borrow(self.engine.borrowed());
+                    self.app.room_copy(self.engine.copy.clone());
                     self.save_energy();
                     continue;
                 }
@@ -940,6 +955,10 @@ impl Main {
                 let login = self.login.lock().unwrap().clone();
                 self.aside(move |tx| _ = tx.send(Msg::App(Event::Front(s, explore::home(login.as_deref())))));
             }
+            Cmd::Tube(n, what, more) => {
+                let login = self.login.lock().unwrap().clone();
+                self.aside(move |tx| _ = tx.send(Msg::App(Event::Tube(n, tube::get(&what, more.as_deref(), login.as_deref())))));
+            }
             Cmd::Explore(None) => self.aside(|tx| {
                 let _ = tx.send(Msg::App(Event::Explore(None, explore::front())));
                 if let Ok(v) = explore::moods() {
@@ -1036,6 +1055,10 @@ impl Main {
                     Ok(()) => self.got = self.app.downloads.clone(),
                     Err(e) => self.app.warn(e),
                 }
+            }
+            Cmd::Together(n, o) => {
+                let tx = Mutex::new(self.tx.clone());
+                self.desk.order(o, move |e| _ = tx.lock().unwrap().send(Msg::App(Event::Together(n, e))));
             }
         }
     }
@@ -1319,9 +1342,15 @@ impl Main {
     fn load(&self, id: ListId) {
         let login = self.login.lock().unwrap().clone();
         let session = self.engine.spotify.as_ref().map(|s| s.session.clone());
+        let shorts = if let ListId::YouTube(l) = &id { self.app.tube_shorts(l) } else { None };
         self.aside(move |tx| {
             let mut note = None;
+            let mut cut = None;
             let r: Result<List, String> = match &id {
+                ListId::YouTube(l) if shorts.is_some() => tube::playlist(l, shorts == Some(true), login.as_deref()).map(|(l, more)| {
+                    cut = more.then_some(l.tracks.len());
+                    l
+                }),
                 ListId::YouTube(l) => youtube::playlist(l, login.as_deref()),
                 ListId::Spotify(l) if session.is_some() => spotify::list(session.as_ref().unwrap(), l),
                 ListId::Apple(l) => apple::load(l).map(|(l, n)| {
@@ -1340,6 +1369,9 @@ impl Main {
             let _ = tx.send(Msg::App(Event::Loaded(id, r)));
             if let Some(n) = note {
                 let _ = tx.send(Msg::App(Event::Say(n, true)));
+            }
+            if let Some(n) = cut {
+                let _ = tx.send(Msg::App(Event::Say(format!("This playlist is longer. These are its first {n} songs."), false)));
             }
         });
     }
@@ -1420,6 +1452,7 @@ impl Main {
         if let Some(l) = store::news("library.json", base) {
             store::merge(&mut mine.saved, &base.saved, l.saved, |a, b| a == b, |_, _| true);
             store::merge(&mut mine.playlists, &base.playlists, l.playlists, |a, b| a.0 == b.0, |a, b| a.1 == b.1);
+            store::merge(&mut mine.channels, &base.channels, l.channels, |a, b| a.0 == b.0, |a, b| a.1 == b.1);
         }
         match store::save("library.json", mine) {
             Ok(()) => self.kept.1 = mine.clone(),

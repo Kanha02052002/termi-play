@@ -67,6 +67,8 @@ pub struct Engine {
     again: bool,
     /// What should get ready after it.
     later: Option<Track>,
+    /// The song that plays in place of another service's, and its length if it is known: YouTube's, or Spotify's for one of Apple Music.
+    pub copy: Option<(String, u32)>,
 }
 
 /// Whether Spotify has the same song as one of Apple Music's.
@@ -131,7 +133,7 @@ pub static HELPER: Mutex<()> = Mutex::new(());
 
 /// The song itself is the trouble, so the queue goes on to the next one.
 fn hopeless(e: &str) -> bool {
-    ["private", "no longer", "isn't available in your country", "no audio", "sign-in for this song"].iter().any(|s| e.contains(s))
+    ["private", "no longer", "isn't available in your country", "no audio", "sign-in for this song", "paying members", "isn't out yet"].iter().any(|s| e.contains(s))
 }
 
 /// The same song on YouTube. Spotify plays only Premium accounts in other programs, so without one its songs come from there.
@@ -178,7 +180,10 @@ fn open(t: &Track, file: Option<PathBuf>, stop: &Arc<AtomicBool>, twins: &Twins)
         let gone = hopeless(&e);
         (e, gone)
     })?;
-    Song::open(id, link, stop.clone()).map(Box::new).map_err(|e| (e, false))
+    Song::open(id, link, stop.clone()).map(|mut s| {
+        s.copy = other.as_ref().map(|o| o.id.to_string());
+        Box::new(s)
+    }).map_err(|e| (e, false))
 }
 
 fn decode(mut song: Box<Song>, feed: Feed, mut turn: u64, mut at: f64, rx: Receiver<(u64, f64)>, tx: Sender<Msg>) {
@@ -212,7 +217,7 @@ impl Engine {
     pub fn new(tx: Sender<Msg>, eq: Equalizer, around: Surround, volume: u16) -> Engine {
         let out = Output::new();
         out.set_volume(volume);
-        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), asked: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, twins: Twins::default(), next: None, owed: None, again: false, later: None }
+        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), asked: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, twins: Twins::default(), next: None, owed: None, again: false, later: None, copy: None }
     }
 
     /// What plays or is about to must be found again.
@@ -473,6 +478,7 @@ impl Engine {
             return self.settle();
         }
         self.wanted = None;
+        self.copy = song.copy.clone().map(|c| (c, song.secs));
         self.turn = self.change(at);
         // The same song can come from another file than before, and a Spotify song from YouTube isn't the same recording.
         let other = match t.service {
@@ -510,6 +516,7 @@ impl Engine {
         }
         self.wanted = None;
         self.began();
+        self.copy = (t.service == Service::Apple).then(|| (id.to_string(), 0));
         // Moving from one Spotify song to the next keeps its player running.
         // It has only one player, so its own songs fade only as far as their sound is here: about two seconds.
         self.turn = if matches!(self.now, Some((_, Player::Spotify))) || matches!(self.last, Some(Player::Spotify)) {
@@ -874,7 +881,7 @@ mod tests {
 
     #[test]
     fn the_queue_passes_songs_that_cannot_play_but_waits_for_the_connection() {
-        for e in ["Private video", "Video unavailable", "Please sign in. This helps protect our community.", "Sign in to confirm your age", "not available in your country"] {
+        for e in ["Private video", "Video unavailable", "Please sign in. This helps protect our community.", "Sign in to confirm your age", "not available in your country", "Join this channel to get access to members-only content like this video, and other exclusive perks.", "This live event will begin in 3 hours.", "Premieres in 5 hours"] {
             assert!(hopeless(&youtube::explain(e)), "{e}");
         }
         for e in ["getaddrinfo failed", "timed out", "Sign in to confirm you're not a bot", "HTTP Error 503: Service Unavailable", "something new"] {

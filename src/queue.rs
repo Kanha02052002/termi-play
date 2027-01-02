@@ -68,6 +68,7 @@ impl Pick {
 
 #[derive(Clone)]
 struct Before {
+    uid: u64,
     added: Vec<Entry>,
     context: Option<Context>,
     history: Vec<Played>,
@@ -175,7 +176,7 @@ impl Queue {
 
     /// The picked song has started. Returns how many songs of the list were skipped.
     pub fn commit(&mut self, pick: Pick) -> usize {
-        let before = Before { added: self.added.clone(), context: self.context.clone(), history: self.history.clone(), forward: self.forward.clone(), now: self.now.clone() };
+        let before = Before { uid: self.uid, added: self.added.clone(), context: self.context.clone(), history: self.history.clone(), forward: self.forward.clone(), now: self.now.clone() };
         let mut skipped = 0;
         let left = self.now.take();
         match pick.how {
@@ -269,6 +270,19 @@ impl Queue {
         self.uid
     }
 
+    /// A song that the user didn't add here: undo leaves it alone and keeps its steps for what the user did.
+    pub fn put(&mut self, track: &Track, first: bool) -> u64 {
+        self.uid += 1;
+        let e = Entry { uid: self.uid, track: track.clone() };
+        if first { self.added.insert(0, e) } else { self.added.push(e) }
+        self.uid
+    }
+
+    /// There is nothing to undo any more.
+    pub fn forget_past(&mut self) {
+        self.undo.clear();
+    }
+
     pub fn remove(&mut self, uid: u64) -> Option<Track> {
         let at = self.added.iter().position(|e| e.uid == uid)?;
         let e = self.added.remove(at);
@@ -324,6 +338,32 @@ impl Queue {
         n
     }
 
+    /// The same for a song that is about to start: it starts alone.
+    pub fn forget_pick(&self, pick: &mut Pick, from: &str) {
+        // Going back or forward names no song, only the last one there, and that may be another one now.
+        let gone = match &pick.how {
+            How::List(l, _) => l.from == from,
+            How::Back => self.history.last().is_none_or(|p| p.track != pick.track),
+            How::Forward => self.forward.last().is_none_or(|p| p.track != pick.track),
+            _ => false,
+        };
+        if gone {
+            pick.how = How::Single;
+        }
+    }
+
+    /// Let go of every list from there. The playing song and those added one by one stay.
+    pub fn forget(&mut self, from: &str) {
+        let of = |p: &Played| p.context.as_ref().is_some_and(|c| c.0.from == from);
+        if let Some(p) = self.now.as_mut().filter(|p| of(p)) {
+            p.context = None;
+        }
+        self.context.take_if(|c| c.list.from == from);
+        self.history.retain(|p| !of(p));
+        self.forward.retain(|p| !of(p));
+        self.undo.retain(|u| !matches!(u, Undo::Jump(b) if b.context.as_ref().is_some_and(|c| c.list.from == from) || b.now.iter().chain(&b.history).chain(&b.forward).any(of)));
+    }
+
     pub fn restore(&mut self, added: Vec<Entry>, context: Option<Context>, now: Option<Track>) {
         self.uid = added.iter().map(|e| e.uid).max().unwrap_or(0);
         self.added = added;
@@ -358,7 +398,9 @@ impl Queue {
                 Undone::Done(m)
             }
             Some(Undo::Jump(b)) => {
-                let b = *b;
+                let mut b = *b;
+                // What others put in since then stays.
+                b.added.extend(self.added.iter().filter(|e| e.uid > b.uid).cloned());
                 (self.added, self.context, self.history, self.forward, self.now) = (b.added, b.context, b.history, b.forward, b.now);
                 self.playing().cloned().map_or(Undone::Nothing, Undone::Replay)
             }

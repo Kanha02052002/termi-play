@@ -33,6 +33,11 @@ impl App {
         self.hear.test.is_some()
     }
 
+    /// The volume may still be high from a test.
+    pub(super) fn just_tested(&self) -> bool {
+        self.hear.back
+    }
+
     /// The line on the page of the equalizer.
     pub(super) fn hear_line(&self) -> Row<'_> {
         let h = &self.set.hearing;
@@ -72,6 +77,9 @@ impl App {
             note("Switch off sound effects in Windows, such as Loudness Equalization."),
             note("Each tone begins silent and rises slowly. Your music pauses, and waits afterwards until you start it."),
             note("Turn the volume of Windows or your headphones low first. TermiPlay's own volume doesn't change the tones."),
+        ]);
+        o.extend(self.room_test().map(note));
+        o.extend([
             job(HearJob::Start, if h.made.is_some() { "Do the test again" } else { "Start the test" }),
         ]);
         if h.made.is_some() {
@@ -259,7 +267,7 @@ mod tests {
     /// The page is open and a song plays. With the device that the app talks to.
     fn page() -> (App, Output, Dsp, Tone) {
         let out = Output::new();
-        let mut a = App::new(Settings::default(), Library { saved: (0..9).map(song).collect(), playlists: Vec::new() }, 7);
+        let mut a = App::new(Settings::default(), Library { saved: (0..9).map(song).collect(), playlists: Vec::new(), ..Library::default() }, 7);
         a.hear.desk = out.desk();
         a.open_list(0);
         a.key(Key::Enter);

@@ -53,7 +53,7 @@ fn song(i: usize, cover: bool) -> Track {
 
 fn app(theme: &str, ambient: &str, w: usize, h: usize) -> App {
     let set = Settings { theme: theme.into(), ambient: ambient.into(), ..Settings::default() };
-    let mut a = App::new(set, Library { saved: (0..30).map(|i| song(i, i != 5)).collect(), playlists: vec![] }, 7);
+    let mut a = App::new(set, Library { saved: (0..30).map(|i| song(i, i != 5)).collect(), playlists: vec![], ..Library::default() }, 7);
     a.open_list(0);
     a.resize(w, h);
     play(&mut a, 0);

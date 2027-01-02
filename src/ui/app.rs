@@ -7,8 +7,10 @@ mod apple;
 mod hearing;
 mod mend;
 mod pages;
+pub mod together;
 mod focus;
 use crate::bring;
+pub mod tube;
 use crate::explore;
 use crate::history::{self, History};
 use crate::link;
@@ -162,12 +164,16 @@ pub enum Cmd {
     Dropped(Vec<PathBuf>),
     SaveHistory,
     SaveDownloads,
+    /// Something about the room with this number.
+    Together(u32, crate::together::Order),
     /// The hearing profile changed.
     Hearing,
     /// Get the speakers ready for the tones.
     HearingTest,
     /// Nothing plays or gets ready any more.
     Stop,
+    /// A page of all of YouTube, or what comes after this key.
+    Tube(u64, crate::tube::What, Option<String>),
 }
 
 #[derive(Clone, Debug)]
@@ -218,11 +224,13 @@ pub enum Event {
     Music(Vec<local::Song>),
     /// Songs from outside, with a name for them, and whether they should play at once.
     Bring(String, Vec<Track>, bool),
+    Together(u32, crate::together::News),
     /// The colours of a song's cover.
     Tones(Track, super::ambient::Tones),
     /// Whether a login for Apple Music lies on this PC.
     AppleKept(bool),
     AppleForgot(Result<(), String>),
+    Tube(u64, Result<crate::tube::Answer, String>),
 }
 
 /// The pages of the middle pane.
@@ -315,6 +323,7 @@ pub enum Mode {
     /// What to do with the open playlist.
     Manage,
     Link(Service),
+    Together,
     /// Songs of a playlist that no longer play, with what can take their place.
     Broken,
     /// The copies of a song, best first.
@@ -336,6 +345,10 @@ pub enum Ask {
     SaveName,
     ClientId(Service),
     ClientSecret,
+    Tube,
+    RoomCode,
+    RoomAddress,
+    RoomName,
 }
 
 impl Ask {
@@ -351,6 +364,10 @@ impl Ask {
             Ask::SaveName => "File name, made of {artist} {title} {list}, then enter",
             Ask::ClientId(_) => "Paste the Client ID, then enter",
             Ask::ClientSecret => "Paste the client secret, then enter",
+            Ask::Tube => "Search all of YouTube, then enter",
+            Ask::RoomCode => "The code of the room, then enter",
+            Ask::RoomAddress => "The address the room shows, then enter",
+            Ask::RoomName => "The name the others see, then enter",
         }
     }
 }
@@ -457,8 +474,10 @@ pub enum Job {
     ClearDone,
     AppleIn,
     AppleOut,
+    Together(together::Near),
     Hearing(HearJob),
     Focus(focus::FocusJob),
+    Tube(tube::TubeJob),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -472,6 +491,8 @@ pub enum From {
     Most(usize),
     /// A song from Explore: shelf and place in it.
     Shelf(usize, usize),
+    /// A video on the page of all of YouTube.
+    Tube(usize),
 }
 
 pub enum Row<'a> {
@@ -498,11 +519,12 @@ pub enum Row<'a> {
     Keys([(&'static str, &'static str); 2]),
     /// Service picture row 0 to 2 (3 is Apple Music's), name, state.
     Account(Option<Service>, String, String),
+    Tube(tube::TubeRow),
 }
 
 impl Row<'_> {
     pub fn can(&self) -> bool {
-        matches!(self, Row::Song(..) | Row::Shelf(_) | Row::Fold(_) | Row::Do(..) | Row::Theme(_) | Row::Vis(_) | Row::Eq(_) | Row::Sur(_) | Row::Find | Row::Open(..) | Row::Set(_) | Row::Save(_))
+        matches!(self, Row::Song(..) | Row::Shelf(_) | Row::Fold(_) | Row::Do(..) | Row::Theme(_) | Row::Vis(_) | Row::Eq(_) | Row::Sur(_) | Row::Find | Row::Open(..) | Row::Set(_) | Row::Save(_) | Row::Tube(_))
     }
 }
 
@@ -733,6 +755,8 @@ pub struct App {
     /// Songs found so far while the music folders are looked through.
     scanning: Option<usize>,
     pub carry: Option<Carry>,
+    pub tube: tube::Tube,
+    together: together::Together,
     /// Seconds since 1970, told by the main loop.
     pub clock: u64,
     /// Milliseconds since that second began.
@@ -884,6 +908,8 @@ impl App {
             music: Vec::new(),
             scanning: None,
             carry: None,
+            tube: Default::default(),
+            together: Default::default(),
             clock: 0,
             second: 0.0,
             cmds: Vec::new(),
@@ -960,6 +986,7 @@ impl App {
             Arc::make_mut(&mut c.list).from = crate::queue::SIMILAR.into();
         }
         self.queue.restore(s.added, context, s.now);
+        self.room_restore(s.left);
         self.focus_restore(s.work);
         if let Some(t) = self.now().cloned() {
             // A song that was all but over starts again.
@@ -1073,6 +1100,7 @@ impl App {
         match r {
             Row::Song(..) | Row::Shelf(_) if self.set.roomy => 2,
             Row::Sur(SurRow::Map) => MAP,
+            Row::Song(_, From::Tube(_)) | Row::Tube(tube::TubeRow::Video(_)) => 2,
             Row::Logo if self.lines(1) >= 16 => 4,
             _ => 1,
         }
@@ -1151,6 +1179,7 @@ impl App {
                 Mode::Reuse => self.reuse_rows(),
                 Mode::Manage => self.manage_rows(),
                 Mode::Link(s) => self.link_rows(s),
+                Mode::Together => self.together_rows(),
                 Mode::Broken => self.broken_rows(),
                 Mode::Best => self.best_rows(),
                 Mode::Hearing => self.hear_rows(),
@@ -1368,6 +1397,9 @@ impl App {
 
     fn next_rows(&self) -> Vec<Row<'_>> {
         const FEW: usize = 5;
+        if self.follows() {
+            return self.room_rows();
+        }
         let mut o = Vec::new();
         let back: Vec<_> = self.queue.returning().take(3).collect();
         if !back.is_empty() {
@@ -1684,6 +1716,11 @@ impl App {
         (v, at)
     }
 
+    /// Lines that have to be seen of a selected row. Under a song in a roomy list is nothing but air.
+    fn tall(&self, r: &Row) -> usize {
+        if matches!(r, Row::Sur(SurRow::Map) | Row::Song(_, From::Tube(_)) | Row::Tube(_)) { self.height(r) } else { 1 }
+    }
+
     /// Move the selection to a row that can be selected, and the view to the selection.
     pub fn fix(&mut self, p: usize) {
         if p == 2 || (p == 1 && self.mode == Mode::Lyrics) {
@@ -1696,17 +1733,16 @@ impl App {
             let most = total.saturating_sub(v);
             let s = self.sel[p].min(rows.len().saturating_sub(1));
             let s = (s..rows.len()).chain((0..s).rev()).find(|&i| rows[i].can()).unwrap_or(0);
+            let s = if p == 1 { self.past_switch(&rows, s) } else { s };
             let mut off = self.off[p].min(most);
             if rows.get(s).is_some_and(Row::can) {
-                // The map has to be seen whole; for the others their first line is enough.
-                let tall = |r: &Row| if matches!(r, Row::Sur(SurRow::Map)) { self.height(r) } else { 1 };
                 let first = rows.iter().take(s).all(|r| !r.can());
                 if first && at[s] < v {
                     off = 0;
                 } else if at[s] < off {
                     off = at[s];
-                } else if at[s] + tall(&rows[s]) > off + v {
-                    off = (at[s] + tall(&rows[s])).saturating_sub(v).min(at[s]);
+                } else if at[s] + self.tall(&rows[s]) > off + v {
+                    off = (at[s] + self.tall(&rows[s])).saturating_sub(v).min(at[s]);
                 }
             }
             (s, off.min(most))
@@ -1744,6 +1780,7 @@ impl App {
                     self.leave(p);
                 }
                 self.sel[p] = to;
+                self.tube.switch |= p == 1 && to == 0;
                 self.fix(p);
                 if p == 1 {
                     self.try_out();
@@ -1763,7 +1800,7 @@ impl App {
             let (at, total) = self.offsets(&rows);
             let v = self.lines(p);
             let off = self.off[p].saturating_add_signed(d).min(total.saturating_sub(v));
-            let seen: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].can() && at[i] >= off && at[i] < off + v).collect();
+            let seen: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].can() && at[i] >= off && at[i] + self.tall(&rows[i]) <= off + v).collect();
             let s = self.sel[p];
             (off, if seen.is_empty() || seen.contains(&s) { s } else if s < seen[0] { seen[0] } else { seen[seen.len() - 1] })
         };
@@ -1784,7 +1821,7 @@ impl App {
         match r {
             Row::Song(t, From::Added(u)) => Same::Song(t.service, t.id.clone(), *u),
             // The same song can be in two lists of a page.
-            Row::Song(t, f) => Same::Song(t.service, t.id.clone(), match f { From::Recent(_) => 1, From::Most(_) => 2, From::Shelf(..) => 3, _ => 0 }),
+            Row::Song(t, f) => Same::Song(t.service, t.id.clone(), match f { From::Recent(_) => 1, From::Most(_) => 2, From::Shelf(..) => 3, From::Tube(_) => 4, _ => 0 }),
             Row::Do(j, ..) => Same::Job(*j),
             Row::Shelf(n) => Same::Shelf(self.shelves[*n].id.key()),
             Row::Fold(g) => Same::Fold(*g),
@@ -1820,16 +1857,23 @@ impl App {
     }
 
     pub fn next_up(&self) -> Option<Pick> {
+        if self.follows() {
+            return self.room_next();
+        }
         self.queue.next(&|t| self.is_failed(t))
     }
 
     fn launch(&mut self, pick: Option<Pick>, track: Track, at: f64, auto: bool) {
+        if self.room_decides() {
+            return;
+        }
         // Somebody chose another song while one is heard: that one fades out.
         if !auto {
             self.fade_over();
             self.start_all = None;
         }
         self.whole = None;
+        let at = self.room_left_at(pick.as_ref(), at);
         self.pending = Some(Pending { track: track.clone(), pick, at, hold: auto && self.focus_holds(), since: self.t, auto });
         self.cmds.push(Cmd::Start(track, at));
     }
@@ -1856,6 +1900,10 @@ impl App {
     }
 
     fn advance_song(&mut self, auto: bool) {
+        // The room says when its next song comes.
+        if self.follows() && (auto || self.room_decides()) {
+            return;
+        }
         match self.next_up() {
             Some(p) => self.launch(Some(p.clone()), p.track, 0.0, auto),
             None => {
@@ -1875,6 +1923,9 @@ impl App {
     }
 
     fn previous(&mut self) {
+        if self.room_decides() {
+            return;
+        }
         if self.pending.is_some() {
             return self.cancel();
         }
@@ -1925,6 +1976,9 @@ impl App {
     }
 
     fn toggle(&mut self) {
+        if self.room_pause(None) {
+            return;
+        }
         self.more = false;
         if let Some(p) = &mut self.pending {
             p.hold = !p.hold;
@@ -1948,6 +2002,9 @@ impl App {
     }
 
     fn seek(&mut self, to: f64) {
+        if self.room_decides() {
+            return;
+        }
         let Some(t) = self.now() else { return };
         let end = t.secs as f64;
         let to = if end > 0.0 { to.clamp(0.0, (end - 1.0).max(0.0)) } else { to.max(0.0) };
@@ -2249,6 +2306,7 @@ impl App {
             self.show_page(self.page);
         } else if self.mode == Mode::Page(Page::Explore) && self.mood.is_some() {
             self.page_job(Job::AllExplore);
+        } else if self.tube_back() {
         } else if self.mode != Mode::Page(Page::Home) {
             self.show_page(Page::Home);
         }
@@ -2256,6 +2314,7 @@ impl App {
 
     /// Show a page, with the cursor where it was.
     pub fn show_page(&mut self, p: Page) {
+        self.tube.switch = false;
         self.close_all();
         self.mind();
         self.turn();
@@ -2269,7 +2328,9 @@ impl App {
         if matches!(p, Page::Home | Page::Explore) && self.explore.is_none() && !std::mem::replace(&mut self.exploring, true) {
             self.cmds.push(Cmd::Explore(None));
         }
-        if let Some(s) = p.service().filter(|s| self.homes[slot(*s)].is_none()) {
+        if p == Page::YouTube && self.set.tube.all {
+            self.tube_show();
+        } else if let Some(s) = p.service().filter(|s| self.homes[slot(*s)].is_none()) {
             self.ask_front(s);
         }
     }
@@ -2431,6 +2492,7 @@ impl App {
             Find,
             Open(usize, usize),
             Set(SetRow),
+            Tube(tube::TubeRow),
             /// A song that isn't being saved now, with its list when it should be tried again.
             Saved(Option<(Track, Option<String>)>),
         }
@@ -2446,6 +2508,7 @@ impl App {
             Some(Row::Find) => Do::Find,
             Some(Row::Open(s, i)) => Do::Open(*s, *i),
             Some(Row::Set(r)) => Do::Set(*r),
+            Some(Row::Tube(r)) => Do::Tube(*r),
             Some(Row::Save(i)) => Do::Saved(self.items.get(*i).filter(|i| !busy(&i.state)).map(|i| (i.track.clone(), matches!(i.state, save::State::Failed(_) | save::State::Stopped).then(|| i.list.clone())))),
             _ => return,
         };
@@ -2457,6 +2520,7 @@ impl App {
                     From::Added(u) => self.queue.pick_added(u),
                     From::Upcoming(i) => self.queue.pick_upcoming(i),
                     From::Return => self.queue.next(&|_| false),
+                    From::Tube(i) => self.tube_pick(&t, i),
                     From::Recent(_) | From::Most(_) | From::Shelf(..) => self.page_list(f).and_then(|(l, i)| self.queue.pick_in_list(&l, i)),
                 };
                 if let Some(pick) = pick {
@@ -2496,6 +2560,7 @@ impl App {
             Do::Find => self.open_search(),
             Do::Open(s, i) => self.open_guest(s, i),
             Do::Set(r) => self.set_change(r, 1),
+            Do::Tube(r) => self.tube_enter(r),
             Do::Saved(Some((t, Some(list)))) => self.save_songs(vec![t], &list),
             Do::Saved(Some((t, None))) => {
                 let pick = self.queue.pick_single(&t);
@@ -2636,6 +2701,8 @@ impl App {
                 }
             }
             Ask::Folder | Ask::SaveDir | Ask::SaveName => self.page_answer(a, text),
+            Ask::Tube => self.tube_search(text),
+            Ask::RoomCode | Ask::RoomAddress | Ask::RoomName => self.together_answer(a, text),
             Ask::ClientId(s) => match link::check(s, &text) {
                 Err(e) => self.warn(e),
                 Ok(()) if s == Service::YouTube => {
@@ -2775,6 +2842,7 @@ impl App {
             }
             Job::YouTubeIn => {
                 self.accounts[1] = Account::Busy;
+                self.tube_forget();
                 self.cmds.push(Cmd::SignIn(Service::YouTube, None));
                 self.say("A browser window is opening. Sign in there, then close that window.");
             }
@@ -2785,6 +2853,11 @@ impl App {
                 self.accounts[1] = Account::Out;
                 self.set.youtube = None;
                 self.shelve(Service::YouTube, Vec::new());
+                self.tube_forget();
+                // The accounts lie over the page that was open, and it waits for its songs again.
+                if self.page == Page::YouTube && !self.set.tube.all {
+                    self.ask_front(Service::YouTube);
+                }
                 self.cmds.extend([Cmd::SignOut(Service::YouTube), Cmd::Save]);
                 self.say("YouTube account disconnected. Search and playing still work.");
             }
@@ -2794,6 +2867,7 @@ impl App {
                 (0..3).for_each(|p| self.fix(p));
             }
             Job::AppleIn | Job::AppleOut => self.apple_job(j == Job::AppleIn),
+            Job::Together(n) => self.together_job(n),
             Job::Hearing(j) => self.hear_job(j),
             j => self.page_job(j),
         }
@@ -2802,6 +2876,7 @@ impl App {
 
     fn youtube_in(&mut self, l: Login) {
         self.accounts[1] = Account::Busy;
+        self.tube_forget();
         self.cmds.push(Cmd::SignIn(Service::YouTube, Some(l)));
         self.say("Reading your YouTube login...");
     }
@@ -2936,7 +3011,7 @@ impl App {
     }
 
     fn page(&mut self, p: usize, down: bool) {
-        let per = if self.set.roomy && self.rows(p).iter().any(|r| matches!(r, Row::Song(..))) { 2 } else { 1 };
+        let per = self.rows(p).iter().filter(|r| matches!(r, Row::Song(..))).map(|r| self.height(r)).max().unwrap_or(1);
         let n = (self.lines(p) / per).saturating_sub(1).max(1) as isize;
         self.step(p, if down { n } else { -n });
     }
@@ -2971,6 +3046,9 @@ impl App {
     /// Play or pause for certain, also for a song that is still getting ready.
     pub fn set_playing(&mut self, on: bool) {
         self.end_test();
+        if self.room_pause(Some(!on)) {
+            return;
+        }
         if !on {
             // Similar songs that are still looked for don't start the music again.
             self.more = false;
@@ -3023,6 +3101,9 @@ impl App {
         }
         let asked = self.ask == Some(k);
         self.hush();
+        if self.room_key(k) {
+            return;
+        }
         let p = self.focus;
         let in_eq = p == 1 && self.mode == Mode::Equalizer;
         if p == 1 && self.mode == Mode::Surround {
@@ -3052,6 +3133,12 @@ impl App {
         if let (1, Key::Left | Key::Right | Key::Char('h' | 'l')) = (p, k) {
             if let Some(&Row::Set(r)) = self.rows(1).get(self.sel[1]).filter(|r| matches!(r, Row::Set(s) if App::steps(*s))) {
                 return self.set_change(r, if matches!(k, Key::Left | Key::Char('h')) { -1 } else { 1 });
+            }
+        }
+        if let (1, Key::Left | Key::Right | Key::Char('h' | 'l'), Some(Row::Tube(tube::TubeRow::Switch))) = (p, k, self.rows(1).get(self.sel[1])) {
+            let all = matches!(k, Key::Right | Key::Char('l'));
+            if all != self.set.tube.all {
+                return self.tube_switch(all);
             }
         }
         let eq_row = || match self.rows(1).get(self.sel[1]) {
@@ -3104,6 +3191,7 @@ impl App {
                 self.advance_song(false);
             }
             Key::Char('p') => self.previous(),
+            Key::Char('/') if self.tube_open() => self.ask(Ask::Tube),
             Key::Char('/') => self.open_search(),
             Key::Char('w') => self.find_playing(),
             Key::Char('t') => self.overlay(Mode::Themes),
@@ -3137,6 +3225,7 @@ impl App {
             Key::Char('S') => self.overlay(Mode::Surround),
             Key::Char('y') => self.karaoke(),
             Key::Char('O') => self.overlay(Mode::Manage),
+            Key::Char('C') => self.show_together(),
             Key::Char('B') => self.find_best(),
             Key::Char('N') => self.overlay(Mode::Focus),
             Key::Char('o') => match self.song() {
@@ -3414,6 +3503,9 @@ impl App {
         if let Some(&Row::Set(r)) = self.rows(1).get(i) {
             return self.set_change(r, d);
         }
+        if let Some(Row::Tube(tube::TubeRow::Switch)) = self.rows(1).get(i) {
+            return self.tube_switch(d > 0);
+        }
         if let Some(&Row::Eq(r)) = self.rows(1).get(i) {
             self.eq_change(r, d, to);
         }
@@ -3452,6 +3544,7 @@ impl App {
         match e {
             Event::Started(t) => {
                 let Some(p) = self.pending.take_if(|p| p.track == t) else { return };
+                self.room_song_is_back(p.pick.as_ref());
                 let skipped = self.held(0, |a| p.pick.map_or(0, |k| a.queue.commit(k)));
                 // Songs from the quick answers learn their length when they start.
                 if let Some(n) = self.queue.now.as_mut().filter(|n| n.track.secs == 0) {
@@ -3659,7 +3752,10 @@ impl App {
                 if was != matches!(self.accounts[slot(s)], Account::In(_)) && s != Service::Local {
                     self.homes[slot(s)] = None;
                     self.homing[slot(s)] = false;
-                    if matches!(self.mode, Mode::Page(p) if p.service() == Some(s)) {
+                    if s == Service::YouTube {
+                        self.tube_account();
+                    }
+                    if matches!(self.mode, Mode::Page(p) if p.service() == Some(s)) && !self.tube_open() {
                         self.ask_front(s);
                     }
                 }
@@ -3694,6 +3790,7 @@ impl App {
             Event::Say(m, bad) => {
                 if bad { self.warn(m) } else { self.say(m) }
             }
+            Event::Together(n, e) => self.held(1, |a| a.together_news(n, e)),
             Event::Tones(t, c) => self.tint_news(&t, c),
             e => self.page_news(e),
         }
@@ -3951,7 +4048,7 @@ impl App {
             Some(Lyrics::Timed(v)) if self.sounding() => v.iter().find(|l| l.at as f64 > self.at).map_or(1000.0, |l| (l.at as f64 - self.at) * 1000.0 + 5.0),
             _ => 1000.0,
         };
-        note.min(self.focus_due()).min(ask).min(line).min(if rest > 0.0 { rest } else { 1000.0 }).clamp(10.0, 1000.0)
+        note.min(self.room_due()).min(self.focus_due()).min(ask).min(line).min(if rest > 0.0 { rest } else { 1000.0 }).clamp(10.0, 1000.0)
     }
 
     pub fn colours(&self) -> super::theme::Theme {
@@ -3981,6 +4078,7 @@ const HELP_A: &[(&str, &str)] = &[
     ("1  2  3", "queue, browse, lyrics"),
     ("[  ]  H", "page before, next page, Home"),
     ("R", "refresh this page"),
+    ("left, right", "music or all of YouTube, at the top of its page"),
     ("{  }", "fold the left or right side"),
     ("tab, arrows", "move between panes and rows"),
     ("page up, down", "move a page"),
@@ -4025,6 +4123,7 @@ const HELP_B: &[(&str, &str)] = &[
     ("", ""),
     ("OTHER", ""),
     ("i", "accounts and memory"),
+    ("C", "listen together with others"),
     ("esc", "close, or cancel a starting song"),
     ("q", "quit"),
     ("mouse", "click, double-click, wheel, drag"),

@@ -16,7 +16,7 @@ const ORIGIN: &str = "https://music.youtube.com";
 const SONGS_ONLY: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA==";
 const VIDEOS_ONLY: &str = "EgWKAQIQAWoKEAkQChAFEAMQBA==";
 /// Longest list that is loaded.
-const MAX_LIST: usize = 5000;
+pub(crate) const MAX_LIST: usize = 5000;
 /// Physical memory yt-dlp may use.
 const LOOKUP_MB: usize = 30;
 
@@ -65,7 +65,7 @@ pub(crate) fn text(v: &Value) -> String {
     v["runs"].as_array().map(|r| r.iter().filter_map(|x| x["text"].as_str()).collect()).unwrap_or_default()
 }
 
-fn seconds(s: &str) -> Option<u32> {
+pub(crate) fn seconds(s: &str) -> Option<u32> {
     let p: Vec<&str> = s.split(':').collect();
     if !(2..=3).contains(&p.len()) {
         return None;
@@ -300,9 +300,16 @@ impl Cookies {
         let key = ["SAPISID", "__Secure-3PAPISID"].iter().find_map(|k| jar.iter().find(|(n, _)| n == k)).map(|(_, v)| v.to_string()).ok_or("No YouTube login was found there. Sign in to YouTube first, then try again.")?;
         Ok(Cookies { header: jar.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("; "), key })
     }
+    pub(crate) fn header(&self) -> &str {
+        &self.header
+    }
     fn sign(&self) -> String {
+        self.sign_for(ORIGIN)
+    }
+    /// The signature is only good for one of YouTube's addresses.
+    pub(crate) fn sign_for(&self, origin: &str) -> String {
         let t = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let h: String = Sha1::digest(format!("{t} {} {ORIGIN}", self.key)).iter().map(|b| format!("{b:02x}")).collect();
+        let h: String = Sha1::digest(format!("{t} {} {origin}", self.key)).iter().map(|b| format!("{b:02x}")).collect();
         format!("SAPISIDHASH {t}_{h}")
     }
 }
@@ -720,6 +727,9 @@ fn reason(e: &str, id: &str) -> String {
 pub fn explain(err: &str) -> String {
     let e = err.to_lowercase();
     for (sign, say) in [
+        ("join this channel", "This video is only for paying members of the channel."),
+        ("live event will begin", "This video isn't out yet."),
+        ("premieres in", "This video isn't out yet."),
         ("private video", "This song is private."),
         ("confirm your age", "YouTube wants a sign-in for this song. Choose another version."),
         ("not a bot", "YouTube is asking for a sign-in from this network right now. Try again later."),
@@ -825,6 +835,10 @@ mod tests {
         assert_eq!(explain("ERROR: [youtube] x: Private video. Sign in"), "This song is private.");
         assert!(explain("ERROR: [youtube] x: Please sign in. This helps protect our community. Use --cookies").contains("for this song"));
         assert!(explain("something new").contains("termi-play update"));
+        assert_eq!(explain("ERROR: [youtube] x: Join this channel to get access to members-only content like this video, and other exclusive perks."), "This video is only for paying members of the channel.");
+        for e in ["This live event will begin in a few moments.", "ERROR: [youtube] x: Premieres in 2 days"] {
+            assert_eq!(explain(e), "This video isn't out yet.");
+        }
     }
 
     #[test]

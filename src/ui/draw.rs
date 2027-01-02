@@ -14,6 +14,7 @@ use crate::model::{Service, Track, clock};
 use crate::queue::Repeat;
 
 mod focus;
+mod tube;
 
 const TAB: [super::theme::Role; 3] = [H4, H2, H6];
 const HZ: [&str; 10] = ["31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz"];
@@ -146,7 +147,13 @@ impl Draw<'_> {
         self.s.fill(x, 0, box_w, ' ', pen);
         self.s.hit(x, 0, box_w, Act::Search);
         let from = x + 1 + self.icon(x + 1, 0, Icon::Search, "find", if typing { pen } else { th.pen(H2).on(ground) }) + 1;
-        let room = (x + box_w).saturating_sub(from + 1);
+        let mut room = (x + box_w).saturating_sub(from + 1);
+        // Stays as long as others can come in, whatever else is on the screen.
+        if let Some(sign) = a.room_sign() {
+            let at = self.s.right(x + box_w - 1, 0, sign, pen.bold());
+            self.s.hit(at, 0, sign.len(), Act::Key(Key::Char('C')));
+            room = at.saturating_sub(from + 1);
+        }
         // A secret is only shown as dots.
         let hidden = "•".repeat(if a.typing == Typing::Line(Ask::ClientSecret) { a.path.chars().count() } else { 0 });
         let text = match a.typing {
@@ -229,6 +236,7 @@ impl Draw<'_> {
             Mode::Reuse => "Copy a playlist",
             Mode::Manage => "This playlist",
             Mode::Link(_) => "Link an account",
+            Mode::Together => "Listen together",
             Mode::Broken => "Songs that no longer play",
             Mode::Best => "Best version",
             Mode::Visualizers => "Visualizers",
@@ -371,6 +379,9 @@ impl Draw<'_> {
         for (i, r) in rows.iter().enumerate() {
             let Some(l) = at[i].checked_sub(off).filter(|l| *l < v) else {
                 // The empty line under a song that has scrolled out still belongs to it.
+                if at[i] + 1 == off {
+                    self.tube_below(r, x, y + 1, w, bg);
+                }
                 continue;
             };
             let line = y + 1 + l;
@@ -664,6 +675,8 @@ impl Draw<'_> {
             }
             Row::Eq(e) => self.eq_row(*e, i, from, y, room, bg, sel),
             Row::Sur(e) => self.surround_row(*e, i, from, y, room, bg, sel),
+            Row::Song(t, From::Tube(n)) => self.tube_song(p, i, t, *n, x, y, w, bg, sel),
+            Row::Tube(e) => self.tube_row(*e, i, x, y, w, bg, sel),
             Row::Song(t, f) => self.song(p, i, t, *f, x, y, w, bg, sel),
         }
     }
@@ -1234,14 +1247,14 @@ impl Draw<'_> {
                         Some(Row::Save(_)) => ("x", "stop or remove", Some(Char('x')), true),
                         _ => ("enter", "open", Some(Enter), true),
                     };
-                    vec![what, ("[ ]", "other pages", Some(Char(']')), true), ("/", "search", Some(Char('/')), true), if q == Page::Home { tab } else { ("esc", "Home", Some(Esc), true) }]
+                    vec![what, ("[ ]", "other pages", Some(Char(']')), true), ("/", "search", Some(Char('/')), true), if q == Page::Home { tab } else { ("esc", if a.tube_deep() { "back" } else { "Home" }, Some(Esc), true) }]
                 }
                 (_, Mode::Themes | Mode::Visualizers) => vec![("up/down", "try", None, true), ("enter", "keep", Some(Enter), true), esc],
                 (_, Mode::Help) => vec![("up/down", "scroll", None, true), esc],
                 (_, Mode::Equalizer) => vec![("left/right", "change", None, true), ("enter", "back to normal", Some(Enter), true), ("up/down", "next line", None, true), esc],
                 (_, Mode::Surround) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("drag", "place a sound", None, true), esc],
                 (_, Mode::Broken | Mode::Best) => vec![("enter", if song { "play" } else { "choose" }, Some(Enter), true), ("a", "add", Some(Char('a')), song), ("x", "leave out", Some(Char('x')), song && a.mode == Mode::Broken), esc],
-                (_, Mode::AddTo | Mode::Reuse | Mode::Manage | Mode::Link(_)) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
+                (_, Mode::AddTo | Mode::Reuse | Mode::Manage | Mode::Link(_) | Mode::Together) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
                 (_, Mode::Hearing) if a.testing() => vec![("space", "I hear it", Some(Char(' ')), true), ("any other key", "stop", Some(Esc), true)],
                 (_, Mode::Hearing) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
                 (_, Mode::Focus) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("up/down", "move", None, true), esc],
