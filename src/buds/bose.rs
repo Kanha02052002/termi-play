@@ -129,9 +129,11 @@ impl Queue {
         self.step()
     }
 
-    /// Something more to ask in this round.
+    /// Something more to ask in this round, once.
     pub fn add(&mut self, id: u16, bytes: Vec<u8>) {
-        self.next.push_back(Item { id, what: None, bytes });
+        if self.next.iter().all(|i| i.bytes != bytes) {
+            self.next.push_back(Item { id, what: None, bytes });
+        }
     }
 
     /// Switch `what` by these steps, before anything else. An older wish for the same is forgotten.
