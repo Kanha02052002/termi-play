@@ -242,8 +242,9 @@ fn run() -> Result<(), String> {
     let _back = Terminal;
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
-        restore_terminal();
+        // First of all: writing to a window that is gone can fail.
         mood::mark::all().fell();
+        restore_terminal();
         // Only the place: the message could hold something that was typed.
         store::log(&format!("crash at {}", p.location().map_or(String::new(), |l| l.to_string())));
         before(p);

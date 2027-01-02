@@ -821,11 +821,12 @@ pub fn read(line: &str, artists: &Artists) -> Wish {
         let x = t.get(i).cloned().unwrap_or(end);
         let prev = |k: usize| i.checked_sub(k).map_or("", |i| t[i].word.as_str());
         let shown = x.shown.clone();
-        // "20 happy songs": what the songs are like can stand between.
-        let counts = num.is_some() && t[i.min(n)..].iter().find(|x| !matches!(x.kind(), Some(Kind::Mood | Kind::Sung)) && !x.is(Word::Very) && !x.is(Word::Or) && !x.is(Word::Too) && !(x.is(Word::Fill) && x.word == "and")).is_some_and(|x| x.is(Word::Songs));
+        // "20 happy songs": what the songs are like can stand between. But "1 h 30 happy songs" are 90 minutes, and "2 hours of 20 happy songs" are not.
+        let of = || t[..i].iter().rposition(|x| matches!(x.what, What::Word(Word::Number(_)))).is_some_and(|k| k > 0 && t[k - 1].word == "of");
+        let counts = num.is_some() && (unit != Some(Word::Hours) || of()) && t[i.min(n)..].iter().find(|x| !matches!(x.kind(), Some(Kind::Mood | Kind::Sung)) && !x.is(Word::Very) && !x.is(Word::Or) && !x.is(Word::Too) && !(x.is(Word::Fill) && x.word == "and")).is_some_and(|x| x.is(Word::Songs));
         // A number that nothing followed: "1 h 30" means minutes.
         if let (Some((v, _)), false) = (&num, counts || matches!(x.what, What::Word(Word::Number(_) | Word::Hours | Word::Minutes | Word::Songs | Word::Beats | Word::Half | Word::Fill | Word::Each | Word::Over | Word::Under))) {
-            if unit == Some(Word::Hours) && *v < 60.0 {
+            if unit == Some(Word::Hours) && *v < 60.0 && !of() {
                 w.secs = w.secs.map(|s| s + (*v * 60.0) as u32);
                 num = None;
             } else {
