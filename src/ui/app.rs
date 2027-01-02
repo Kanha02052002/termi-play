@@ -601,7 +601,8 @@ struct Under {
 }
 
 enum Step {
-    Queue,
+    /// The step of the queue with this number. The queue keeps fewer of them, so it may be gone.
+    Queue(u64),
     /// Songs that were put into this playlist together.
     Put(u64, Vec<Track>),
     Equalizer(Equalizer),
@@ -2082,19 +2083,41 @@ impl App {
 
     fn add(&mut self, t: &Track, first: bool) {
         let uid = self.held(0, |a| a.queue.add(t, first));
-        self.undo.push(Step::Queue);
+        self.queue_step();
         self.flash = Some((uid, self.t));
         self.say(format!("{}: {}. Press u to undo.", if first { "Playing next" } else { "Added to the queue" }, cut(&t.title, 50)));
     }
 
     fn remove(&mut self, uid: u64) {
         if let Some(t) = self.held(0, |a| a.queue.remove(uid)) {
-            self.undo.push(Step::Queue);
+            self.queue_step();
             self.say(format!("Removed {}. Press u to undo.", cut(&t.title, 50)));
         }
     }
 
+    /// The queue was changed in a way that it can undo.
+    fn queue_step(&mut self) {
+        self.undo.push(Step::Queue(self.queue.step()));
+    }
+
+    /// The steps of the queue, to be put away with it. What was done to playlists and the equalizer stays.
+    fn queue_steps(&mut self) -> Vec<Step> {
+        let (away, stay) = std::mem::take(&mut self.undo).into_iter().partition(|s| matches!(s, Step::Queue(_)));
+        self.undo = stay;
+        away
+    }
+
+    /// A queue is back with its steps. They go below what was done since, and those of the queue it takes over from are gone.
+    fn steps_back(&mut self, mut kept: Vec<Step>) {
+        self.queue_steps();
+        kept.append(&mut self.undo);
+        self.undo = kept;
+    }
+
     fn undo(&mut self) {
+        while matches!(self.undo.last(), Some(Step::Queue(n)) if !self.queue.can_undo(*n)) {
+            self.undo.pop();
+        }
         match self.undo.pop() {
             None => self.say("There is nothing to undo."),
             Some(Step::Equalizer(e)) => {
@@ -2127,7 +2150,7 @@ impl App {
                     self.say("The playlist this song was in is gone.");
                 }
             }
-            Some(Step::Queue) => match self.held(0, |a| a.queue.undo()) {
+            Some(Step::Queue(_)) => match self.held(0, |a| a.queue.undo()) {
                 Undone::Nothing => self.say("There is nothing to undo."),
                 Undone::Done(m) => self.say(m),
                 Undone::Replay(t) => {
@@ -2158,7 +2181,7 @@ impl App {
             format!("Kept {} in Saved songs.", cut(&t.title, 40))
         };
         if self.shelves[self.open].id == ListId::Saved {
-            let list = Arc::new(List { from: ListId::Saved.key(), name: "Saved songs".into(), tracks: self.library.saved.clone() });
+            let list = self.shared(List { from: ListId::Saved.key(), name: "Saved songs".into(), tracks: self.library.saved.clone() });
             self.held(1, |a| a.list = list);
         }
         self.cmds.push(Cmd::Save);
@@ -2414,7 +2437,7 @@ impl App {
         let playing = self.queue.context.as_ref().map(|c| c.list.clone()).filter(|l| l.from == id.key() && !l.tracks.is_empty() && id != ListId::Saved);
         self.loading = None;
         if let Some(tracks) = kept {
-            self.list = Arc::new(List { from: id.key(), name, tracks });
+            self.list = self.shared(List { from: id.key(), name, tracks });
         } else if let Some(l) = playing {
             self.list = l;
         } else {
@@ -2423,6 +2446,11 @@ impl App {
             self.cmds.push(Cmd::Load(id));
         }
         self.top();
+    }
+
+    /// The list itself when it is here already: each song that was played keeps its whole list.
+    fn shared(&self, l: List) -> Arc<List> {
+        std::iter::once(&self.list).chain(self.queue.lists()).find(|x| x.same(&l)).cloned().unwrap_or_else(|| Arc::new(l))
     }
 
     /// The songs of a list that is on this PC.
@@ -2440,7 +2468,7 @@ impl App {
     fn refresh(&mut self, id: ListId) {
         if self.shelves[self.open].id == id {
             if let Some(tracks) = self.kept_list(&id) {
-                let list = Arc::new(List { from: id.key(), name: self.list.name.clone(), tracks });
+                let list = self.shared(List { from: id.key(), name: self.list.name.clone(), tracks });
                 return self.held(1, |a| a.list = list);
             }
         }
@@ -2680,7 +2708,7 @@ impl App {
             Some(i) => {
                 self.open = i;
                 if let Some(p) = self.own_open() {
-                    let list = Arc::new(List { from: ListId::Own(p.id).key(), name: p.name.clone(), tracks: p.tracks.clone() });
+                    let list = self.shared(List { from: ListId::Own(p.id).key(), name: p.name.clone(), tracks: p.tracks.clone() });
                     self.held(1, |a| a.list = list);
                 }
             }
@@ -2886,6 +2914,8 @@ impl App {
             Job::SpotifyOut => {
                 self.accounts[0] = Account::Out;
                 self.shelve(Service::Spotify, Vec::new());
+                // Its page shows songs of the account.
+                (self.homes[0], self.homing[0]) = (None, false);
                 self.cmds.push(Cmd::SignOut(Service::Spotify));
                 self.say("Signed out of Spotify.");
             }
@@ -3352,7 +3382,7 @@ impl App {
             Key::Char('c') => match self.held(0, |a| a.queue.clear()) {
                 0 => self.say("There is nothing to clear."),
                 n => {
-                    self.undo.push(Step::Queue);
+                    self.queue_step();
                     self.say(format!("Cleared {}. Press u to undo.", count(n, "added song")));
                 }
             },
@@ -3601,7 +3631,7 @@ impl App {
                 let replaces = p.pick.as_ref().is_some_and(|k| self.queue.replaces(k));
                 let skipped = self.held(0, |a| p.pick.map_or(0, |k| a.queue.commit(k)));
                 if replaces {
-                    self.undo.push(Step::Queue);
+                    self.queue_step();
                     self.say("Playing what you described. Press u to go back to what played before.");
                 }
                 // Songs from the quick answers learn their length when they start.
@@ -3621,7 +3651,7 @@ impl App {
                     self.cmds.push(Cmd::Pause(true));
                 }
                 if skipped > 0 {
-                    self.undo.push(Step::Queue);
+                    self.queue_step();
                     self.say(format!("Skipped {}. Press u to undo.", count(skipped, "song")));
                 }
                 self.prep = None;
@@ -3770,7 +3800,7 @@ impl App {
                             l.name = self.shelves[self.open].name.clone();
                         }
                         l.from = id.key();
-                        self.list = Arc::new(l);
+                        self.list = self.shared(l);
                     }
                     Err(e) => {
                         if self.shelves[self.open].service.is_some() && self.shelves[self.open].name == "New playlist" {
@@ -4031,7 +4061,7 @@ impl App {
         if let Some(Sleep::At(a)) = self.sleep {
             if self.t >= a {
                 self.sleep = None;
-                if self.more || self.sounding() || self.means_to_play() {
+                if self.more || self.sounding() || self.means_to_play() || self.room_plays() {
                     self.set_playing(false);
                     self.say("The sleep timer stopped the music.");
                 }

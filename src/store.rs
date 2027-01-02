@@ -6,13 +6,18 @@ use crate::youtube::Login;
 use serde_json::Value;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 
 fn base(var: &str) -> PathBuf {
     std::env::var_os(var).map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
 }
 
 pub fn data_dir() -> PathBuf {
+    // A test never touches what the person keeps.
+    if cfg!(test) && std::env::var_os("TERMI_PLAY_HOME").is_none() {
+        return std::env::temp_dir().join("tp-tests");
+    }
     std::env::var_os("TERMI_PLAY_HOME").map(PathBuf::from).unwrap_or_else(|| base("APPDATA").join("termi-play"))
 }
 
@@ -136,6 +141,17 @@ pub struct Session {
     pub work: Option<Box<Session>>,
     /// Added songs that a room interrupted, by their number, and where they go on.
     pub left: Vec<(u64, Track, f64)>,
+}
+
+impl Session {
+    /// Nothing has changed since `o`, so it needn't be written again. Lists are only looked at by where they lie: a changed one is another one.
+    pub fn same(&self, o: &Session) -> bool {
+        let list = |a: &Context, b: &Context| Arc::ptr_eq(&a.list, &b.list) && Arc::ptr_eq(&a.order, &b.order) && a.pos == b.pos;
+        let lists = match (&self.context, &o.context) { (Some(a), Some(b)) => list(a, b), (a, b) => a.is_none() && b.is_none() };
+        let work = match (&self.work, &o.work) { (Some(a), Some(b)) => a.same(b), (a, b) => a.is_none() && b.is_none() };
+        lists && work && self.now == o.now && self.now.as_ref().map(|t| t.secs) == o.now.as_ref().map(|t| t.secs)
+            && (self.at, self.shuffle, self.repeat, self.looped) == (o.at, o.shuffle, o.repeat, o.looped) && self.added == o.added && self.left == o.left
+    }
 }
 
 /// A file was damaged and has been put aside.
@@ -372,6 +388,24 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     write().inspect_err(|_| {
         let _ = std::fs::remove_file(&new);
     }).map_err(|e| format!("Couldn't save: {e}"))
+}
+
+/// Logins are kept and deleted one at a time, so that none comes back after signing out.
+static LOGIN: Mutex<()> = Mutex::new(());
+
+/// For tests that keep a login or sign out.
+#[cfg(test)]
+pub static KEPT: Mutex<()> = Mutex::new(());
+
+/// Keep a login, unless its sign-in was stopped. Signing out stops it first and deletes then.
+pub fn keep_login(stop: &AtomicBool, keep: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let _one = LOGIN.lock().unwrap_or_else(|e| e.into_inner());
+    if stop.load(SeqCst) { Err("The sign-in was stopped.".into()) } else { keep() }
+}
+
+pub fn drop_login(delete: impl FnOnce()) {
+    let _one = LOGIN.lock().unwrap_or_else(|e| e.into_inner());
+    delete();
 }
 
 /// A short log, started again when it reaches 256 KB. Never give it links, searches or logins.

@@ -26,6 +26,8 @@ struct Aside {
     sleep: Option<Sleep>,
     undo: Vec<Step>,
     heard: (f64, bool),
+    /// The repeated part of its song.
+    part: Option<super::practice::Marked>,
     /// Where the list of the break says it is from.
     key: String,
     /// The user chose other music in the break, and that plays on. This queue waits until it is asked for.
@@ -512,6 +514,7 @@ impl App {
     }
 
     fn focus_aside(&mut self, list: List, at: usize) {
+        let part = self.part_aside();
         let (first, key) = (list.tracks[at].clone(), list.from.clone());
         let order = Arc::new((0..list.tracks.len() as u32).collect());
         let queue = std::mem::replace(&mut self.queue, Queue::new(self.clock ^ self.t as u64));
@@ -522,7 +525,8 @@ impl App {
             self.queue.toggle_shuffle();
         }
         let sleep = self.sleep.take_if(|s| *s == Sleep::AfterSong);
-        self.rounds.aside.push(Aside { queue, at: self.at, next: self.pending.take(), sleep, undo: std::mem::take(&mut self.undo), heard: (self.listened, self.counted), key, stays: false, stopped: false });
+        let undo = self.queue_steps();
+        self.rounds.aside.push(Aside { queue, at: self.at, next: self.pending.take(), sleep, undo, part, heard: (self.listened, self.counted), key, stays: false, stopped: false });
         self.silence();
         self.launch(None, first, 0.0, true);
     }
@@ -548,14 +552,14 @@ impl App {
             self.rounds.modes = Some((own.key, self.queue.shuffle, self.queue.repeat));
         }
         self.queue = own.queue;
-        let since = std::mem::replace(&mut self.undo, own.undo);
-        self.undo.extend(since.into_iter().filter(|s| !matches!(s, Step::Queue)));
+        self.steps_back(own.undo);
         for (t, first) in added.iter().map(|t| (t, false)).chain(one.iter().map(|t| (t, true))) {
             self.queue.add(t, first);
-            self.undo.push(Step::Queue);
+            self.queue_step();
         }
         self.sleep = self.sleep.take().or(own.sleep);
         self.silence();
+        self.part_waits(own.part);
         (self.at, self.shown) = (own.at, own.at);
         let Some(now) = self.now().cloned() else { return false };
         if own.at > 0.0 {
@@ -631,7 +635,7 @@ impl App {
             (queue.shuffle, queue.repeat) = (s.shuffle, s.repeat);
             queue.restore(s.added, s.context, s.now);
             self.room_restore(s.left);
-            self.rounds.aside.insert(0, Aside { queue, at: s.at.max(0.0), next: None, sleep: None, undo: Vec::new(), heard: (0.0, false), key: String::new(), stays: true, stopped: false });
+            self.rounds.aside.insert(0, Aside { queue, at: s.at.max(0.0), next: None, sleep: None, undo: Vec::new(), part: None, heard: (0.0, false), key: String::new(), stays: true, stopped: false });
             work = s.work;
         }
     }

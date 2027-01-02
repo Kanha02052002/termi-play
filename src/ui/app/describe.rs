@@ -155,7 +155,7 @@ impl App {
             Wanted::Add => {
                 let l = self.described.list.clone();
                 self.held(0, |a| a.queue.add_all(&l.tracks));
-                self.undo.push(Step::Queue);
+                self.queue_step();
                 self.say(format!("Added to the queue: {}. Press u to undo.", count(l.tracks.len(), "song")));
             }
         }

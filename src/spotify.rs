@@ -26,7 +26,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
-const SECRET: &str = "spotify";
+const SECRET: &str = if cfg!(test) { "test-spotify" } else { "spotify" };
 const PORT: u16 = 8898;
 const LIKED: &str = "liked";
 /// Songs asked about at once.
@@ -118,7 +118,11 @@ pub fn remembered() -> bool {
 }
 
 pub fn forget() {
-    win::forget_secret(SECRET);
+    crate::store::drop_login(|| win::forget_secret(SECRET));
+}
+
+fn keep_it(login: &[u8], stop: &AtomicBool) -> Result<(), String> {
+    crate::store::keep_login(stop, || win::save_secret(SECRET, login))
 }
 
 /// Connect with the kept login, or through the browser when there is none.
@@ -162,7 +166,7 @@ pub fn connect(stop: &AtomicBool) -> Result<(Session, String), String> {
     }
     let user = session.username();
     let keep = Credentials { username: Some(user.clone()), auth_type: librespot_protocol::authentication::AuthenticationType::AUTHENTICATION_STORED_SPOTIFY_CREDENTIALS, auth_data: session.auth_data() };
-    win::save_secret(SECRET, &serde_json::to_vec(&keep).map_err(|e| e.to_string())?)?;
+    keep_it(&serde_json::to_vec(&keep).map_err(|e| e.to_string())?, stop).inspect_err(|_| session.shutdown())?;
     let name = session.get_user_attribute("name").filter(|n| !n.is_empty()).unwrap_or(user);
     Ok((session, name))
 }
@@ -470,6 +474,17 @@ impl Spotify {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_login_is_not_kept_after_signing_out() {
+        let _one = crate::store::KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let stop = AtomicBool::new(false);
+        keep_it(b"a", &stop).unwrap();
+        assert!(remembered());
+        stop.store(true, SeqCst);
+        forget();
+        assert!(keep_it(b"a", &stop).is_err() && !remembered());
+    }
 
     #[test]
     fn a_mix_is_found_in_the_answer() {
