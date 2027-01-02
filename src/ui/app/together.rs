@@ -694,7 +694,7 @@ impl App {
             let songs: Vec<Song> = mine.iter().filter_map(Song::of).take(NEXT).collect();
             self.say(match &songs[..] {
                 [s] => format!("Sent to the room: {}.", cut(&s.title, 50)),
-                v => format!("Sent to the room: {}.", count(v.len(), "song")),
+                v => format!("Sent to the room: {}.{}", count(v.len(), "song"), if mine.len() > v.len() { format!(" {} more were left out.", mine.len() - v.len()) } else { String::new() }),
             });
             songs.into_iter().for_each(|s| self.order(Order::Add(s)));
             // It is the room's now, and can't be taken back here.
@@ -1834,6 +1834,133 @@ mod tests {
             a.key(Key::Char(' '));
             live(&mut a, 2.0);
             assert!(a.sounding());
+        }
+    }
+
+    /// The answer to a description is songs 200 and on, and its page is open.
+    fn described(a: &mut App, n: usize) {
+        a.key(Key::Char('W'));
+        assert!(a.mode == Mode::Describe);
+        a.key(Key::Esc);
+        a.key(Key::Char('W'));
+        a.paste("calm");
+        a.key(Key::Enter);
+        a.hear(Event::Described(Box::new(crate::mood::words::Answer { line: "calm".into(), notes: vec![], tracks: (200..200 + n).map(t).collect() })));
+        assert_eq!(a.described.list.tracks.len(), n);
+        a.cmds.clear();
+    }
+
+    fn choose(a: &mut App, w: Wanted) {
+        a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Do(Job::Described(x), ..) if *x == w)).unwrap();
+        a.key(Key::Enter);
+    }
+
+    #[test]
+    fn a_guest_sends_what_was_described_and_never_plays_it() {
+        let mut a = guest();
+        described(&mut a, 25);
+        choose(&mut a, Wanted::Play);
+        assert!(a.msg.contains("chooses"), "{}", a.msg);
+        // One song of the answer is no different.
+        let i = a.rows(1).iter().position(|r| matches!(r, Row::Song(_, From::Described(3)))).unwrap();
+        a.sel[1] = i;
+        a.key(Key::Enter);
+        step(&mut a, 30.0);
+        assert!(starts(&a).is_empty() && a.now() == Some(&t(70)) && added(&a) == [71, 72] && a.queue.context.is_none());
+        // All go to the room, as many as it takes at once.
+        choose(&mut a, Wanted::Add);
+        step(&mut a, 30.0);
+        assert_eq!(a.msg, "Sent to the room: 20 songs. 5 more were left out.");
+        assert_eq!(orders(&mut a), (200..220).map(|i| Order::Add(Song::of(&t(i)).unwrap())).collect::<Vec<_>>());
+        assert_eq!(added(&a), [71, 72]);
+        a.key(Key::Char('u'));
+        assert_eq!((a.msg.as_str(), added(&a)), ("There is nothing to undo.", vec![71, 72]));
+    }
+
+    #[test]
+    fn a_host_plays_and_adds_what_was_described() {
+        let mut a = host();
+        described(&mut a, 5);
+        choose(&mut a, Wanted::Add);
+        assert_eq!(added(&a), [50, 200, 201, 202, 203, 204]);
+        a.key(Key::Char('u'));
+        assert_eq!(added(&a), [50]);
+        choose(&mut a, Wanted::Play);
+        assert_eq!(starts(&a), [(200, 0)]);
+        a.hear(Event::Started(t(200)));
+        let m = told(&mut a, 400.0, 0.1).unwrap();
+        assert_eq!((m.song, m.next.len()), (Song::of(&t(200)), 5), "the room hears it");
+        // What a guest added since then stays when the host goes back.
+        news(&mut a, News::Added("Eva".into(), Song::of(&t(99)).unwrap()));
+        a.cmds.clear();
+        a.key(Key::Char('u'));
+        assert_eq!((starts(&a), added(&a)), (vec![(2, 0)], vec![50, 99]));
+    }
+
+    #[test]
+    fn undo_keeps_the_room_and_the_own_queue_apart() {
+        // What was described played before the room.
+        let mut a = app();
+        described(&mut a, 5);
+        choose(&mut a, Wanted::Play);
+        a.hear(Event::Started(t(200)));
+        join(&mut a);
+        news(&mut a, News::Now(moment(1, 70, 60.0, &[71, 72])));
+        step(&mut a, 800.0);
+        a.hear(Event::Started(t(70)));
+        a.cmds.clear();
+        a.key(Key::Char('u'));
+        step(&mut a, 30.0);
+        assert!(a.msg == "There is nothing to undo." && starts(&a).is_empty() && added(&a) == [71, 72] && a.now() == Some(&t(70)), "{}", a.msg);
+        // Added for the room, and then left: that is no step of the own queue.
+        choose_or_open(&mut a);
+        choose(&mut a, Wanted::Add);
+        a.together_job(Near::Leave);
+        assert_eq!(a.queue.upcoming().count(), 4, "the own list is back");
+        a.cmds.clear();
+        a.key(Key::Char('u'));
+        // The step from before the room brings back what played before the description, and nothing of the room.
+        assert_eq!(starts(&a), [(2, 0)]);
+        assert!(!added(&a).iter().any(|i| [71, 72].contains(i) || (201..205).contains(i)), "{:?}", added(&a));
+        assert_eq!(a.queue.upcoming().next().map(|u| u.1.clone()), Some(t(3)));
+    }
+
+    fn choose_or_open(a: &mut App) {
+        if a.mode != Mode::Describe {
+            described(a, 5);
+        }
+    }
+
+    #[test]
+    fn a_description_waits_for_the_end_of_a_hearing_test() {
+        for guest in [true, false] {
+            let mut a = app();
+            if guest {
+                enter_room(&mut a);
+            }
+            a.key(Key::Char('W'));
+            a.paste("calm");
+            a.key(Key::Enter);
+            a.key(Key::Esc);
+            a.hear_job(HearJob::Open);
+            a.hear_job(HearJob::Start);
+            live(&mut a, 0.5);
+            assert!(a.testing());
+            a.cmds.clear();
+            // The answer comes in the middle of it: nothing is heard, and the test goes on.
+            a.hear(Event::Described(Box::new(crate::mood::words::Answer { line: "calm".into(), notes: vec![], tracks: vec![t(200), t(201)] })));
+            assert!(live(&mut a, 0.5).0.is_empty() && a.testing() && !a.sounding() && a.mode == Mode::Hearing);
+            // The key of the page ends the test and does nothing else.
+            a.key(Key::Char('W'));
+            assert!(!a.testing() && a.mode == Mode::Hearing);
+            assert!(live(&mut a, 2.0).0.is_empty() && !a.sounding());
+            // Afterwards it is there, and plays when it is asked to.
+            a.key(Key::Char('W'));
+            a.key(Key::Esc);
+            assert_eq!(a.described.list.tracks.len(), 2);
+            a.cmds.clear();
+            a.described_job(Wanted::Play);
+            assert_eq!(starts(&a), if guest { vec![] } else { vec![(200, 0)] });
         }
     }
 

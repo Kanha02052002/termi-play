@@ -16,6 +16,7 @@ mod local;
 mod lyrics;
 mod media;
 mod model;
+mod mood;
 mod net;
 mod playlist;
 mod practice;
@@ -284,6 +285,8 @@ fn run() -> Result<(), String> {
         rounds,
         flood: None,
     };
+    mood::all().load();
+    main.app.tastes = mood::all().clone();
     main.engine.out.energy().load();
     if !youtube::has_tool() {
         main.app.warn(youtube::MISSING);
@@ -312,6 +315,7 @@ fn run() -> Result<(), String> {
     main.forever(rx);
     main.save_session(true);
     main.engine.out.energy().save();
+    mood::all().save();
     Ok(())
 }
 
@@ -518,6 +522,7 @@ impl Main {
             self.spotify_in();
         }
         self.files();
+        self.learn();
         self.app.show_page(ui::app::Page::Home);
         if !self.app.set.folders.is_empty() {
             self.scan();
@@ -1043,6 +1048,7 @@ impl Main {
                     store::save("downloads.json", &self.app.downloads)
                 });
                 self.files();
+                self.learn();
                 match saved {
                     Ok(()) => self.got = self.app.downloads.clone(),
                     Err(e) => self.app.warn(e),
@@ -1052,7 +1058,29 @@ impl Main {
                 let tx = Mutex::new(self.tx.clone());
                 self.desk.order(o, move |e| _ = tx.lock().unwrap().send(Msg::App(Event::Together(n, e))));
             }
+            Cmd::Describe(line, songs) => {
+                let seed = self.app.clock;
+                let saved: std::collections::HashMap<(Service, Arc<str>), std::path::PathBuf> = self.app.downloads.iter().map(|(t, p)| ((t.service, t.id.clone()), p.clone())).collect();
+                self.aside(move |tx| {
+                    let here = |t: &Track| match t.service {
+                        Service::Local => std::path::Path::new(&*t.id).is_file(),
+                        s => saved.get(&(s, t.id.clone())).is_some_and(|p| p.is_file()),
+                    };
+                    let a = mood::words::answer(&line, &songs, mood::of, here, win::online(), seed);
+                    let _ = tx.send(Msg::App(Event::Described(Box::new(a))));
+                });
+            }
+            Cmd::Learn => self.learn(),
         }
+    }
+
+    /// Listen to the songs on this PC while there is nothing better to do, when that is wanted.
+    fn learn(&self) {
+        let m = &self.app.tastes;
+        let songs = self.app.downloads.iter().cloned().chain(self.app.music.iter().map(|s| (ui::app::track_of(s), s.path.clone())));
+        let mut list = if self.app.set.listen == Some(true) { m.todo(songs) } else { m.nothing() };
+        list.turn = Some(store::data_dir().join("moods-reading.lock"));
+        self.engine.out.energy().idle(list);
     }
 
     /// Tell the player which songs it finds on this PC.
@@ -1373,7 +1401,10 @@ impl Main {
     fn save_energy(&mut self) {
         self.measured = Instant::now();
         let e = self.engine.out.energy();
-        self.aside(move |_| e.save());
+        self.aside(move |_| {
+            e.save();
+            mood::all().save();
+        });
     }
 
     fn save_settings(&mut self) {

@@ -1,0 +1,126 @@
+I hate sad songs	no sad
+anything but sad	no sad
+I don't like sad songs	no sad
+not in the mood for anything sad	no sad
+no more sad songs please	no sad
+calm but not boring	calm, ?no boring
+something to cry to	sad
+male singer, calm	calm, sung, ?male
+female vocals, slow	slow, sung, ?female
+live songs, loud	lively, ?live
+cold winter evening	?cold, ?winter, ?evening
+warm summer evening	?warm, ?summer, ?evening
+lofi for studying	focus, ?lofi
+chill beats to study to	calm, focus, ?beats
+songs for the shower	?shower
+rainy day	?rainy, ?day
+party till midnight, 3 hours	dance, 180 min, ?till, ?midnight
+not over 120 bpm	0-120
+not under 100 bpm	100-up
+not faster than 120 bpm	0-120
+no faster than 120 bpm	0-120
+not between 100 and 120 bpm	no 100-120
+100 - 120 bpm	100-120
+2-3 hours calm	calm, 180 min
+songs under 4 minutes	each 0-240
+short songs, happy	each 0-180, happy
+90s rock, loud	lively, ?90, ?s, ?rock
+1:30 of calm	calm, 90 min
+one and a half hour calm	calm, 90 min
+clam and quite	calm
+realxing musci for slepe	calm, ?musci
+hapy and dansable	dance, happy
+no vocls	no sung
+no singging	no sung
+no siging	no sung
+without voclas, 1 huor	no sung, 60 min
+instrumentl only	no sung
+no words	no sung
+songs without words	no sung
+happy soft cell	by softcell, happy
+slow club	dance, slow
+slow club 20 songs	dance, slow, 20 songs
+by slow club	by slowclub
+wild nothing	by wildnothing
+quiet riot	by quietriot
+m83	by m83
+calm m83	by m83, calm
+u2	by u2
+p!nk	by pnk
+by p!nk	by pnk
+r.e.m.	by rem
+dr. dre	by drdre
+by dr. dre	by drdre
+ac/dc	by acdc
+the who	by who
+by the who	by who
+panic! at the disco	by panicatthedisco
+the 1975	by 1975
+fun.	by fun
+blue	sad
+muse or coldplay, fast	by muse|by coldplay, fast
+imagin dragons	?imagin, ?dragons
+coldpaly	?coldpaly
+coldplay but not fast	by coldplay, no fast
+everything except coldplay	no by coldplay
+only spotify	on Spotify
+offline songs	on this PC
+downloaded songs, calm	calm, on this PC
+not on youtube	no on YouTube
+ruhige Musik, 2 Stunden	?ruhige, ?Musik, ?2, ?Stunden
+ohne Gesang, ruhig	?ohne, ?Gesang, ?ruhig
+música tranquila, 2 horas	calm, ?música, ?2, ?horas
+triste mais pas lent	?triste, ?mais, ?pas, ?lent
+musique calme sans voix	calm, ?musique, ?sans, ?voix
+udaas gaane	?udaas, ?gaane
+शांत संगीत	?शांत, ?संगीत
+静かな曲 2時間	?静かな曲, ?2, ?時間
+😴😴	?😴😴
+happy 🎉 20 songs	happy, 20 songs, ?🎉
+I'm feeling down, cheer me up	happy
+give me energy	lively
+I can't sleep	calm
+make me happy	happy
+work out	lively
+working out	lively
+I am working, no lyrics	focus, no sung
+hard to concentrate, need quiet	calm, focus
+slow to fast	fast, slow
+neither fast nor loud, by muse	by muse, no fast, no lively
+less sad	no sad
+a bit sad	sad
+not so happy	no happy
+very very calm	very calm
+super fast, over 160 bpm, 30 min	160-up, very fast, 30 min
+at least 2 hours	120 min
+no longer than 1 hour	60 min
+more energy	lively
+calm energy	calm, lively
+low tempo	slow
+high tempo	fast
+upbeat but soft	calm, lively
+calm the who	by who, calm
+i was never sad	no sad
+cold songs, calm	calm, ?cold
+live, calm	calm, ?live
+male, calm	calm, ?male
+heart songs	?heart
+calm, by the 1975	by 1975, calm
+calm, tyler, the creator	by tylerthecreator, calm
+sad songs, not blue	no sad, sad
+calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm calm by nobody	calm
+please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play please play  no singing	
+20 minutes of 20 songs	20 min, 20 songs
+10 to 15 songs	15 songs
+calm or happy, not loud	calm|happy, no lively
+happy or not sad	happy, no sad
+no sad or slow songs, happy	happy, no sad, no slow
+music without vocals or drums	no sung, ?no drums
+no vocals, drums	no sung, ?drums
+not slow and not fast	no fast, no slow
+sleep 8 hours	calm, 480 min
+songs for running at 170	lively, ?170
+rock	?rock
+jazz, 1 hour	60 min, ?jazz
+romantic	?romantic
+angry	?angry

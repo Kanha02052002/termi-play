@@ -169,7 +169,7 @@ impl App {
             o.extend(self.most.iter().take(FEW).enumerate().map(|(i, t)| Row::Song(t, From::Most(i))));
             o.push(Row::Blank);
         }
-        o.extend([head("MORE"), go(Page::Pc, "This PC: downloads and your own music"), go(Page::Settings, "Settings")]);
+        o.extend([head("MORE"), Row::Do(Job::Press('W'), "Describe what you want to hear".into(), None), go(Page::Pc, "This PC: downloads and your own music"), go(Page::Settings, "Settings")]);
         o
     }
 
@@ -275,7 +275,7 @@ impl App {
         o.extend([Dir, Name, Folders, AtOnce, Exists, PlaySaved, Tags, Cover, Words].map(Row::Set));
         o.extend([Row::Blank, head("LOOK")]);
         o.extend([Density, Effects, Turns, Ambient].map(Row::Set));
-        o.extend([press('t', "Themes"), press('v', "Visualizers"), Row::Blank, head("OTHER"), press('i', "Accounts and memory"), press('C', "Listen together"), press('?', "Every key")]);
+        o.extend([press('t', "Themes"), press('v', "Visualizers"), Row::Blank, head("OTHER"), Row::Set(Listen), press('i', "Accounts and memory"), press('C', "Listen together"), press('?', "Every key")]);
         o
     }
 
@@ -305,6 +305,7 @@ impl App {
             SetRow::Turns => ("New visualizer", match s.visualizer_turns.as_str() { "song" => "every song", "time" => "every 30 s", _ => "never" }.into(), "changes by itself"),
             SetRow::Ambient => ("Ambient light", self.ambient_set().into(), "the cover's colours around the edges: off, soft or full"),
             SetRow::Speed | SetRow::Pitch | SetRow::Loop => self.practice_row(r),
+            SetRow::Listen => ("Listen ahead", on(s.listen == Some(true)), "listen to the music on this PC in the background, to find songs by a description"),
         }
     }
 
@@ -348,6 +349,10 @@ impl App {
             SetRow::Focus(l) => s.focus.change(l, d),
             SetRow::Turns => s.visualizer_turns = turn(["never", "song", "time"], match s.visualizer_turns.as_str() { "song" => "song", "time" => "time", _ => "never" }, v).into(),
             SetRow::Ambient => return self.next_ambient(d),
+            SetRow::Listen => {
+                s.listen = Some(s.listen != Some(true));
+                self.cmds.push(Cmd::Learn);
+            }
             SetRow::Dir => {
                 let was = s.saving.dir.as_ref().map_or(String::new(), |p| p.display().to_string());
                 self.ask(Ask::SaveDir);
@@ -734,6 +739,7 @@ impl App {
             }
             Job::ClearDone => self.items.retain(|i| busy(&i.state)),
             Job::Focus(j) => self.focus_job(j),
+            Job::Described(w) => self.described_job(w),
             _ => {}
         }
     }
@@ -801,6 +807,7 @@ impl App {
                 let at = songs(i.min(shelf.items.len())).count();
                 Some((list("explore", &shelf.name, songs(shelf.items.len()).collect()), at))
             }
+            From::Described(i) => Some((self.described.list.clone(), i)),
             _ => None,
         }
     }
@@ -963,6 +970,9 @@ impl App {
             Event::Tube(n, r) => self.tube_news(n, r),
             // Answers about a song that is no longer playing come too late.
             Event::Lyrics(t, r) => {
+                if let Ok(l) = &r {
+                    self.tastes.sung(&t, l);
+                }
                 if self.now() == Some(&t) && self.set.lyrics {
                     self.no_answer = r.is_err();
                     self.lyrics = Some(r.unwrap_or(Lyrics::None));
@@ -1035,11 +1045,13 @@ impl App {
                 }
                 (self.music, self.scanning) = (v, None);
                 self.refresh(ListId::Local);
+                self.cmds.push(Cmd::Learn);
                 if self.mode == Mode::Page(Page::Pc) {
                     self.say(format!("{} in your folders.", count(n, "song")));
                 }
             }
             Event::Bring(name, tracks, play) => self.bring(name, tracks, play),
+            Event::Described(a) => self.answer_described(*a),
             _ => {}
         }
     }

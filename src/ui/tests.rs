@@ -84,6 +84,10 @@ fn answer(a: &mut App) {
                 a.hear(Event::Best(s, Ok(Copies { all: found, note: None })));
             }
             Cmd::Scan => a.hear(Event::Music(vec![])),
+            Cmd::Describe(l, songs) => {
+                let known = a.tastes.clone();
+                a.hear(Event::Described(Box::new(crate::mood::words::answer(&l, &songs, |t| known.of(t), |t| t.service == Service::Local, true, 1))));
+            }
             Cmd::Load(id) => a.hear(Event::Loaded(id, Ok(List { from: String::new(), name: "Mix".into(), tracks: (60..80).map(|i| t(Service::YouTube, i)).collect() }))),
             _ => {}
         }
@@ -141,7 +145,7 @@ fn nothing_breaks_or_moves_over_many_actions() {
 }
 
 fn many_actions(pics: bool, w: usize, h: usize) {
-    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGPB/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}RNyXXXYC";
+    const LETTERS: &[u8] = b"jkjkjkjkhl123aAxJKcungGPB/wtvVbzeEi?dDsr,.-=m pnqfSoOMTSLH[][]{}RNyXXXYCW";
     let mut a = app();
     // Half of the runs show all of YouTube on its page.
     a.set.tube.all = pics;

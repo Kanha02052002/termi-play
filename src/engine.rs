@@ -190,6 +190,10 @@ impl Engine {
         if self.job.as_ref().is_some_and(|j| j.track == t) {
             return;
         }
+        // The beats of a song on this PC are known before it plays.
+        if let Some(f) = crate::mood::file_of(&t, &self.files) {
+            self.out.energy().soon(self.out.moods().item(&t, f));
+        }
         self.drop_job();
         self.ready = None;
         self.jobs += 1;
@@ -281,16 +285,12 @@ impl Engine {
         self.copy = song.copy.clone().map(|c| (c, song.secs));
         self.turn = self.change(at);
         // The same song can come from another file than before, and a Spotify song from YouTube isn't the same recording.
-        let other = match t.service {
-            Service::Local => song.stamp,
-            Service::Spotify => 1,
-            Service::YouTube => 0,
-        };
+        let other = crate::mood::other(&t, song.stamp);
         self.out.energy().begin(self.turn, &t, at, other);
+        self.out.moods().begin(self.turn, &t, at, other);
         // A song on this PC can be read to its end now. From the web nothing is fetched for this.
-        let file = if t.service == Service::Local { Some(PathBuf::from(&*t.id)) } else { self.files.get(&*t.id).cloned() };
-        if let Some(f) = file {
-            self.out.energy().read(&t, f);
+        if let Some(f) = crate::mood::file_of(&t, &self.files) {
+            self.out.energy().read(&t, f, self.out.moods().want(&t, other));
         }
         self.told = false;
         self.out.set_paused(false);
@@ -320,6 +320,7 @@ impl Engine {
         } else {
             self.change(at)
         };
+        self.out.moods().begin(self.turn, &t, at, 0);
         self.out.energy().begin(self.turn, &t, at, 0);
         self.told = false;
         self.out.set_paused(false);
@@ -336,6 +337,7 @@ impl Engine {
         }
         let Some((t, p)) = &self.now else { return };
         self.turn = self.out.jump(at);
+        self.out.moods().jump(self.turn, at);
         self.out.energy().jump(self.turn, at);
         self.told = false;
         match p {

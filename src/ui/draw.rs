@@ -243,6 +243,7 @@ impl Draw<'_> {
             Mode::Lyrics if a.set.karaoke.on => "Karaoke",
             Mode::Lyrics => "Lyrics",
             Mode::Focus => "Focus",
+            Mode::Describe => "Describe it",
             _ => "",
         };
         // The pages side by side, where there is room for their names.
@@ -1275,7 +1276,8 @@ impl Draw<'_> {
                     vec![("enter", what, Some(Enter), true), ("up/down", "move", None, true), esc]
                 }
                 (_, Mode::Practice) => vec![("left/right", "change", None, true), ("enter", "back to normal", Some(Enter), true), ("X", "repeat a part", Some(Char('X')), true), esc],
-                (_, m) => vec![("enter", "play", Some(Enter), song), ("a", "add", Some(Char('a')), song), ("A", "play next", Some(Char('A')), song), ("f", "keep", Some(Char('f')), song), ("d", "save", Some(Char('d')), song), ("o", "to playlist", Some(Char('o')), song), ("O", "copy, export", Some(Char('O')), m == Mode::List), if m == Mode::Search { esc } else { tab }],
+                (_, Mode::Describe) if !song => vec![("enter", "choose", Some(Enter), true), ("W", "describe anew", Some(Char('W')), true), esc],
+                (_, m) => vec![("enter", "play", Some(Enter), song), ("a", "add", Some(Char('a')), song), ("A", "play next", Some(Char('A')), song), ("f", "keep", Some(Char('f')), song), ("d", "save", Some(Char('d')), song), ("o", "to playlist", Some(Char('o')), song), ("O", "copy, export", Some(Char('O')), m == Mode::List), if matches!(m, Mode::Search | Mode::Describe) { esc } else { tab }],
             }
         };
         let end = if a.typing == Typing::No {

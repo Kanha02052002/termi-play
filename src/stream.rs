@@ -350,13 +350,18 @@ impl Song {
         Song::from_reader(r).map(|s| Song { secs, top, web: Some(w), ..s })
     }
 
+    /// The size and age of a file as one number.
+    pub fn stamp_of(m: std::io::Result<std::fs::Metadata>) -> u64 {
+        m.map_or(0, |m| {
+            let changed = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
+            changed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ m.len()
+        })
+    }
+
     /// A song in a file on this PC.
     pub fn open_file(p: &Path) -> Result<Song, String> {
         let f = std::fs::File::open(p).map_err(|_| "This file is no longer there.")?;
-        let stamp = f.metadata().map_or(0, |m| {
-            let changed = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
-            changed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ m.len()
-        });
+        let stamp = Song::stamp_of(f.metadata());
         let kind = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let mut s = Song::from_source(Box::new(f), &kind)?;
         let secs = |t: &symphonia::core::formats::Track| Some(t.time_base?.calc_time(Timestamp::new(i64::try_from(t.num_frames?).ok()?))?.as_secs_f64().round() as u32);

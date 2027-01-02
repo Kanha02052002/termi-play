@@ -11,6 +11,7 @@ mod practice;
 mod focus;
 use crate::bring;
 pub mod tube;
+mod describe;
 use crate::explore;
 use crate::history::{self, History};
 use crate::link;
@@ -180,6 +181,10 @@ pub enum Cmd {
     Stop,
     /// A page of all of YouTube, or what comes after this key.
     Tube(u64, crate::tube::What, Option<String>),
+    /// Choose from these songs of the user by a description.
+    Describe(String, Vec<Track>),
+    /// Listen to the songs on this PC that aren't known yet.
+    Learn,
 }
 
 #[derive(Clone, Debug)]
@@ -231,6 +236,7 @@ pub enum Event {
     /// Songs from outside, with a name for them, and whether they should play at once.
     Bring(String, Vec<Track>, bool),
     Together(u32, crate::together::News),
+    Described(Box<crate::mood::words::Answer>),
     /// The colours of a song's cover.
     Tones(Track, super::ambient::Tones),
     Tube(u64, Result<crate::tube::Answer, String>),
@@ -288,6 +294,7 @@ pub enum SetRow {
     Pitch,
     Loop,
     Focus(crate::focus::Length),
+    Listen,
 }
 
 /// A song held by the mouse.
@@ -330,6 +337,8 @@ pub enum Mode {
     Manage,
     Link(Service),
     Together,
+    /// Choose songs by a description.
+    Describe,
     /// Songs of a playlist that no longer play, with what can take their place.
     Broken,
     /// The copies of a song, best first.
@@ -357,6 +366,7 @@ pub enum Ask {
     RoomCode,
     RoomAddress,
     RoomName,
+    Describe,
 }
 
 impl Ask {
@@ -376,6 +386,7 @@ impl Ask {
             Ask::RoomCode => "The code of the room, then enter",
             Ask::RoomAddress => "The address the room shows, then enter",
             Ask::RoomName => "The name the others see, then enter",
+            Ask::Describe => "For example: calm, no singing, 2 hours",
         }
     }
 }
@@ -484,6 +495,17 @@ pub enum Job {
     Hearing(HearJob),
     Focus(focus::FocusJob),
     Tube(tube::TubeJob),
+    Described(Wanted),
+}
+
+/// What to do with a description.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Wanted {
+    New,
+    Change,
+    Example(usize),
+    Play,
+    Add,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -499,6 +521,8 @@ pub enum From {
     Shelf(usize, usize),
     /// A video on the page of all of YouTube.
     Tube(usize),
+    /// A song that a description found.
+    Described(usize),
 }
 
 pub enum Row<'a> {
@@ -768,6 +792,9 @@ pub struct App {
     /// Milliseconds since that second began.
     pub second: f64,
     pub cmds: Vec<Cmd>,
+    /// Tempo, energy and singing of the songs that were heard.
+    pub tastes: crate::mood::Moods,
+    pub described: describe::Described,
 
     // ---- motion ----
     pub t: f64,
@@ -919,6 +946,8 @@ impl App {
             clock: 0,
             second: 0.0,
             cmds: Vec::new(),
+            tastes: Default::default(),
+            described: Default::default(),
             t: 0.0,
             vt: 0.0,
             theme,
@@ -1186,6 +1215,7 @@ impl App {
                 Mode::Manage => self.manage_rows(),
                 Mode::Link(s) => self.link_rows(s),
                 Mode::Together => self.together_rows(),
+                Mode::Describe => self.describe_rows(),
                 Mode::Broken => self.broken_rows(),
                 Mode::Best => self.best_rows(),
                 Mode::Hearing => self.hear_rows(),
@@ -2522,7 +2552,7 @@ impl App {
                     From::Upcoming(i) => self.queue.pick_upcoming(i),
                     From::Return => self.queue.next(&|_| false),
                     From::Tube(i) => self.tube_pick(&t, i),
-                    From::Recent(_) | From::Most(_) | From::Shelf(..) => self.page_list(f).and_then(|(l, i)| self.queue.pick_in_list(&l, i)),
+                    From::Recent(_) | From::Most(_) | From::Shelf(..) | From::Described(_) => self.page_list(f).and_then(|(l, i)| self.queue.pick_in_list(&l, i)),
                 };
                 if let Some(pick) = pick {
                     self.play(pick);
@@ -2717,6 +2747,7 @@ impl App {
                 let id = std::mem::take(&mut self.client);
                 self.start_link(Service::YouTube, link::App { id, secret: text });
             }
+            Ask::Describe => self.described_as(text),
         }
     }
 
@@ -3239,6 +3270,7 @@ impl App {
                 }
                 None => self.say("Select a song first."),
             },
+            Key::Char('W') => self.describe(),
             Key::Char('M') => match self.song().map(|s| s.0).or_else(|| self.now().cloned()) {
                 Some(t) if t.service == Service::YouTube => self.open_link(ListId::YouTube(format!("RD{}", t.id))),
                 Some(_) => self.say("Mixes are made from YouTube songs. Choose one of those."),
@@ -3549,7 +3581,12 @@ impl App {
             Event::Started(t) => {
                 let Some(p) = self.pending.take_if(|p| p.track == t) else { return };
                 self.room_song_is_back(p.pick.as_ref());
+                let replaces = p.pick.as_ref().is_some_and(|k| self.queue.replaces(k));
                 let skipped = self.held(0, |a| p.pick.map_or(0, |k| a.queue.commit(k)));
+                if replaces {
+                    self.undo.push(Step::Queue);
+                    self.say("Playing what you described. Press u to go back to what played before.");
+                }
                 // Songs from the quick answers learn their length when they start.
                 if let Some(n) = self.queue.now.as_mut().filter(|n| n.track.secs == 0) {
                     n.track.secs = t.secs;
@@ -4083,6 +4120,7 @@ const HELP_A: &[(&str, &str)] = &[
     ("[  ]  H", "page before, next page, Home"),
     ("R", "refresh this page"),
     ("left, right", "music or all of YouTube, at the top of its page"),
+    ("W", "describe what you want to hear"),
     ("{  }", "fold the left or right side"),
     ("tab, arrows", "move between panes and rows"),
     ("page up, down", "move a page"),

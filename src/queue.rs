@@ -7,6 +7,8 @@ const UNDO_STEPS: usize = 50;
 const HISTORY: usize = 200;
 /// Where a list of similar songs says it is from.
 pub const SIMILAR: &str = "similar";
+/// The same of a list that was made from a description. It takes the place of the list before in one step that can be undone.
+pub const DESCRIBED: &str = "described";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -78,6 +80,8 @@ struct Before {
 
 enum Undo {
     Add(u64),
+    /// Songs that were added together.
+    Many(Vec<u64>),
     Remove(usize, Entry),
     Clear(Vec<Entry>),
     Jump(Box<Before>),
@@ -135,6 +139,11 @@ impl Queue {
         Some(Pick { track: list.tracks.get(index)?.clone(), how: How::List(list.clone(), index as u32) })
     }
 
+    /// Playing this takes the place of a whole list, and undo brings that back.
+    pub fn replaces(&self, p: &Pick) -> bool {
+        matches!(&p.how, How::List(l, _) if l.from == DESCRIBED && !self.context.as_ref().is_some_and(|c| Arc::ptr_eq(&c.list, l))) && self.now.is_some()
+    }
+
     pub fn pick_single(&self, track: &Track) -> Pick {
         Pick { track: track.clone(), how: How::Single }
     }
@@ -177,7 +186,7 @@ impl Queue {
     /// The picked song has started. Returns how many songs of the list were skipped.
     pub fn commit(&mut self, pick: Pick) -> usize {
         let before = Before { uid: self.uid, added: self.added.clone(), context: self.context.clone(), history: self.history.clone(), forward: self.forward.clone(), now: self.now.clone() };
-        let mut skipped = 0;
+        let (mut skipped, replaces) = (0, self.replaces(&pick));
         let left = self.now.take();
         match pick.how {
             How::Back => {
@@ -219,6 +228,9 @@ impl Queue {
                     self.mix();
                 }
                 self.now = Some(Played { track: pick.track, context: self.here() });
+                if replaces {
+                    self.remember(Undo::Jump(Box::new(before)));
+                }
             }
             How::Context(i) => {
                 self.forward.clear();
@@ -281,6 +293,14 @@ impl Queue {
     /// There is nothing to undo any more.
     pub fn forget_past(&mut self) {
         self.undo.clear();
+    }
+
+    /// Add these songs at the end, as one step.
+    pub fn add_all(&mut self, tracks: &[Track]) {
+        let from = self.uid + 1;
+        self.added.extend(tracks.iter().zip(from..).map(|(t, uid)| Entry { uid, track: t.clone() }));
+        self.uid += tracks.len() as u64;
+        self.remember(Undo::Many((from..=self.uid).collect()));
     }
 
     pub fn remove(&mut self, uid: u64) -> Option<Track> {
@@ -365,7 +385,8 @@ impl Queue {
     }
 
     pub fn restore(&mut self, added: Vec<Entry>, context: Option<Context>, now: Option<Track>) {
-        self.uid = added.iter().map(|e| e.uid).max().unwrap_or(0);
+        // A number that was used before would make an old step of undo take out the wrong song.
+        self.uid = added.iter().map(|e| e.uid).max().unwrap_or(0).max(self.uid);
         self.added = added;
         self.context = context.filter(|c| c.pos < c.order.len() && c.order.iter().all(|&i| (i as usize) < c.list.tracks.len()));
         self.now = now.map(|track| Played { track, context: self.here() });
@@ -386,6 +407,14 @@ impl Queue {
                 // It has played since, so there is nothing left to take out. Undo the step before it.
                 None => self.undo(),
             },
+            Some(Undo::Many(uids)) => {
+                let was = self.added.len();
+                self.added.retain(|e| uids.binary_search(&e.uid).is_err());
+                match was - self.added.len() {
+                    0 => self.undo(),
+                    n => Undone::Done(format!("Took {n} song{} out of the queue.", if n == 1 { "" } else { "s" })),
+                }
+            }
             Some(Undo::Remove(at, e)) => {
                 let m = format!("Put back {}.", e.track.title);
                 self.added.insert(at.min(self.added.len()), e);
@@ -481,6 +510,47 @@ mod tests {
     }
     fn ids(q: &Queue) -> Vec<String> {
         q.added.iter().map(|e| e.track.id.to_string()).collect()
+    }
+
+    #[test]
+    fn a_described_list_comes_and_goes_in_one_step() {
+        let mut q = started(5, 2);
+        q.add(&t("mine"), false);
+        let new = Arc::new(List { from: DESCRIBED.into(), name: "calm".into(), tracks: vec![t("x"), t("y"), t("z")] });
+        // Added together, gone together, also when one was played since.
+        q.add_all(&new.tracks);
+        assert_eq!(ids(&q), ["mine", "x", "y", "z"]);
+        assert_eq!(q.undo(), Undone::Done("Took 3 songs out of the queue.".into()));
+        assert_eq!(ids(&q), ["mine"]);
+        q.add_all(&new.tracks[..1]);
+        q.add_all(&[]);
+        q.undo();
+        assert_eq!(ids(&q), ["mine"]);
+        // Played instead of the list before: undo brings that back.
+        let p = q.pick_in_list(&new, 0).unwrap();
+        assert!(q.replaces(&p));
+        q.commit(p);
+        let p = q.pick_in_list(&new, 1).unwrap();
+        assert!(!q.replaces(&p), "it is this list already");
+        q.commit(p);
+        assert_eq!(q.playing().unwrap().id.as_ref(), "y");
+        assert_eq!(q.undo(), Undone::Replay(t("s2")));
+        assert_eq!((ids(&q), go(&mut q), go(&mut q)), (vec!["mine".to_string()], Some("mine".into()), Some("s3".into())));
+        let empty = Queue::new(7);
+        let p = empty.pick_in_list(&new, 0).unwrap();
+        assert!(!empty.replaces(&p));
+    }
+
+    #[test]
+    fn an_old_step_never_takes_out_a_newer_song() {
+        let mut q = started(5, 2);
+        q.add_all(&[t("x"), t("y")]);
+        // Both are gone, and the queue is set up anew with the song that plays, as after a room.
+        q.added.clear();
+        q.restore(Vec::new(), None, Some(t("r")));
+        q.put(&t("mine"), true);
+        q.undo();
+        assert_eq!(ids(&q), ["mine"]);
     }
 
     #[test]

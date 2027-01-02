@@ -892,7 +892,7 @@ fn seconds(s: &str, ms: bool) -> u32 {
 // ---- finding the same song on the other service ----
 
 /// Lower case, without punctuation and the accents of Latin letters, with single spaces. In other alphabets the marks make other words, so they stay.
-fn plain(s: &str) -> String {
+pub(crate) fn plain(s: &str) -> String {
     fold(s, true)
 }
 
@@ -937,7 +937,7 @@ fn fold(s: &str, accents: bool) -> String {
 }
 
 /// The artists in a name, each without spaces, so that "QueenVEVO", "Queen - Topic" and "Queen" are the same.
-fn names(artist: &str) -> Vec<String> {
+pub(crate) fn names(artist: &str) -> Vec<String> {
     let mut all = Vec::new();
     let mut add = |words: &[&str]| {
         let words = if words.len() > 1 && words[0] == "the" { &words[1..] } else { words };
@@ -1103,6 +1103,12 @@ fn shape(title: &str, artists: &[String]) -> Shape {
     let aside = own.iter().skip(1).any(|p| p.bracket && core(p).is_some());
     let rest = texts.iter().skip(1).flat_map(|t| t.split(' ')).filter(|w| !KINDS.iter().any(|k| k.contains(w))).collect();
     Shape { kinds: kinds(&named), whole: texts.concat().replace(' ', ""), head: texts.first().map(|t| t.replace(' ', "")).unwrap_or_default(), exact, rest, aside }
+}
+
+/// Whether these are the same recording, as far as title, artist and length tell.
+pub(crate) fn same(a: &Track, b: &Track) -> bool {
+    let w = Wanted { title: a.title.to_string(), artist: a.artist.to_string(), secs: a.secs, track: Some(a.clone()) };
+    score(&w, &names(&a.artist), b).is_some()
 }
 
 /// The best answer to a search for this song, or None when none is close enough. Used to carry a playlist over to the other service.

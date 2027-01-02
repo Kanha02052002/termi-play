@@ -87,6 +87,7 @@ struct Shared {
     /// Microseconds from now until the sound the device takes now is heard.
     late: AtomicU32,
     broken: AtomicBool,
+    moods: crate::mood::Moods,
     energy: Energy,
     /// A new hearing profile, and the tones of its test.
     ears: Mutex<Option<Option<Curves>>>,
@@ -110,6 +111,7 @@ impl Feed {
     /// Add left and right samples. Waits while the buffer is full. False when this song is no longer wanted.
     pub fn push(&self, turn: u64, mut sound: &[f32]) -> bool {
         self.0.energy.add(turn, sound);
+        self.0.moods.add(turn, sound);
         let mut r = self.0.ring.lock().unwrap();
         while !sound.is_empty() {
             let Some(to) = r.of(turn) else { return false };
@@ -126,6 +128,7 @@ impl Feed {
     /// No more sound will come for this song.
     pub fn end(&self, turn: u64) {
         self.0.energy.end(turn);
+        self.0.moods.end(turn);
         let mut r = self.0.ring.lock().unwrap();
         if r.turn == turn {
             r.ended = true;
@@ -160,6 +163,7 @@ impl Output {
             heard: Mutex::new(Heard { last: vec![0.0; BACK], at: BACK as u64, from: BACK as u64, when: Instant::now() }),
             late: AtomicU32::new(0),
             broken: AtomicBool::new(false),
+            moods: crate::mood::all().clone(),
             energy: Energy::default(),
             ears: Mutex::new(None),
             desk: Arc::default(),
@@ -169,6 +173,11 @@ impl Output {
 
     pub fn feed(&self) -> Feed {
         Feed(self.shared.clone())
+    }
+
+    /// What is known about the songs that were heard.
+    pub fn moods(&self) -> &crate::mood::Moods {
+        &self.shared.moods
     }
 
     /// How loud the songs are at each place.
