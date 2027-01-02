@@ -36,6 +36,19 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## Baseus
+
+baseus-desktop (MIT, Copyright (c) 2026 baseus_rebuild contributors; github.com/elaxptr/baseus-desktop): numbers, recorded messages, and the four curves
+of the BP1 Ultra, which are taken over as they are. bp1pro-linux (MIT, Copyright (c) 2026 ryann-g; github.com/ryann-g/bp1pro-linux): noise cancelling
+and in-ear detection of the BP1 Pro.
+
+## boAt
+
+Models with an Airoha chip (Nirvana, some Rockerz): BoatBar (MIT, Copyright (c) 2026 Vaibhav Sharma; github.com/vaaibhavsharma/BoatBar), numbers and
+recorded messages of a Nirvana Lucid. Models with a Bluetrum chip (Airdopes and others): facts from Bluetrum's own example app ABMate (no licence;
+github.com/GitHubyangjunyi/ABMate_iOS_Source_230620_6c9d80a). Facts from PairFree (GPL-3.0), which has read boAt's app: which models have which chip, and
+their switches.
+
 ## Bose (`bose.rs`)
 
 - [bosectl](https://github.com/aaronsb/bosectl), MIT, Copyright (c) 2026 Aaron Bockelie: functions, layouts, the words of the modes, what works on which model, recorded messages.
@@ -44,6 +57,14 @@ SOFTWARE.
 
 Left out: the earbuds of 2024 (another language, one source), the strength inside a mode of one's own (it would change the stored mode), spatial audio, and the service `00000000-deca-fade-deca-deafdecacaff` (it is for Apple devices).
 
+## EarFun
+
+Facts from PairFree (GPL-3.0, Omega-Destroyer/PairFree) and, through it, Gadgetbridge (AGPL-3.0) for the Air S, Air Pro 4 and Free Pro 3.
+
+## GOBOULT
+
+The same language as boAt's models with a Bluetrum chip: facts from ABMate (see boAt) and from PairFree (GPL-3.0), which has read GOBOULT's app.
+
 ## Google Fast Pair (`fastpair.rs`)
 
 - [Fast Pair specification](https://developers.google.com/nearby/fast-pair/specifications/extensions/messagestream), Google, CC BY 4.0: service, frame, battery, why noise control can't be switched from a PC.
@@ -51,6 +72,12 @@ Left out: the earbuds of 2024 (another language, one source), the strength insid
 - [bose-rfcomm](https://github.com/kaledcorona/bose-rfcomm), documentation CC BY 4.0, Copyright (c) 2026 Kaled Corona-Romero: a recorded start of a connection, used in the tests.
 
 A single battery value is taken as the battery of headphones without a case; the specification only describes three values.
+
+## Google Pixel Buds
+
+pbpctrl (MIT or Apache-2.0, Copyright (c) Maximilian Luz; github.com/qzed/pbpctrl): frames, calls, the numbers of their fields, and two examples of frames
+that its tests have. Its description of a call is itself from Pigweed (Apache-2.0, Copyright 2020 The Pigweed Authors). The code here was written anew
+after them. Facts from PairFree (GPL-3.0): numbers of the settings, Google's presets, and the values of an owner's Pixel Buds Pro.
 
 ## Huawei and Honor
 
@@ -82,6 +109,12 @@ A single battery value is taken as the battery of headphones without a case; the
 - Amplura-Windows (Saurabh1616), MIT, Copyright (c) 2026 amarsakore: the second list of models.
 - BudsPop (reedtang666), MIT, Copyright (c) 2026 BudsPop Contributors; realme-buds-t200 (cobaltcub), realme-buds-control (madesh-ops), realme-buds-mac (kalki-kgp) and NordBudsWidget (akashlr92), all MIT.
 - Facts only: QuickBuds (spizganed, GPL-3.0): the first list of models, what owners of each model tried, and recorded messages; Gadgetbridge (AGPL-3.0): recorded messages.
+
+## QCY
+
+OpenQCY-Desktop (MIT, Copyright (c) 2026 GiorgioRafael; github.com/GiorgioRafael/OpenQCY-Desktop): numbers and recorded messages of a MeloBuds N70.
+qcy-control (MIT, Copyright (c) 2026 Kangarroar), which itself is built on OpenQCY-Desktop, and 521C (MIT, Copyright (c) 2026 521C contributors): notes on
+the MeloBuds Pro and others. Facts from PairFree (GPL-3.0): which models have which chip, JieLi's frame, and owners' reports.
 
 ## Samsung (`samsung.rs`)
 
@@ -115,6 +148,16 @@ Left out because they disagree or only one knows it: everything but the battery 
 - [soundcorebridge](https://github.com/mervin008/soundcorebridge), MIT, Copyright (c) 2026 Mervin: the table of the equalizer's curves is taken over from it; recorded messages used in the tests. It names OpenSCQ30 (GPL-3.0-or-later), SoundcoreManager and SonyBridge as its own sources.
 - [mabel](https://github.com/luisfacarmo/mabel), MIT, Copyright (c) 2026 luisfacarmo: a recorded message used in the tests. What it knows comes from OpenSCQ30.
 - Facts only: [PairFree](https://github.com/Omega-Destroyer/PairFree), GPL-3.0: models, where each value sits, and answers of real earphones used in the tests; much of it from OpenSCQ30.
+
+## SoundPEATS
+
+OpenPeats (MIT, Copyright (c) 2026 OpenPeats contributors; github.com/Wasabules/OpenPeats): the numbers and the recorded messages of an H3.
+Facts from PairFree (GPL-3.0), which has recordings that agree.
+
+## Technics
+
+technics-az100-windows-app (MIT, Copyright (c) 2026 technics-az100 contributors; github.com/benk7557/technics-az100-windows-app): numbers and
+recorded messages of an AZ100. Facts from PairFree (GPL-3.0) and TechnicsPods (no licence): the other models.
 
 ## Xiaomi and Redmi
 
