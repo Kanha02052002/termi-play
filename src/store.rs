@@ -252,7 +252,7 @@ fn load_from<T: DeserializeOwned + Default>(path: &Path) -> T {
 }
 
 /// Keep a file that can't be read, so nothing is lost for good.
-fn aside(path: &Path) -> bool {
+pub fn aside(path: &Path) -> bool {
     let to = (1..100).map(|n| path.with_extension(if n == 1 { "damaged".into() } else { format!("damaged{n}") })).find(|p| !p.exists());
     to.is_some_and(|to| std::fs::rename(path, to).is_ok())
 }

@@ -26,6 +26,7 @@ mod queue;
 mod remote;
 mod repair;
 mod save;
+mod scrobble;
 mod skip;
 mod spatial;
 mod spotify;
@@ -462,6 +463,8 @@ struct Main {
     desk: together::Desk,
     /// Keeps the round of work that runs in this window.
     rounds: focus::Keeper,
+    /// Sends what was played.
+    scrobble: scrobble::Desk,
 }
 
 fn seconds() -> u64 {
@@ -527,6 +530,7 @@ impl Main {
             rounds,
             flood: None,
             written: None,
+            scrobble: Default::default(),
         }
     }
 
@@ -551,6 +555,7 @@ impl Main {
             self.app.hear(Event::Account(Service::Apple, Account::Busy));
             self.apple_in();
         }
+        self.command(Cmd::Scrobble(scrobble::Order::Look));
         self.files();
         self.learn();
         self.app.show_page(ui::app::Page::Home);
@@ -1177,6 +1182,10 @@ impl Main {
                 });
             }
             Cmd::Learn => self.learn(),
+            Cmd::Scrobble(o) => {
+                let tx = Mutex::new(self.tx.clone());
+                self.scrobble.order(o, move |n| _ = tx.lock().unwrap().send(Msg::App(Event::Scrobble(n))));
+            }
         }
     }
 

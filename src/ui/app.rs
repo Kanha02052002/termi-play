@@ -14,6 +14,7 @@ use crate::bring;
 pub mod tube;
 mod describe;
 mod mix;
+mod scrobble;
 use crate::explore;
 use crate::history::{self, History};
 use crate::link;
@@ -194,6 +195,8 @@ pub enum Cmd {
     Unmix,
     /// A song that came in beat on beat has its own tempo from now on.
     Steady,
+    /// Sending what was played.
+    Scrobble(crate::scrobble::Order),
 }
 
 #[derive(Clone, Debug)]
@@ -256,6 +259,7 @@ pub enum Event {
     Mixing(Track, Option<f64>),
     /// It has.
     Mixed(Track),
+    Scrobble(crate::scrobble::News),
 }
 
 /// The pages of the middle pane.
@@ -365,6 +369,8 @@ pub enum Mode {
     Practice,
     /// Work and breaks in turns.
     Focus,
+    /// Sending what was played.
+    Scrobble,
 }
 
 /// What the line at the top asks for when it isn't a search.
@@ -384,6 +390,9 @@ pub enum Ask {
     RoomAddress,
     RoomName,
     Describe,
+    ScrobbleToken,
+    ScrobbleKey,
+    ScrobbleSecret,
 }
 
 impl Ask {
@@ -404,6 +413,9 @@ impl Ask {
             Ask::RoomAddress => "The address the room shows, then enter",
             Ask::RoomName => "The name the others see, then enter",
             Ask::Describe => "For example: calm, no singing, 2 hours",
+            Ask::ScrobbleToken => "Paste the token, then enter",
+            Ask::ScrobbleKey => "Paste the API key, then enter",
+            Ask::ScrobbleSecret => "Paste the shared secret, then enter",
         }
     }
 }
@@ -515,6 +527,7 @@ pub enum Job {
     Focus(focus::FocusJob),
     Tube(tube::TubeJob),
     Described(Wanted),
+    Scrobble(scrobble::ScrobbleJob),
 }
 
 /// What to do with a description.
@@ -858,6 +871,7 @@ pub struct App {
     /// The focus timer, and what it did to the music.
     rounds: focus::Rounds,
     mixing: mix::Mixing,
+    pub scrobble: scrobble::Scrobble,
 }
 
 fn count(n: usize, one: &str) -> String {
@@ -1024,6 +1038,7 @@ impl App {
             practice: Default::default(),
             rounds: Default::default(),
             mixing: Default::default(),
+            scrobble: Default::default(),
             set,
             library,
             apple: Default::default(),
@@ -1245,6 +1260,7 @@ impl App {
                 Mode::Hearing => self.hear_rows(),
                 Mode::Practice => self.practice_rows(),
                 Mode::Focus => self.focus_rows(),
+                Mode::Scrobble => self.scrobble_rows(),
             }),
         }
     }
@@ -1751,6 +1767,7 @@ impl App {
             Row::Blank,
         ]);
         o.append(&mut self.apple_account());
+        o.append(&mut self.scrobble_account());
         o.extend([Row::Blank, Row::Note(format!("Memory in use: {} MB", self.memory))]);
         o
     }
@@ -2807,6 +2824,7 @@ impl App {
                 self.start_link(Service::YouTube, link::App { id, secret: text });
             }
             Ask::Describe => self.described_as(text),
+            Ask::ScrobbleToken | Ask::ScrobbleKey | Ask::ScrobbleSecret => self.scrobble_answer(a, text),
         }
     }
 
@@ -3723,6 +3741,7 @@ impl App {
             }
             Event::Mixing(t, at) => self.mix_news(t, at),
             Event::Mixed(t) => self.mixed(t),
+            Event::Scrobble(n) => self.scrobble_news(n),
             Event::Prepared(t) => {
                 if self.prep.as_ref().is_some_and(|p| p.0 == t) {
                     self.prep = Some((t, Ready::Yes));
@@ -3749,6 +3768,7 @@ impl App {
                 if self.queue.repeat == Repeat::Song {
                     self.at = 0.0;
                     self.talk = self.all_talk.clone();
+                    self.scrobble_again();
                     self.cmds.push(Cmd::Seek(0.0));
                 } else {
                     // True until the next song plays, however long that takes.

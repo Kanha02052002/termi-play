@@ -480,6 +480,7 @@ impl App {
         (self.listened, self.counted, self.faded, self.more) = (0.0, false, None, false);
         (self.asked_for, self.asking) = (None, false);
         (self.lyrics, self.read_at, self.lit_was) = (None, -9999.0, None);
+        self.scrobble_fresh();
         self.talk.clear();
         self.all_talk.clear();
         self.off[2] = 0;
@@ -508,7 +509,9 @@ impl App {
             self.history.heard(&now, self.clock);
             self.cmds.push(Cmd::SaveHistory);
             self.show_history();
+            self.scrobble.owed = true;
         }
+        self.scrobble_along(&now, ms / 1000.0 * self.pace());
         // Whoever has marked where a part starts wants to hear the rest up to its end.
         if self.pending.is_some() || self.follows() || self.looping() || matches!(self.practice.part, Some((_, None))) {
             return;
@@ -749,6 +752,7 @@ impl App {
             Job::ClearDone => self.items.retain(|i| busy(&i.state)),
             Job::Focus(j) => self.focus_job(j),
             Job::Described(w) => self.described_job(w),
+            Job::Scrobble(j) => self.scrobble_job(j),
             _ => {}
         }
     }
