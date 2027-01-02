@@ -1,6 +1,6 @@
 # Where the earphones' languages come from
 
-None of these makers publishes its language. What TermiPlay knows was found out by the people named here. The code was written for TermiPlay; facts (numbers, layouts, recorded messages) were taken from projects of every licence, program text from none.
+None of these makers publishes its language. What TermiPlay knows was found out by the people named here. The code was written for TermiPlay; facts (numbers, layouts, recorded messages) were taken from projects of every licence, program text only from sony-control, as said under Sony. The MIT licence text is at the end.
 
 ## Bose (`bose.rs`)
 
@@ -39,7 +39,7 @@ A single battery value is taken as the battery of headphones without a case; the
 ## Samsung (`samsung.rs`)
 
 - [Budsy](https://github.com/vedatkilic/budsy), MIT, Copyright (c) 2026 Vedat Kılıç: services, frame, status, switches.
-- [Pinna](https://github.com/ZASAonSK/Pinna), MIT, Copyright (c) 2026 ZASAonSK: models and colour numbers, switches, recorded messages of the Buds3 Pro.
+- [Pinna](https://github.com/ZASAonSK/Pinna), MIT, Copyright (c) 2026 ZASAonSK: models and colour numbers, switches, recorded messages of the Buds3 Pro. It took the language from GalaxyBudsClient and Gadgetbridge and verified only the Buds3 Pro itself, so for other models it is no independent witness.
 - [GalaxyBudsClient](https://github.com/timschneeb/GalaxyBudsClient), GPL-3.0: only facts (where each value stands in each generation, what each switch may be set to) and recorded messages, used in the tests. No code, comments or structure.
 
 A switch is used when two of them agree on its number and values for a model. Left out because they disagree or only one offers it: the equalizer of the first Buds, noise cancelling of the Buds Live, its strength on Buds2, Buds2 Pro, Buds FE, Buds Core, Buds3 and Buds4, the ambient level of Buds2 Pro, Buds FE, Buds Core and Buds3 FE, low delay on Buds Pro, Buds FE and Buds Core, the custom equalizer, and everything but the battery of the Buds On.
@@ -57,8 +57,31 @@ Left out: two devices on the MOMENTUM 5 (turning it off cut off the device that 
 
 ## Sony (`sony.rs`)
 
-- [SonyBridge](https://github.com/AmitRajput-Dev/SonyBridge), MIT, Copyright (c) 2020 Nir Harel, Mor Gal, Sem Visscher, jimzrt, guilhermealbm, and other contributors: both versions, batteries of earphones, example messages.
+- [sony-control](https://github.com/aResiy/sony-control), MIT, Copyright (c) 2026 Sony Control contributors: the second version. **Code adapted from it:** `pack` and `unpack`, which write and read the frame. Its language is from [SonyHeadphonesClient](https://github.com/mos9527/SonyHeadphonesClient), MIT, Copyright (c) 2026 mos9527, Amr Satrio and other contributors, which was also compared with: batteries in both versions, lengths of the messages.
+- [SonyBridge](https://github.com/AmitRajput-Dev/SonyBridge), MIT, Copyright (c) 2020 Nir Harel, Mor Gal, Sem Visscher, jimzrt, guilhermealbm, and other contributors: both versions, example messages, recorded batteries of a WF-1000XM5. Much of its second version is from Gadgetbridge.
 - [xm4-control](https://github.com/ilyaszk/xm4-control), MIT, Copyright (c) 2026 ilyaszk: the first version, recorded messages of a WH-1000XM4.
-- [sony-control](https://github.com/aResiy/sony-control), MIT, Copyright (c) 2026 Sony Control contributors; its language is from [SonyHeadphonesClient](https://github.com/mos9527/SonyHeadphonesClient), MIT, Copyright (c) 2026 mos9527, Amr Satrio and other contributors: the second version.
+- Only facts: [Gadgetbridge](https://codeberg.org/Freeyourgadget/Gadgetbridge), AGPL-3.0 (batteries of earphones, the answers to the greeting, the other layout of the WF-1000XM4), and [PairFree](https://github.com/Omega-Destroyer/PairFree), GPL-3.0 (batteries, lengths). No code, comments or structure.
 
-Left out because they disagree or only one knows it: everything but the battery of the WH-1000XM6, pausing when taken off, two devices at once, noise cancelling against wind, and the custom equalizer of the first version.
+Left out because they disagree or only one knows it: noise cancelling of the WF-1000XM4 (its answer has 8 bytes, which only Gadgetbridge read), everything but the battery of the WH-1000XM6, pausing when taken off, two devices at once, noise cancelling against wind, and the custom equalizer of the first version. Nobody tried the WH-XB910N; SonyBridge expects it to work, and its switches only appear if it answers in the known layout.
+
+## The MIT licence
+
+For the projects above that are under it, each with its own copyright line:
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
