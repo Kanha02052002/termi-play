@@ -1,10 +1,10 @@
 //! Follows the output Windows plays to, and holds a connection to the earphones for as long as they are that output.
 //! One thread looks, and another one talks, because connecting can hang. Neither is ever waited for. The sound isn't touched.
 use super::output::{Kind, Output};
-use super::{Charge, Control, State, Talk, What};
-use std::io::{ErrorKind, Read, Write};
+use super::{Charge, Control, Gatt, State, Talk, What};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,13 +19,17 @@ const ASK: Duration = Duration::from_secs(60);
 /// After a switch: when to read it back, and when it counts as not done.
 const CHECK: Duration = Duration::from_millis(1500);
 const UNHEEDED: Duration = Duration::from_secs(5);
-/// Earphones that say nothing for so long after the connection are left alone.
-const SILENT: Duration = Duration::from_secs(15);
+/// When nothing was understood for so long after the connection, it is another language, or none.
+const SILENT: Duration = Duration::from_secs(5);
+/// Between two connections to the same earphones, so that the first is really over.
+const BREATH: Duration = Duration::from_millis(300);
 /// Nothing here takes this long. If it did, the PC was asleep.
 const ASLEEP: Duration = Duration::from_secs(15);
 /// What is sent for one piece of what came, at most.
 const MESSAGES: usize = 32;
 const LONGEST: usize = 1024;
+/// Bytes of one piece that are read, at most.
+const MOST: usize = 4096;
 /// Connections that hang, at most.
 const HANGING: usize = 2;
 
@@ -117,16 +121,28 @@ pub enum Order {
     Again,
 }
 
-/// The bytes to and from the earphones. A connection that doesn't wait: no bytes is `WouldBlock`.
-pub trait Wire: Read + Write + Send {}
-impl<T: Read + Write + Send> Wire for T {}
+/// The bytes to and from the earphones. Closed when dropped.
+pub trait Wire: Send {
+    fn send(&self, bytes: &[u8]) -> Result<(), String>;
+    /// What came, or None when nothing did in this time. An error is the end of it.
+    fn recv(&self, wait: Duration) -> Result<Option<Vec<u8>>, String>;
+}
+
+/// Where a language is spoken.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum At {
+    /// The RFCOMM service with this number.
+    Service(u128),
+    Le(Gatt),
+}
 
 /// Windows and the earphones, or what stands in for them in tests.
 pub trait World: Send + Sync {
     fn id(&self) -> Option<String>;
     fn look(&self) -> Option<Output>;
-    fn talk(&self, o: &Output) -> Option<Box<dyn Talk>>;
-    fn open(&self, to: u64, service: u128) -> Result<Box<dyn Wire>, No>;
+    /// The languages these earphones may speak, best first.
+    fn talks(&self, o: &Output) -> Vec<Box<dyn Talk>>;
+    fn open(&self, to: u64, at: At) -> Result<Box<dyn Wire>, No>;
     /// Since 1970. It goes on while the PC sleeps.
     fn now(&self) -> Duration;
     /// Listen for what AirPods say to everybody, until `stop`.
@@ -138,6 +154,8 @@ pub trait World: Send + Sync {
 
 /// What a connection tells the thread that looks.
 enum Said {
+    /// The language with this place in the list is understood.
+    Speaks(usize),
     State(Box<State>, [Option<Heard>; 4], Option<(What, usize)>),
     /// What AirPods said to everybody, and what the program for their noise control says.
     Air(Box<State>, [Option<Heard>; 4]),
@@ -215,12 +233,14 @@ struct Watch {
     due: Duration,
     failed: usize,
     fresh: bool,
+    /// Which language worked with the device at this address.
+    speaks: HashMap<u64, usize>,
 }
 
 impl Watch {
     fn new(world: Arc<dyn World>, back: Sender<In>, talk: bool) -> Watch {
         let now = world.now();
-        Watch { world, back, talk, view: View::default(), told: None, call: None, number: 0, hanging: Arc::default(), looked: now, read: now, due: now, failed: 0, fresh: true }
+        Watch { world, back, talk, view: View::default(), told: None, call: None, number: 0, hanging: Arc::default(), looked: now, read: now, due: now, failed: 0, fresh: true, speaks: HashMap::new() }
     }
 
     fn step(&mut self, m: Option<In>, tell: &dyn Fn(News)) {
@@ -298,8 +318,8 @@ impl Watch {
         }
         let Some((o, to)) = self.view.output.as_ref().and_then(|o| Some((o.clone(), o.address?))) else { return };
         let airpods = o.airpods();
-        let talk = if airpods { None } else { self.world.talk(&o).filter(|t| !t.services().is_empty()) };
-        if talk.is_none() && !airpods {
+        let mut talks: Vec<(usize, Box<dyn Talk>)> = if airpods { Vec::new() } else { self.world.talks(&o).into_iter().enumerate().filter(|t| t.1.gatt().is_some() || !t.1.services().is_empty()).collect() };
+        if talks.is_empty() && !airpods {
             self.view.line = Line::None;
             return;
         }
@@ -310,6 +330,8 @@ impl Watch {
         if now < self.due || self.hanging.load(Relaxed) >= HANGING {
             return;
         }
+        // The one that worked before is asked first.
+        talks.sort_by_key(|t| self.speaks.get(&to) != Some(&t.0));
         self.number += 1;
         let (orders, rx) = channel();
         let c = Call { number: self.number, orders, stop: Arc::default() };
@@ -317,12 +339,8 @@ impl Watch {
         hanging.fetch_add(1, Relaxed);
         let started = std::thread::Builder::new().name("earphones' line".into()).stack_size(512 << 10).spawn(move || {
             let say = |s: Said| _ = back.send(In::Said(n, s));
-            if let Some(mut talk) = talk {
-                let no = match open(&*world, to, &talk.services(), &stop) {
-                    Ok(mut wire) => converse(&mut *wire, &mut *talk, &rx, &stop, &*world, Duration::from_millis(150), &say),
-                    Err(no) => no,
-                };
-                say(Said::Over(no));
+            if !airpods {
+                say(Said::Over(languages(&*world, to, talks, &rx, &stop, &say)));
             } else {
                 let (w, s, b) = (world.clone(), stop.clone(), back.clone());
                 let _ = std::thread::Builder::new().name("earphones' air".into()).stack_size(512 << 10).spawn(move || {
@@ -363,6 +381,11 @@ impl Watch {
 
     fn said(&mut self, s: Said, now: Duration, tell: &dyn Fn(News)) {
         match s {
+            Said::Speaks(i) => {
+                if let Some(to) = self.view.output.as_ref().and_then(|o| o.address) {
+                    self.speaks.insert(to, i);
+                }
+            }
             Said::State(s, parts, wish) => {
                 (self.view.line, self.failed) = (Line::On, 0);
                 self.hear(*s, parts, now);
@@ -431,14 +454,49 @@ fn noise(world: &dyn World, orders: &Receiver<Order>, stop: &AtomicBool, say: &d
     }
 }
 
-/// The first of the services that they take.
-fn open(world: &dyn World, to: u64, services: &[u128], stop: &AtomicBool) -> Result<Box<dyn Wire>, No> {
+/// One language after the other, until one is understood. Then that is spoken until the line ends. Says why it did.
+fn languages(world: &dyn World, to: u64, talks: Vec<(usize, Box<dyn Talk>)>, orders: &Receiver<Order>, stop: &AtomicBool, say: &dyn Fn(Said)) -> No {
     let mut why = No::Unknown;
-    for s in services.iter().take(6) {
+    for (n, (i, mut talk)) in talks.into_iter().enumerate() {
+        if n > 0 {
+            std::thread::sleep(BREATH);
+        }
+        let no = match open(world, to, &*talk, stop) {
+            Ok(wire) => match converse(&*wire, &mut *talk, orders, stop, world, Duration::from_millis(150), &|s| {
+                if matches!(s, Said::State(..)) {
+                    say(Said::Speaks(i));
+                }
+                say(s);
+            }) {
+                (no, true) => return no,
+                (no, false) => no,
+            },
+            Err(no) => no,
+        };
+        if stop.load(Relaxed) {
+            return No::Lost;
+        }
+        // What the user can do something about is told first.
+        let weight = |n: No| [No::Unknown, No::Lost, No::Silent, No::Refused].iter().position(|x| *x == n);
+        if weight(no) > weight(why) {
+            why = no;
+        }
+    }
+    why
+}
+
+/// The first place of this language that they take.
+fn open(world: &dyn World, to: u64, talk: &dyn Talk, stop: &AtomicBool) -> Result<Box<dyn Wire>, No> {
+    let places: Vec<At> = match talk.gatt() {
+        Some(g) => vec![At::Le(g)],
+        None => talk.services().into_iter().take(6).map(At::Service).collect(),
+    };
+    let mut why = No::Unknown;
+    for at in places {
         if stop.load(Relaxed) {
             return Err(No::Lost);
         }
-        match world.open(to, *s) {
+        match world.open(to, at) {
             Ok(w) => return Ok(w),
             Err(No::Unknown) => {}
             Err(no) => why = no,
@@ -462,47 +520,31 @@ fn tidy(s: &mut State) {
     s.controls.sort_by_key(|c| c.what);
 }
 
-fn send(wire: &mut dyn Wire, all: Vec<Vec<u8>>, stop: &AtomicBool) -> Result<(), ()> {
-    for m in all.iter().take(MESSAGES).filter(|m| m.len() <= LONGEST) {
-        let (mut left, mut tries) = (&m[..], 0);
-        while !left.is_empty() {
-            match wire.write(left) {
-                Ok(0) => return Err(()),
-                Ok(n) => left = &left[n.min(left.len())..],
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                // There is no room now. Half a message can't be taken back, so this waits a little.
-                Err(e) if e.kind() == ErrorKind::WouldBlock && tries < 100 && !stop.load(Relaxed) => {
-                    tries += 1;
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(_) => return Err(()),
-            }
-        }
-    }
-    Ok(())
+fn send(wire: &dyn Wire, all: Vec<Vec<u8>>) -> Result<(), String> {
+    all.iter().take(MESSAGES).filter(|m| m.len() <= LONGEST).try_for_each(|m| wire.send(m))
 }
 
-/// Talk until the line ends, and say why it did. Only what `talk` gives is sent.
-fn converse(wire: &mut dyn Wire, talk: &mut dyn Talk, orders: &Receiver<Order>, stop: &AtomicBool, world: &dyn World, pause: Duration, say: &dyn Fn(Said)) -> No {
+/// Talk until the line ends. Returns why it did, and whether anything was understood. Only what `talk` gives is sent.
+fn converse(wire: &dyn Wire, talk: &mut dyn Talk, orders: &Receiver<Order>, stop: &AtomicBool, world: &dyn World, pause: Duration, say: &dyn Fn(Said)) -> (No, bool) {
     let mut state = State::default();
     let (from, mut last, mut asked) = (world.now(), world.now(), world.now());
     let mut heard = false;
     // What is wished, since when, and whether it was read back.
     let mut wish: Option<(What, usize, Duration, bool)> = None;
-    if stop.load(Relaxed) || send(wire, talk.hello(), stop).is_err() {
-        return No::Lost;
+    if stop.load(Relaxed) || send(wire, talk.hello()).is_err() {
+        return (No::Lost, heard);
     }
-    let mut buf = [0u8; 2048];
     loop {
-        let order = match orders.recv_timeout(pause) {
+        let Ok(came) = wire.recv(pause) else { return (No::Lost, heard) };
+        let order = match orders.try_recv() {
             Ok(o) => Some(o),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => return No::Lost,
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => return (No::Lost, heard),
         };
         let now = world.now();
         // Whatever was under way when the PC fell asleep is over. Nothing old may be switched now.
         if stop.load(Relaxed) || now > last + ASLEEP || now + LOOK < last {
-            return No::Lost;
+            return (No::Lost, heard);
         }
         last = now;
         match order {
@@ -511,8 +553,8 @@ fn converse(wire: &mut dyn Wire, talk: &mut dyn Talk, orders: &Receiver<Order>, 
                 let all = if can { talk.set(what, choice, &state) } else { Vec::new() };
                 if all.is_empty() {
                     say(Said::Unheeded(what));
-                } else if send(wire, all, stop).is_err() {
-                    return No::Lost;
+                } else if send(wire, all).is_err() {
+                    return (No::Lost, heard);
                 } else {
                     wish = Some((what, choice, now, false));
                     say(Said::State(Box::new(state.clone()), [None; 4], Some((what, choice))));
@@ -521,34 +563,29 @@ fn converse(wire: &mut dyn Wire, talk: &mut dyn Talk, orders: &Receiver<Order>, 
             Some(Order::Again) => asked = now.saturating_sub(ASK),
             _ => {}
         }
-        match wire.read(&mut buf) {
-            Ok(0) => return No::Lost,
-            Ok(n) => {
-                // Each message only says what it is about, so the batteries start empty: an old number isn't heard anew.
-                let was = state.clone();
-                let answers = talk.read(&buf[..n.min(buf.len())], &mut state);
-                let parts = parts_of(&mut state, now);
-                tidy(&mut state);
-                if send(wire, answers, stop).is_err() {
-                    return No::Lost;
-                }
-                let done = wish.is_some_and(|w| state.controls.iter().any(|c| c.what == w.0 && c.now == Some(w.1)));
-                if done {
-                    wish = None;
-                }
-                if !heard || done || was != state || parts.iter().any(Option::is_some) {
-                    // Bytes without any meaning aren't an answer yet.
-                    heard |= was != state || parts.iter().any(Option::is_some);
-                    if heard {
-                        say(Said::State(Box::new(state.clone()), parts, wish.map(|w| (w.0, w.1))));
-                    }
-                }
+        if let Some(bytes) = came {
+            // Each message only says what it is about, so the batteries start empty: an old number isn't heard anew.
+            let was = state.clone();
+            let answers = talk.read(&bytes[..bytes.len().min(MOST)], &mut state);
+            let parts = parts_of(&mut state, now);
+            tidy(&mut state);
+            if send(wire, answers).is_err() {
+                return (No::Lost, heard);
             }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::TimedOut) => {}
-            Err(_) => return No::Lost,
+            let done = wish.is_some_and(|w| state.controls.iter().any(|c| c.what == w.0 && c.now == Some(w.1)));
+            if done {
+                wish = None;
+            }
+            // Bytes without any meaning aren't an answer.
+            if done || was != state || parts.iter().any(Option::is_some) {
+                heard = true;
+                say(Said::State(Box::new(state.clone()), parts, wish.map(|w| (w.0, w.1))));
+            }
+            // A flood of bytes mustn't keep the processor busy.
+            std::thread::sleep(Duration::from_millis(5));
         }
         if !heard && now > from + SILENT {
-            return No::Silent;
+            return (No::Silent, false);
         }
         match &mut wish {
             Some((what, _, since, _)) if now >= *since + UNHEEDED => {
@@ -563,8 +600,54 @@ fn converse(wire: &mut dyn Wire, talk: &mut dyn Talk, orders: &Receiver<Order>, 
         }
         if now >= asked + ASK {
             asked = now;
-            if send(wire, talk.ask(), stop).is_err() {
-                return No::Lost;
+            if send(wire, talk.ask()).is_err() {
+                return (No::Lost, heard);
+            }
+        }
+    }
+}
+
+/// An RFCOMM connection, or any other socket.
+pub struct Socket(std::net::TcpStream);
+
+impl Socket {
+    pub fn new(s: std::net::TcpStream) -> std::io::Result<Socket> {
+        s.set_nonblocking(true)?;
+        Ok(Socket(s))
+    }
+}
+
+impl Wire for Socket {
+    fn send(&self, bytes: &[u8]) -> Result<(), String> {
+        use std::io::{ErrorKind, Write};
+        let (mut left, mut tries) = (bytes, 0);
+        while !left.is_empty() {
+            match (&self.0).write(left) {
+                Ok(0) => return Err("closed".into()),
+                Ok(n) => left = &left[n.min(left.len())..],
+                // There is no room now. Half a message can't be taken back, so this waits a little.
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) && tries < 100 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(())
+    }
+
+    fn recv(&self, wait: Duration) -> Result<Option<Vec<u8>>, String> {
+        use std::io::{ErrorKind, Read};
+        let (from, mut b) = (std::time::Instant::now(), [0u8; 2048]);
+        loop {
+            match (&self.0).read(&mut b) {
+                Ok(0) => return Err("closed".into()),
+                Ok(n) => return Ok(Some(b[..n].to_vec())),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    let Some(left) = wait.checked_sub(from.elapsed()).filter(|l| !l.is_zero()) else { return Ok(None) };
+                    std::thread::sleep(left.min(Duration::from_millis(50)));
+                }
+                Err(e) => return Err(e.to_string()),
             }
         }
     }
@@ -582,18 +665,19 @@ impl World for Windows {
     fn look(&self) -> Option<Output> {
         super::output::look()
     }
-    fn talk(&self, o: &Output) -> Option<Box<dyn Talk>> {
-        super::talk(&o.name, &o.services)
+    fn talks(&self, o: &Output) -> Vec<Box<dyn Talk>> {
+        super::talks(&o.name, &o.services)
     }
-    fn open(&self, to: u64, service: u128) -> Result<Box<dyn Wire>, No> {
+    fn open(&self, to: u64, at: At) -> Result<Box<dyn Wire>, No> {
         use crate::together::bluetooth as blue;
+        // Here `le` comes in. Until then, languages over Bluetooth LE are passed over.
+        let At::Service(service) = at else { return Err(No::Unknown) };
         // Never to something that isn't paired, or is elsewhere: that would call out for it.
         if !blue::here(to) {
             return Err(No::Lost);
         }
         let s = blue::open(to, service).map_err(|e| if blue::no_service(e) { No::Unknown } else { No::Refused })?;
-        s.set_nonblocking(true).map_err(|_| No::Lost)?;
-        Ok(Box::new(s))
+        Ok(Box::new(Socket::new(s).map_err(|_| No::Lost)?))
     }
     // Here `air` and `podpc` come in.
     fn listen(&self, _o: &Output, _stop: &AtomicBool, _say: &dyn Fn(State)) {}

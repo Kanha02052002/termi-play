@@ -1,6 +1,5 @@
 use super::*;
-use std::collections::{HashMap, VecDeque};
-use std::io;
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
 /// What the made-up PC and its earphones do. No sound, no Bluetooth, and time only passes when a test says so.
@@ -11,6 +10,8 @@ struct Made {
     /// Which services are refused, and why. The others work.
     no: HashMap<u128, No>,
     opened: Vec<u128>,
+    /// A second language, at service 9, that says this.
+    second: Option<Vec<u8>>,
     /// What the earphones say next, and what was sent to them.
     says: VecDeque<Vec<u8>>,
     sent: Vec<Vec<u8>>,
@@ -24,38 +25,32 @@ struct Made {
 #[derive(Clone, Default)]
 struct Fake(Arc<Mutex<Made>>);
 
-struct Cable(Arc<Mutex<Made>>);
+struct Cable(Arc<Mutex<Made>>, u128);
 
-impl Read for Cable {
-    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+impl Wire for Cable {
+    fn send(&self, b: &[u8]) -> Result<(), String> {
+        self.0.lock().unwrap().sent.push(b.into());
+        Ok(())
+    }
+    fn recv(&self, _: Duration) -> Result<Option<Vec<u8>>, String> {
+        std::thread::sleep(Duration::from_millis(10));
         let mut m = self.0.lock().unwrap();
+        if self.1 == 9 {
+            return Ok(m.second.clone());
+        }
         match m.says.pop_front() {
-            Some(s) => {
-                b[..s.len()].copy_from_slice(&s);
-                Ok(s.len())
-            }
-            None if m.ends => Ok(0),
-            None => Err(ErrorKind::WouldBlock.into()),
+            None if m.ends => Err("closed".into()),
+            s => Ok(s),
         }
     }
 }
 
-impl Write for Cable {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().sent.push(b.into());
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// A language of letters: `l80` and so on are batteries, `n1` the noise control.
-struct Letters;
+struct Letters(Vec<u128>);
 
 impl Talk for Letters {
     fn services(&self) -> Vec<u128> {
-        vec![1, 2]
+        self.0.clone()
     }
     fn hello(&mut self) -> Vec<Vec<u8>> {
         vec![b"hello".to_vec()]
@@ -91,13 +86,21 @@ impl World for Fake {
         m.full += 1;
         m.output.clone()
     }
-    fn talk(&self, o: &Output) -> Option<Box<dyn Talk>> {
-        o.name.starts_with("Letters").then(|| Box::new(Letters) as _)
+    fn talks(&self, o: &Output) -> Vec<Box<dyn Talk>> {
+        let mut all: Vec<Box<dyn Talk>> = Vec::new();
+        if o.name.starts_with("Letters") {
+            all.push(Box::new(Letters(vec![1, 2])));
+        }
+        if self.0.lock().unwrap().second.is_some() {
+            all.push(Box::new(Letters(vec![9])));
+        }
+        all
     }
-    fn open(&self, _: u64, service: u128) -> Result<Box<dyn Wire>, No> {
+    fn open(&self, _: u64, at: At) -> Result<Box<dyn Wire>, No> {
+        let At::Service(service) = at else { return Err(No::Unknown) };
         let mut m = self.0.lock().unwrap();
         m.opened.push(service);
-        m.no.get(&service).map_or(Ok(Box::new(Cable(self.0.clone())) as _), |no| Err(*no))
+        m.no.get(&service).map_or(Ok(Box::new(Cable(self.0.clone(), service)) as _), |no| Err(*no))
     }
     fn now(&self) -> Duration {
         self.0.lock().unwrap().now
@@ -297,6 +300,8 @@ fn a_sleep_of_the_pc_ends_the_line() {
     b.with(|m| m.now += Duration::from_secs(3600));
     b.step(None);
     assert!(b.w.call.is_none());
+    // The old line would take the words of the new one.
+    b.until("the old line ends", |b| b.w.hanging.load(Relaxed) == 0);
     b.says("l50");
     b.later(2);
     b.until("connected anew", |b| b.w.number > first && b.w.view.line == Line::On);
@@ -312,7 +317,7 @@ fn earphones_that_hang_up_or_say_nothing_are_left_alone() {
     b.says("x");
     b.until("hello", |b| b.sent("hello") == 1);
     assert_eq!(b.w.view.line, Line::Connecting);
-    (0..2).for_each(|_| { std::thread::sleep(Duration::from_millis(200)); b.later(9); b.step(None) });
+    (0..2).for_each(|_| { std::thread::sleep(Duration::from_millis(200)); b.later(3); b.step(None) });
     b.until("silent", |b| b.w.view.line == Line::Waiting(No::Silent));
 }
 
@@ -365,14 +370,54 @@ fn everything_is_read_only_now_and_then() {
 }
 
 #[test]
+fn the_language_that_is_understood_is_used_and_remembered() {
+    let mut b = Bench::new(bt("Letters", 1));
+    // The first one connects, and only rubbish comes.
+    b.says("x");
+    b.with(|m| m.second = Some(b"l42".to_vec()));
+    b.until("first", |b| b.sent("hello") == 1);
+    assert!(b.w.view.line == Line::Connecting && b.w.speaks.is_empty());
+    (0..2).for_each(|_| { std::thread::sleep(Duration::from_millis(100)); b.later(3); b.step(None) });
+    b.until("second", |b| b.w.view.line == Line::On);
+    assert_eq!((b.with(|m| m.opened.clone()), b.w.speaks.get(&1)), (vec![1, 9], Some(&1)));
+    assert_eq!(b.w.view.parts[0].unwrap().charge.percent, 42);
+    // After a sleep it is asked first.
+    b.with(|m| m.now += Duration::from_secs(3600));
+    b.step(None);
+    b.later(2);
+    b.until("again", |b| b.w.view.line == Line::On);
+    assert_eq!(b.with(|m| m.opened.clone()), [1, 9, 9]);
+}
+
+#[test]
+fn a_held_first_language_gives_way_and_the_reason_stays() {
+    let mut b = Bench::new(bt("Letters", 1));
+    b.with(|m| (m.no, m.second) = (HashMap::from([(1, No::Refused), (2, No::Unknown), (9, No::Unknown)]), Some(vec![])));
+    b.until("refused", |b| b.w.view.line == Line::Waiting(No::Refused));
+    assert_eq!(b.with(|m| m.opened.clone()), [1, 2, 9]);
+}
+
+#[test]
+fn a_socket_sends_waits_and_tells_its_end() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let a = Socket::new(std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap()).unwrap();
+    let b = Socket::new(l.accept().unwrap().0).unwrap();
+    assert_eq!(b.recv(Duration::from_millis(1)), Ok(None));
+    a.send(b"abc").unwrap();
+    assert_eq!(b.recv(Duration::from_secs(2)), Ok(Some(b"abc".to_vec())));
+    drop(a);
+    assert!(b.recv(Duration::from_secs(2)).is_err());
+}
+
+#[test]
 fn a_hanging_connection_holds_nothing_up() {
     /// Connecting never comes back while the test runs.
     struct Hangs(Fake, Mutex<Receiver<()>>);
     impl World for Hangs {
         fn id(&self) -> Option<String> { self.0.id() }
         fn look(&self) -> Option<Output> { self.0.look() }
-        fn talk(&self, o: &Output) -> Option<Box<dyn Talk>> { self.0.talk(o) }
-        fn open(&self, _: u64, _: u128) -> Result<Box<dyn Wire>, No> {
+        fn talks(&self, o: &Output) -> Vec<Box<dyn Talk>> { self.0.talks(o) }
+        fn open(&self, _: u64, _: At) -> Result<Box<dyn Wire>, No> {
             let _ = self.1.lock().unwrap().recv();
             Err(No::Refused)
         }
