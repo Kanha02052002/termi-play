@@ -94,12 +94,12 @@ fn icon(i: Icon, x: f32, y: f32) -> bool {
             body || side
         }
         Icon::Speakers => inside(x, y, 0.24, 0.08, 0.76, 0.92, 0.08) && (x - 0.5).hypot(y - 0.27) > 0.09 && !ring(0.5, 0.63, 0.155, 0.045),
-        // Cups and a bow over the head. The cable hangs on one of them; without one, the sound comes through the air.
+        // Cups and a bow over the head. Their cables meet below; without one, the sound comes through the air.
         Icon::Wired | Icon::Wireless => {
-            let y = if i == Icon::Wired { y + 0.06 } else { y };
+            let y = if i == Icon::Wired { y + 0.1 } else { y };
             let bow = ring(0.5, 0.5, 0.36, 0.05) && y < 0.52;
             let cups = inside(x, y, 0.1, 0.5, 0.3, 0.82, 0.07) || inside(x, y, 0.7, 0.5, 0.9, 0.82, 0.07);
-            let more = if i == Icon::Wired { stroke(x, y, (0.2, 0.8), (0.2, 0.96), 0.04) || stroke(x, y, (0.2, 0.96), (0.6, 0.96), 0.04) } else { y < 0.66 && (y - 0.7).abs() > (x - 0.5).abs() * 0.9 && (ring(0.5, 0.7, 0.14, 0.035) || ring(0.5, 0.7, 0.26, 0.035)) };
+            let more = if i == Icon::Wired { { let side = (x - 0.5).abs(); stroke(side, y, (0.3, 0.74), (0.0, 0.9), 0.04) || stroke(x, y, (0.5, 0.9), (0.5, 1.04), 0.045) } } else { y < 0.66 && (y - 0.7).abs() > (x - 0.5).abs() * 0.9 && (ring(0.5, 0.7, 0.14, 0.035) || ring(0.5, 0.7, 0.26, 0.035)) };
             bow || cups || more
         }
         Icon::Usb => {

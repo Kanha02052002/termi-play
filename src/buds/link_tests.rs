@@ -341,6 +341,7 @@ fn it_can_be_switched_off() {
     let n = b.with(|m| m.opened.len());
     (0..40).for_each(|_| { b.later(10); b.step(None) });
     assert_eq!(b.with(|m| m.opened.len()), n);
+    b.until("the old line ends", |b| b.w.hanging.load(Relaxed) == 0);
     b.says("l80");
     b.order(Order::Talk(true));
     b.until("connected", |b| b.w.view.line == Line::On);
