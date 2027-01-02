@@ -130,6 +130,11 @@ impl Artists {
         self.who.as_ref()?.as_ref().ok()?.all.get(i)
     }
 
+    /// Whether something new waits until Home is opened again.
+    pub fn held(&self) -> bool {
+        (0..self.order.len().min(FEW)).filter_map(|n| self.news(n)).any(|(_, r)| self.unseen(&r.id) && !self.home.contains(&r.id))
+    }
+
     /// Whether somebody to choose from is followed already.
     pub fn follows(&self, i: usize) -> bool {
         self.choice(i).is_some_and(|c| self.all.get(&c.id).is_some())
@@ -307,9 +312,13 @@ impl App {
             FollowRow::Choice(i) => {
                 if let Some(c) = self.artists.choice(i).cloned() {
                     self.close_overlay();
-                    // Of several with one name, this one sings the song.
+                    // Of several with one name, this one sings the song. Those with other names sing it too, unless they only came close.
                     if let Some(song) = self.artists.about.take() {
-                        self.artists.remember(song, vec![c.id.clone()]);
+                        let with = match &self.artists.who {
+                            Some(Ok(w)) if w.exact => w.all.iter().filter(|o| o.id == c.id || o.name.to_lowercase() != c.name.to_lowercase()).map(|o| o.id.clone()).collect(),
+                            _ => vec![c.id.clone()],
+                        };
+                        self.artists.remember(song, with);
                     }
                     if self.artists.all.get(&c.id).is_some() { self.unfollow(&c.id) } else { self.follow_start(&c) }
                 }
@@ -485,16 +494,19 @@ impl App {
         }
     }
 
-    /// A page was opened. Home then shows what came in the meantime.
+    /// A page was opened, or something over it was closed. Home then shows what came in the meantime.
     pub(super) fn follow_open(&mut self) {
         if self.mode == Mode::Page(Page::Home) {
-            self.artists.told.clear();
             self.follow_hold(Artists::open_home);
         }
     }
 
     /// Tell who has something new, as soon as no other message is there.
     fn follow_tell(&mut self) {
+        if self.mode == Mode::Page(Page::Home) && !self.artists.held() {
+            // It is there already.
+            self.artists.told.clear();
+        }
         if self.artists.told.is_empty() || !self.msg.is_empty() {
             return;
         }
@@ -1141,11 +1153,6 @@ mod tests {
         a.hear(Event::Follow(News::Looked(id(1), Ok(Some(2)))));
         assert!(line_of(&a, "New playlist") == was && line_of(&a, "NEW FROM").is_none());
         assert!(a.msg.contains("New from Nirvana") && a.msg.contains('H'), "{}", a.msg);
-        // Nor does it move under something that lies over it.
-        a.key(Key::Char('?'));
-        a.hear(Event::Follow(News::Kept(Box::new(file.clone()), 0)));
-        a.key(Key::Esc);
-        assert_eq!(line_of(&a, "New playlist"), was);
         // Opened again, the cursor is still on its row.
         a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Do(Job::NewList, ..))).unwrap();
         a.key(Key::Char('H'));
@@ -1159,6 +1166,75 @@ mod tests {
         assert!(a.msg == "Something else." && line_of(&a, "NEW FROM").is_some() && !screen(&a).contains("Y  "));
         watch(&mut a, 7000.0);
         assert!(a.msg.contains("New from"), "{}", a.msg);
+    }
+
+    #[test]
+    fn every_way_back_to_home_shows_what_is_new() {
+        for k in ['/', '?', 't', 'L'] {
+            let mut a = app();
+            watch(&mut a, 1000.0);
+            a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Do(Job::NewList, ..))).unwrap();
+            a.key(Key::Char(k));
+            assert!(a.mode != Mode::Page(Page::Home), "{k}");
+            arrive(&mut a);
+            a.hear(Event::Follow(News::Looked(id(1), Ok(Some(2)))));
+            assert!(a.msg.contains("It is on Home."), "{}", a.msg);
+            a.key(Key::Esc);
+            assert!(a.mode == Mode::Page(Page::Home) && line_of(&a, "NEW FROM").is_some(), "{k}");
+            assert!(matches!(a.rows(1)[a.sel[1]], Row::Do(Job::NewList, ..)), "the cursor stays on its row");
+        }
+    }
+
+    #[test]
+    fn what_waits_is_hinted_at_for_as_long_as_it_waits() {
+        for (w, h) in [(64, 18), (80, 24), (120, 30), (160, 42)] {
+            let mut a = app();
+            a.resize(w, h);
+            let all = |a: &App| { let s = draw(a, false); (0..h).map(|y| s.row(y)).collect::<Vec<_>>() };
+            let was = all(&a);
+            arrive(&mut a);
+            watch(&mut a, 60_000.0);
+            let now = all(&a);
+            assert!(a.msg.is_empty() && now[h - 1].contains("H new music"), "{w}: {}", now[h - 1]);
+            // Nothing else moved: what is still there of the lowest line is where it was.
+            assert_eq!(was[..h - 1], now[..h - 1]);
+            assert!(was[h - 1].chars().zip(now[h - 1].chars()).take(20).all(|(a, b)| a == b) && now[h - 1].contains("? all keys"));
+            a.key(Key::Char('H'));
+            assert!(!all(&a)[h - 1].contains("new music") && line_of(&a, "NEW FROM").is_some() || h < 24);
+        }
+    }
+
+    #[test]
+    fn both_singers_of_a_song_can_be_reached() {
+        let menu = |a: &mut App| {
+            a.open_list(0);
+            a.key(Key::Char('o'));
+            a.rows(1).iter().find_map(|r| if let Row::Do(Job::Follow(FollowJob::Song), t, _) = r { Some(t.clone()) } else { None }).unwrap()
+        };
+        let pick = |a: &mut App, n: u32| {
+            pass(a, 600.0);
+            a.sel[1] = a.rows(1).iter().position(|r| matches!(r, Row::Follow(FollowRow::Choice(i)) if a.artists.choice(*i).unwrap().id == id(n))).unwrap();
+            a.key(Key::Enter);
+        };
+        let mut a = app();
+        let two = || who(&[(1, "Nirvana"), (3, "Abba")]);
+        menu(&mut a);
+        choose(&mut a, "Follow Nirvana");
+        a.hear(Event::Follow(News::Who(1, two())));
+        pick(&mut a, 1);
+        assert!(a.artists.all.get(&id(1)).is_some());
+        assert_eq!(menu(&mut a), "Follow or stop following Nirvana");
+        choose(&mut a, "Follow or stop");
+        a.hear(Event::Follow(News::Who(2, two())));
+        pick(&mut a, 3);
+        assert_eq!(a.artists.all.artists.len(), 2);
+        // Several who share one name: it is the chosen one.
+        let mut a = app();
+        menu(&mut a);
+        choose(&mut a, "Follow Nirvana");
+        a.hear(Event::Follow(News::Who(1, who(&[(1, "Nirvana"), (2, "nirvana")]))));
+        pick(&mut a, 2);
+        assert_eq!(menu(&mut a), "Stop following nirvana");
     }
 
     #[test]

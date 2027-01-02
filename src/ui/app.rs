@@ -2374,6 +2374,7 @@ impl App {
         if let Some(u) = self.stack.pop() {
             (self.mode, self.focus, self.sel[1], self.off[1]) = (u.mode, u.focus, u.sel, u.off);
             self.fix(1);
+            self.follow_open();
         }
     }
 
@@ -2414,6 +2415,7 @@ impl App {
                 None => self.mode = Mode::Page(self.page),
             }
             self.fix(1);
+            self.follow_open();
         } else if self.pending.is_some() {
             self.cancel();
         } else if self.mode == Mode::List {

@@ -1306,7 +1306,15 @@ impl Draw<'_> {
             let s = self.s.right(a.w - 2, y, "all keys", th.pen(Dim));
             self.s.text(s - 2, y, 1, "?", th.pen(Accent).bold());
             self.s.hit(s - 3, y, 12, Act::Key(Char('?')));
-            s - 4
+            // What came while Home is open waits. This stays for as long as it does.
+            let mut end = s - 4;
+            if a.mode == Mode::Page(Page::Home) && a.artists.held() {
+                let s = self.s.right(end, y, "new music", th.pen(Dim));
+                self.s.text(s - 2, y, 1, "H", th.pen(Accent).bold());
+                self.s.hit(s - 2, y, 11, Act::Key(Char('H')));
+                end = s - 4;
+            }
+            end
         } else {
             a.w - 1
         };

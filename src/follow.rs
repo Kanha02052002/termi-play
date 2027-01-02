@@ -102,8 +102,11 @@ impl Artist {
         if !p.name.is_empty() {
             self.name = p.name.clone();
         }
-        // The look didn't count: what was there before isn't known yet, or can't be read now.
+        // Without releases it counts only when it is sure that there are none. Otherwise what was there before isn't known yet, or can't be read now.
         if p.all().next().is_none() {
+            if p.none && self.known.is_empty() {
+                self.looked = now;
+            }
             return;
         }
         let mut new = self.fresh(now, p);
@@ -240,6 +243,8 @@ pub struct Shelf {
 pub struct Page {
     pub name: String,
     pub shelves: Vec<Shelf>,
+    /// Everything on it could be read, and there is no release.
+    pub none: bool,
 }
 
 impl Page {
@@ -259,7 +264,20 @@ fn read(v: &Value) -> Result<Page, String> {
         let all: Vec<Release> = s["contents"].as_array()?.iter().take(SHELF).filter_map(|c| release(&c["musicTwoRowItemRenderer"])).collect();
         (!all.is_empty()).then(|| Shelf { all, more: !youtube::all(&s["header"], "moreContentButton").is_empty() })
     }).take(SHELVES).collect();
-    if name.is_empty() && shelves.is_empty() { Err(CHANGED.into()) } else { Ok(Page { name, shelves }) }
+    if name.is_empty() && shelves.is_empty() { Err(CHANGED.into()) } else {
+        let none = shelves.is_empty() && !name.is_empty() && plain(v);
+        Ok(Page { name, shelves, none })
+    }
+}
+
+/// Whether a page has only parts and cards that are known, and no record among them that couldn't be read.
+fn plain(v: &Value) -> bool {
+    let only = |v: &Value, known: &[&str]| v.as_array().is_some_and(|all| all.iter().all(|x| x.as_object().is_some_and(|o| !o.is_empty() && o.keys().all(|k| known.contains(&k.as_str())))));
+    let lists = youtube::all(v, "sectionListRenderer");
+    !lists.is_empty()
+        && lists.iter().all(|l| only(&l["contents"], &["musicShelfRenderer", "musicCarouselShelfRenderer", "musicDescriptionShelfRenderer"]))
+        && youtube::all(v, "musicCarouselShelfRenderer").iter().all(|s| only(&s["contents"], &["musicTwoRowItemRenderer", "musicResponsiveListItemRenderer"]))
+        && !youtube::all(v, "musicTwoRowItemRenderer").iter().any(|c| c["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str().is_some_and(|b| b.starts_with("MPRE")))
 }
 
 fn release(r: &Value) -> Option<Release> {
@@ -535,7 +553,7 @@ pub mod tests {
         Release { id: format!("OLAK5uy_{}", name.replace(' ', "_")), name: name.into(), kind: kind.into(), year, ..Release::default() }
     }
     pub fn page(more: bool, all: &[(&str, u16)]) -> Page {
-        Page { name: "Nirvana".into(), shelves: vec![Shelf { all: all.iter().map(|(n, y)| rel(n, "Single", *y)).collect(), more }] }
+        Page { name: "Nirvana".into(), shelves: vec![Shelf { all: all.iter().map(|(n, y)| rel(n, "Single", *y)).collect(), more }], none: false }
     }
     pub fn song(id: &str) -> Track {
         Track { service: Service::YouTube, id: id.into(), title: "A song".into(), artist: "".into(), secs: 200, cover: None }
@@ -722,6 +740,33 @@ pub mod tests {
         assert_eq!(look(&id(2), true, NOW + DAY, &full, &|_| {}), Ok(Some(0)));
         let f = now_in_it();
         assert!(f.artists[1].news.is_empty() && f.artists[1].looked == NOW + DAY);
+        let _ = std::fs::remove_file(store::data_dir().join(FILE));
+    }
+
+    #[test]
+    fn the_first_record_of_all_is_new() {
+        // Cut down from a real page: songs on the records of others, a playlist of others, and a text.
+        let form = |more: &[Value]| {
+            let mut all = vec![json!({"musicShelfRenderer": {"contents": [{"musicResponsiveListItemRenderer": {"flexColumns": [{"browseId": "MPREb_x"}]}}]}}), shelf("Featured on", false, &[json_of(LIST)]), json!({"musicDescriptionShelfRenderer": {}})];
+            all.extend_from_slice(more);
+            read(&json!({"header": {"musicImmersiveHeaderRenderer": {"title": {"runs": [{"text": "Nirvana"}]}}}, "contents": {"singleColumnBrowseResultsRenderer": {"tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": all}}}}]}}}))
+        };
+        let first = || Ok(page(true, &[("B", 2027)]));
+        let run = |empty: &dyn Fn() -> Result<Page, String>| {
+            keep(vec![Change::Unfollow(id(1)), Change::Follow(Box::new(Artist::new(&id(1), "New")))]);
+            let none = Web { page: &|_| empty(), songs: &|_| Ok(vec![]), rest: Duration::ZERO };
+            assert_eq!(look(&id(1), true, NOW, &none, &|_| {}), Ok(Some(0)));
+            assert_eq!(look(&id(1), false, NOW + DAY, &none, &|_| {}), Ok(Some(0)), "still nothing");
+            look(&id(1), false, NOW + 2 * DAY, &Web { page: &|_| first(), ..none }, &|_| {})
+        };
+        let _one = file(&Follows::default());
+        assert_eq!(run(&|| form(&[])), Ok(Some(1)));
+        assert_eq!(now_in_it().artists[0].news[0].name, "B");
+        // A part, a card or a record that can't be read: then nobody knows what was there before.
+        let odd = single(|r| r["thumbnailOverlay"] = json!({}));
+        for odd in [json!({"newShelfRenderer": {}}), shelf("Albums", false, &[json!({"newCard": {}})]), shelf("Albums", false, &[odd])] {
+            assert_eq!(run(&|| form(&[odd.clone()])), Ok(Some(0)), "{odd}");
+        }
         let _ = std::fs::remove_file(store::data_dir().join(FILE));
     }
 
