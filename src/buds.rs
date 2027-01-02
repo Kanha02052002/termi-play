@@ -7,6 +7,7 @@ pub mod air;
 pub mod apple;
 pub mod bose;
 pub mod fastpair;
+pub mod habits;
 pub mod huawei;
 pub mod jbl;
 #[cfg(not(alone))]
