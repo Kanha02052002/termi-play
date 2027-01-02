@@ -1227,7 +1227,8 @@ mod tests {
         assert!(v.connect(all.clone(), &t.code.key(), from + long).is_err());
         assert!(from.elapsed() < long + Duration::from_secs(1), "{:?}", from.elapsed());
         all.push((t.at, card()));
-        assert!(v.connect(all, &t.code.key(), Instant::now() + long).is_ok(), "the room is the last one");
+        // As long as the program looks for a room. Three seconds for each of the false ones would use that up twice.
+        assert!(v.connect(all, &t.code.key(), Instant::now() + SEARCH).is_ok(), "the room is the last one");
     }
 
     #[test]
