@@ -1,6 +1,6 @@
 # Where the earphones' languages come from
 
-None of these makers publishes its language. What TermiPlay knows was found out by the people named here. The code was written for TermiPlay; facts (numbers, layouts, recorded messages) were taken from projects of every licence, program text from none.
+Except for Google's Fast Pair, no maker publishes how its earphones talk. What TermiPlay knows was found out by the people named here. Facts (numbers, layouts, recorded messages) come from projects of every licence. Program text was adapted only from projects with an open licence (MIT, Apache, BSD), and the section says so; from projects under the GPL or without a licence, only facts were taken. Most of it was never tried by us with real earphones.
 
 ## Apple AirPods and Beats (`apple.rs`, `air.rs`, `podpc.rs`)
 
