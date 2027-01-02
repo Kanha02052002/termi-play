@@ -8,6 +8,11 @@ licence), from which only facts were taken: numbers, the layout of messages and 
 BoatBar (MIT, Copyright (c) 2026 Vaibhav Sharma; github.com/vaaibhavsharma/BoatBar): numbers and recorded messages of a Nirvana Lucid.
 Facts from PairFree (GPL-3.0): which models have which chip.
 
+## boAt (Bluetrum: Airdopes and others) and GOBOULT
+
+Facts from Bluetrum's own example app ABMate (no licence; github.com/GitHubyangjunyi/ABMate_iOS_Source_230620_6c9d80a) and from PairFree (GPL-3.0),
+which has read boAt's and GOBOULT's apps.
+
 ## EarFun
 
 Facts from PairFree (GPL-3.0, Omega-Destroyer/PairFree) and, through it, Gadgetbridge (AGPL-3.0) for the Air S, Air Pro 4 and Free Pro 3.
