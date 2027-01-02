@@ -4,7 +4,7 @@ Spotify and YouTube in one small terminal player for Windows. It needs less than
 
 ![TermiPlay's window: the queue on the left, the Home page in the middle, a visualizer and lyrics on the right, and the player along the bottom.](website/window.png)
 
-- Search songs and artists, or paste a link from Spotify, YouTube or Apple Music.
+- Search YouTube, and Spotify with Premium, or paste a link from Spotify, YouTube or Apple Music.
 - YouTube Music, and all the rest of YouTube as sound.
 - Your own music files, and YouTube songs saved to this PC.
 - Playlists that mix songs from everywhere, also brought over from Spotify without Premium.
@@ -272,7 +272,7 @@ The play, pause and skip keys on your keyboard work too, also when TermiPlay is 
 
 ## Limits
 
-**Needs Spotify Premium:** sound from Spotify itself, signing in to Spotify, and saving playlists to your Spotify account.
+**Needs Spotify Premium:** searching Spotify, sound from Spotify itself, signing in to Spotify, and saving playlists to your Spotify account.
 
 **Nobody has tried yet:**
 
