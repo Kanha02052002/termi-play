@@ -5,8 +5,8 @@ use crate::buds::link::{Heard, Line, News, No, Order, View};
 use crate::buds::output::Kind;
 use crate::buds::{Charge, Control, What};
 
-/// A battery that wasn't heard for longer than this, in seconds, is an old number. Earphones are asked every minute.
-const OLD: u64 = 180;
+/// A battery that wasn't heard for longer than this, in seconds, is an old number. Earphones are asked every two minutes.
+const OLD: u64 = 300;
 /// Below this an earphone's battery is low, and above the second it is charged again.
 const LOW: u8 = 15;
 const FULL: u8 = 20;
@@ -19,6 +19,8 @@ pub struct Buds {
     pub view: View,
     /// Left, right or the only one was told to be low.
     warned: [bool; 4],
+    /// The link knows that the page is open.
+    open: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -241,7 +243,7 @@ impl App {
             News::Moved { .. } => self.buds.warned = [false; 4],
             News::Unheeded(_) => {
                 self.held(1, |a| a.buds.view.wish = None);
-                self.warn("The headphones didn't switch that.");
+                self.warn("Not changed. Some earphones only switch while you wear them.");
             }
             News::Trouble(e) => {
                 self.held(1, |a| a.buds.view.wish = None);
@@ -252,6 +254,11 @@ impl App {
 
     /// Say once that a battery is low, when nothing else is said at that place.
     pub(super) fn buds_tick(&mut self) {
+        // While the page is open they are asked more often.
+        let open = self.mode == Mode::Buds;
+        if std::mem::replace(&mut self.buds.open, open) != open {
+            self.cmds.push(Cmd::Buds(Order::Page(open)));
+        }
         let v = &self.buds.view;
         let now: [Option<Charge>; 4] = [0, 1, 2, 3].map(|i| match v.parts[i] {
             Some(h) if i != 2 => (!self.old(&h)).then_some(h.charge),

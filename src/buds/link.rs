@@ -14,11 +14,14 @@ const LOOK: Duration = Duration::from_secs(2);
 const FULL: Duration = Duration::from_secs(30);
 /// How long to wait before connecting again: after the first failure, and after the others. An app on the phone may need the earphones.
 const AGAIN: [Duration; 2] = [Duration::from_secs(30), Duration::from_secs(300)];
-/// How often to ask for the battery and the switches.
-const ASK: Duration = Duration::from_secs(60);
-/// After a switch: when to read it back, and when it counts as not done.
-const CHECK: Duration = Duration::from_millis(1500);
-const UNHEEDED: Duration = Duration::from_secs(5);
+/// How often to ask for the battery and the switches: while their page is open, and otherwise.
+const ASK: [Duration; 2] = [Duration::from_secs(30), Duration::from_secs(120)];
+/// Some don't hear the first message. Without any answer they are asked once more after this.
+const NUDGE: Duration = Duration::from_secs(1);
+/// After a switch: when to read it back, and when it counts as not done. Some confirm at once and still tell the old mode,
+/// so nothing counts before it was read back.
+const CHECK: Duration = Duration::from_millis(500);
+const UNHEEDED: Duration = Duration::from_secs(3);
 /// When nothing was understood for so long after the connection, it is another language, or none.
 const SILENT: Duration = Duration::from_secs(5);
 /// Between two connections to the same earphones, so that the first is really over.
@@ -117,6 +120,8 @@ pub enum Order {
     /// Whether to talk to earphones at all.
     Talk(bool),
     Set(What, usize),
+    /// The page is open, or closed.
+    Page(bool),
     /// Read everything again; connect now if that is waiting.
     Again,
 }
@@ -235,12 +240,13 @@ struct Watch {
     fresh: bool,
     /// Which language worked with the device at this address.
     speaks: HashMap<u64, usize>,
+    page: Arc<AtomicBool>,
 }
 
 impl Watch {
     fn new(world: Arc<dyn World>, back: Sender<In>, talk: bool) -> Watch {
         let now = world.now();
-        Watch { world, back, talk, view: View::default(), told: None, call: None, number: 0, hanging: Arc::default(), looked: now, read: now, due: now, failed: 0, fresh: true, speaks: HashMap::new() }
+        Watch { world, back, talk, view: View::default(), told: None, call: None, number: 0, hanging: Arc::default(), looked: now, read: now, due: now, failed: 0, fresh: true, speaks: HashMap::new(), page: Arc::default() }
     }
 
     fn step(&mut self, m: Option<In>, tell: &dyn Fn(News)) {
@@ -257,6 +263,7 @@ impl Watch {
                 self.drop_call();
                 (self.failed, self.due) = (0, now);
             }
+            Some(In::Order(Order::Page(open))) => self.page.store(open, Relaxed),
             Some(In::Order(Order::Again)) => {
                 self.fresh = true;
                 match &self.call {
@@ -305,11 +312,8 @@ impl Watch {
 
     fn drop_call(&mut self) {
         self.call = None;
-        self.view.line = Line::None;
-        self.view.wish = None;
-        // The switches may be changed by hand or by another app now.
-        self.view.controls.clear();
-        self.view.worn = None;
+        // Nobody tells what changes from now on, so nothing of it stays as if it were so.
+        self.view = View { output: self.view.output.take(), ..View::default() };
     }
 
     fn connect(&mut self, now: Duration) {
@@ -336,11 +340,12 @@ impl Watch {
         let (orders, rx) = channel();
         let c = Call { number: self.number, orders, stop: Arc::default() };
         let (world, stop, back, n, hanging) = (self.world.clone(), c.stop.clone(), self.back.clone(), self.number, self.hanging.clone());
+        let page = self.page.clone();
         hanging.fetch_add(1, Relaxed);
         let started = std::thread::Builder::new().name("earphones' line".into()).stack_size(512 << 10).spawn(move || {
             let say = |s: Said| _ = back.send(In::Said(n, s));
             if !airpods {
-                say(Said::Over(languages(&*world, to, talks, &rx, &stop, &say)));
+                say(Said::Over(languages(&*world, to, talks, &Ends { orders: &rx, stop: &stop, page: &page }, &say)));
             } else {
                 let (w, s, b) = (world.clone(), stop.clone(), back.clone());
                 let _ = std::thread::Builder::new().name("earphones' air".into()).stack_size(512 << 10).spawn(move || {
@@ -454,15 +459,22 @@ fn noise(world: &dyn World, orders: &Receiver<Order>, stop: &AtomicBool, say: &d
     }
 }
 
+/// What a connection hears from this side.
+struct Ends<'a> {
+    orders: &'a Receiver<Order>,
+    stop: &'a AtomicBool,
+    page: &'a AtomicBool,
+}
+
 /// One language after the other, until one is understood. Then that is spoken until the line ends. Says why it did.
-fn languages(world: &dyn World, to: u64, talks: Vec<(usize, Box<dyn Talk>)>, orders: &Receiver<Order>, stop: &AtomicBool, say: &dyn Fn(Said)) -> No {
+fn languages(world: &dyn World, to: u64, talks: Vec<(usize, Box<dyn Talk>)>, ends: &Ends, say: &dyn Fn(Said)) -> No {
     let mut why = No::Unknown;
     for (n, (i, mut talk)) in talks.into_iter().enumerate() {
         if n > 0 {
             std::thread::sleep(BREATH);
         }
-        let no = match open(world, to, &*talk, stop) {
-            Ok(wire) => match converse(&*wire, &mut *talk, orders, stop, world, Duration::from_millis(150), &|s| {
+        let no = match open(world, to, &*talk, ends.stop) {
+            Ok(wire) => match converse(&*wire, &mut *talk, ends, world, Duration::from_millis(150), &|s| {
                 if matches!(s, Said::State(..)) {
                     say(Said::Speaks(i));
                 }
@@ -473,7 +485,7 @@ fn languages(world: &dyn World, to: u64, talks: Vec<(usize, Box<dyn Talk>)>, ord
             },
             Err(no) => no,
         };
-        if stop.load(Relaxed) {
+        if ends.stop.load(Relaxed) {
             return No::Lost;
         }
         // What the user can do something about is told first.
@@ -525,10 +537,13 @@ fn send(wire: &dyn Wire, all: Vec<Vec<u8>>) -> Result<(), String> {
 }
 
 /// Talk until the line ends. Returns why it did, and whether anything was understood. Only what `talk` gives is sent.
-fn converse(wire: &dyn Wire, talk: &mut dyn Talk, orders: &Receiver<Order>, stop: &AtomicBool, world: &dyn World, pause: Duration, say: &dyn Fn(Said)) -> (No, bool) {
+fn converse(wire: &dyn Wire, talk: &mut dyn Talk, &Ends { orders, stop, page }: &Ends, world: &dyn World, pause: Duration, say: &dyn Fn(Said)) -> (No, bool) {
     let mut state = State::default();
     let (from, mut last, mut asked) = (world.now(), world.now(), world.now());
-    let mut heard = false;
+    // Whether anything came, and whether it was understood.
+    let (mut came_once, mut heard) = (false, false);
+    // When to ask whatever the clock says.
+    let mut soon = Some(from + NUDGE);
     // What is wished, since when, and whether it was read back.
     let mut wish: Option<(What, usize, Duration, bool)> = None;
     if stop.load(Relaxed) || send(wire, talk.hello()).is_err() {
@@ -560,10 +575,13 @@ fn converse(wire: &dyn Wire, talk: &mut dyn Talk, orders: &Receiver<Order>, stop
                     say(Said::State(Box::new(state.clone()), [None; 4], Some((what, choice))));
                 }
             }
-            Some(Order::Again) => asked = now.saturating_sub(ASK),
+            Some(Order::Again) => soon = Some(now),
             _ => {}
         }
         if let Some(bytes) = came {
+            if !std::mem::replace(&mut came_once, true) {
+                soon = None;
+            }
             // Each message only says what it is about, so the batteries start empty: an old number isn't heard anew.
             let was = state.clone();
             let answers = talk.read(&bytes[..bytes.len().min(MOST)], &mut state);
@@ -572,7 +590,7 @@ fn converse(wire: &dyn Wire, talk: &mut dyn Talk, orders: &Receiver<Order>, stop
             if send(wire, answers).is_err() {
                 return (No::Lost, heard);
             }
-            let done = wish.is_some_and(|w| state.controls.iter().any(|c| c.what == w.0 && c.now == Some(w.1)));
+            let done = wish.is_some_and(|w| w.3 && state.controls.iter().any(|c| c.what == w.0 && c.now == Some(w.1)));
             if done {
                 wish = None;
             }
@@ -588,18 +606,20 @@ fn converse(wire: &dyn Wire, talk: &mut dyn Talk, orders: &Receiver<Order>, stop
             return (No::Silent, false);
         }
         match &mut wish {
-            Some((what, _, since, _)) if now >= *since + UNHEEDED => {
-                say(Said::Unheeded(*what));
+            Some((what, choice, since, _)) if now >= *since + UNHEEDED => {
+                // The answer may have been the same as before, and then no news came of it.
+                let (what, choice) = (*what, *choice);
                 wish = None;
+                say(if state.controls.iter().any(|c| c.what == what && c.now == Some(choice)) { Said::State(Box::new(state.clone()), [None; 4], None) } else { Said::Unheeded(what) });
             }
             Some((_, _, since, read)) if !*read && now >= *since + CHECK => {
                 *read = true;
-                asked = now.saturating_sub(ASK);
+                soon = Some(now);
             }
             _ => {}
         }
-        if now >= asked + ASK {
-            asked = now;
+        if soon.is_some_and(|s| now >= s) || now >= asked + ASK[!page.load(Relaxed) as usize] {
+            (asked, soon) = (now, None);
             if send(wire, talk.ask()).is_err() {
                 return (No::Lost, heard);
             }

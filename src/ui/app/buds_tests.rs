@@ -144,7 +144,7 @@ fn switches_work_by_key_and_by_mouse() {
     a.click(hit, 0.1);
     assert_eq!(a.cmds, [Cmd::Buds(Order::Set(What::Noise, 2))]);
     a.hear(Event::Buds(News::Unheeded(What::Noise)));
-    assert!(a.msg.contains("didn't switch") && page(&a).contains("Noise cancelling   on now"));
+    assert!(a.msg.contains("only switch while you wear them") && page(&a).contains("Noise cancelling   on now"));
     // Two choices are one row, and a long scale has steps.
     v.controls = vec![Control { what: What::LowDelay, choices: vec!["Off", "On"], now: Some(0) }, Control { what: What::Ambient, choices: vec!["x"; 21], now: Some(20) }, Control { what: What::InEar, choices: vec!["Off", "On"], now: None }];
     tell(&mut a, v);
@@ -225,6 +225,21 @@ fn a_low_battery_is_told_once_and_covers_nothing() {
     tell(&mut a, View { output: Some(output(Kind::Wireless, "Other", Some(10))), ..View::default() });
     tick(&mut a);
     assert!(a.msg.contains("your headphones is low: 10%"));
+}
+
+#[test]
+fn the_link_knows_whether_the_page_is_open() {
+    let mut a = app(120, 30);
+    let mut tick = |k: Option<Key>| {
+        k.into_iter().for_each(|k| a.key(k));
+        a.cmds.clear();
+        a.advance(30.0, &[0.0; BANDS]);
+        a.cmds.iter().filter(|c| matches!(c, Cmd::Buds(_))).cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(tick(None), []);
+    assert_eq!(tick(Some(Key::Char('U'))), [Cmd::Buds(Order::Page(true))]);
+    assert_eq!(tick(None), []);
+    assert_eq!(tick(Some(Key::Esc)), [Cmd::Buds(Order::Page(false))]);
 }
 
 #[test]

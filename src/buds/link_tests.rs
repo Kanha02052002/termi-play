@@ -230,9 +230,20 @@ fn a_switch_counts_when_the_earphones_confirm_it() {
     b.news.clear();
     b.order(Order::Set(What::Noise, 7));
     b.until("no such choice", |b| b.news.iter().any(|n| matches!(n, News::Unheeded(_))));
+    b.news.clear();
     b.order(Order::Set(What::Noise, 1));
     b.until("wish", |b| b.w.view.wish == Some((What::Noise, 1)));
     assert_eq!(b.w.view.controls[0].now, Some(0), "not before they say so");
+    // Confirmed, but the old mode is told once more: it is read back before it counts.
+    b.says("n1");
+    b.until("confirmed", |b| b.w.view.controls[0].now == Some(1));
+    assert!(b.w.view.wish.is_some());
+    b.says("n0");
+    b.until("the old one", |b| b.w.view.controls[0].now == Some(0));
+    let asks = b.sent("ask");
+    b.later(1);
+    b.until("read back", |b| b.sent("ask") == asks + 1);
+    assert!(b.w.view.wish.is_some() && !b.news.iter().any(|n| matches!(n, News::Unheeded(_))));
     b.says("n1");
     b.until("done", |b| b.w.view.wish.is_none() && b.w.view.controls[0].now == Some(1));
     assert_eq!((b.sent("set1"), b.sent("set7")), (1, 0));
@@ -243,9 +254,38 @@ fn a_switch_counts_when_the_earphones_confirm_it() {
     let asks = b.sent("ask");
     b.later(2);
     b.until("read back", |b| b.sent("ask") == asks + 1);
-    b.later(4);
+    b.later(2);
     b.until("told", |b| b.news.iter().any(|n| matches!(n, News::Unheeded(What::Noise))));
     assert!(b.w.view.wish.is_none() && b.w.view.controls[0].now == Some(1));
+}
+
+#[test]
+fn they_are_asked_again_at_once_and_then_now_and_then() {
+    let mut b = Bench::new(bt("Letters", 1));
+    b.until("hello", |b| b.sent("hello") == 1);
+    let wait = |b: &mut Bench, secs: u64| {
+        (0..secs / 10).for_each(|_| { b.later(10); b.step(None); std::thread::sleep(Duration::from_millis(60)) });
+    };
+    assert_eq!(b.sent("ask"), 0);
+    b.later(1);
+    b.until("no answer, so once more", |b| b.sent("ask") == 1);
+    b.says("l80");
+    b.until("connected", |b| b.w.view.line == Line::On);
+    wait(&mut b, 110);
+    assert_eq!(b.sent("ask"), 1);
+    wait(&mut b, 10);
+    b.until("two minutes", |b| b.sent("ask") == 2);
+    b.order(Order::Page(true));
+    wait(&mut b, 20);
+    assert_eq!(b.sent("ask"), 2);
+    wait(&mut b, 10);
+    b.until("half a minute", |b| b.sent("ask") == 3);
+    // One that answers the first message isn't asked twice.
+    let mut b = Bench::on("Letters");
+    b.later(2);
+    b.step(None);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(b.sent("ask"), 0);
 }
 
 #[test]
@@ -312,7 +352,8 @@ fn earphones_that_hang_up_or_say_nothing_are_left_alone() {
     let mut b = Bench::on("Letters");
     b.with(|m| m.ends = true);
     b.until("lost", |b| b.w.view.line == Line::Waiting(No::Lost));
-    assert!(b.w.view.parts[0].is_some(), "the last number stays, with its time");
+    assert!(b.w.view.parts == [None; 4] && b.w.view.controls.is_empty() && b.w.view.model.is_none(), "nothing old stays");
+    assert_eq!(b.w.view.output.as_ref().unwrap().battery, Some(70), "what Windows knows does");
     let mut b = Bench::new(bt("Letters", 1));
     b.says("x");
     b.until("hello", |b| b.sent("hello") == 1);
