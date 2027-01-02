@@ -730,7 +730,10 @@ fn judge(s: &Shared, turn: u64) -> Option<Duration> {
     }
     let [(at, every), (b, each)] = plan.beats;
     let from = first as f64 / RATE as f64;
-    let off = || Some((old.beside((at - from).rem_euclid(every), every)?, new.beside(b, each)?));
+    let off = || {
+        let found = (old.beside((at - from).rem_euclid(every), every)?, new.beside(b, each)?);
+        mix::together(old.stretch(every)?, new.stretch(each)?, plan.len as f64 / RATE as f64).then_some(found)
+    };
     let off = if whole { off() } else { None };
     let mut r = s.ring.lock().unwrap();
     let place = r.play.place(0);

@@ -92,6 +92,13 @@ pub struct Tube {
     pub told: bool,
 }
 
+impl Settings {
+    /// Songs may come in on the beat.
+    pub fn mixes(&self) -> bool {
+        self.beat && self.fade > 0
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), karaoke: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), focus: Default::default(), ambient: String::new(), hearing: Default::default(), tube: Tube::default(), room_name: String::new(), room_late: 0, closed_apple: false, listen: None, beat: true }
@@ -208,10 +215,15 @@ pub fn merge<T: Clone>(mine: &mut Vec<T>, base: &[T], theirs: Vec<T>, one: impl 
     }
 }
 
-/// What is in this file now; None when it isn't there or is damaged. After an error it must not be written over: another window's changes may be in it.
+/// What is in this file now, to write it again with more; None when it isn't there. One that can't be read is set aside. After an error it must not be written over: another window's changes may be in it.
 pub fn current<T: DeserializeOwned>(name: &str) -> Result<Option<T>, String> {
-    let b = bytes(&data_dir().join(name)).map_err(|_| format!("{name} is in use by another program. It is saved later."))?;
-    Ok(b.and_then(|b| read(name, &b)))
+    let path = data_dir().join(name);
+    let Some(b) = bytes(&path).map_err(|_| format!("{name} is in use by another program. It is saved later."))? else { return Ok(None) };
+    match read(name, &b) {
+        Some(v) => Ok(Some(v)),
+        None if aside(&path) => Ok(None),
+        None => Err(format!("{name} can't be read, and not be set aside. It is saved later.")),
+    }
 }
 
 /// A virus scanner or a backup may hold a file for a moment.
@@ -233,12 +245,16 @@ fn load_from<T: DeserializeOwned + Default>(path: &Path) -> T {
     std::fs::read(path).map_or_else(|_| T::default(), |b| parse(path, &b))
 }
 
+/// Keep a file that can't be read, so nothing is lost for good.
+fn aside(path: &Path) -> bool {
+    let to = (1..100).map(|n| path.with_extension(if n == 1 { "damaged".into() } else { format!("damaged{n}") })).find(|p| !p.exists());
+    to.is_some_and(|to| std::fs::rename(path, to).is_ok())
+}
+
 fn parse<T: DeserializeOwned + Default>(path: &Path, b: &[u8]) -> T {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     read(name, b).unwrap_or_else(|| {
-        // Keep a file that can't be read, so nothing is lost for good.
-        let to = (1..100).map(|n| path.with_extension(if n == 1 { "damaged".into() } else { format!("damaged{n}") })).find(|p| !p.exists());
-        let _ = to.map(|to| std::fs::rename(path, to));
+        aside(path);
         DAMAGED.store(true, std::sync::atomic::Ordering::Relaxed);
         T::default()
     })

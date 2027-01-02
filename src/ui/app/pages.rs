@@ -320,6 +320,7 @@ impl App {
             let n = all.iter().position(|x| *x == now).unwrap_or(0) as i32;
             all[(n + d).rem_euclid(3) as usize]
         }
+        let mixed = self.set.mixes();
         let (s, v) = (&mut self.set, d.signum());
         match r {
             // Enter goes round, the arrows stop at the ends.
@@ -369,6 +370,10 @@ impl App {
             }
         }
         self.cmds.push(Cmd::Save);
+        if self.set.mixes() != mixed {
+            // For a mix the next song has to be listened to before it plays.
+            self.cmds.push(Cmd::Learn);
+        }
         let (name, value, _) = self.setting(r);
         self.say(format!("{name}: {value}."));
     }

@@ -86,8 +86,9 @@ pub struct Engine {
     cue: Option<Cue>,
     /// A song that was about to come in and didn't. Its decoder waits for another turn.
     kept: Option<(Track, Player, u64)>,
-    /// The next song may be listened to before it plays.
-    pub ahead: bool,
+    /// The speakers are left out.
+    #[cfg(test)]
+    deaf: bool,
 }
 
 /// Whether Spotify has the same song as one of Apple Music's.
@@ -182,11 +183,15 @@ fn on_spotify(t: &Track, search: impl FnOnce(&str) -> Result<Vec<Track>, String>
 }
 
 fn open(t: &Track, file: Option<PathBuf>, stop: &Arc<AtomicBool>, twins: &Twins) -> Opened {
+    let marks = crate::mood::mark::all();
     if t.service == Service::Local {
+        if marks.refuses(t, Path::new(&*t.id)) {
+            return Err(("This song's audio can't be read.".into(), true));
+        }
         return Song::open_file(Path::new(&*t.id)).map(Box::new).map_err(|e| (e, true));
     }
     // A saved copy needs no network. Should it be gone or damaged, the song comes from YouTube as before.
-    if let Some(s) = file.and_then(|f| Song::open_file(&f).ok()) {
+    if let Some(s) = file.filter(|f| !marks.refuses(t, f)).and_then(|f| Song::open_file(&f).ok()) {
         return Ok(Box::new(s));
     }
     let other = if matches!(t.service, Service::Spotify | Service::Apple) { Some(elsewhere(t)?) } else { None };
@@ -238,7 +243,7 @@ impl Engine {
     pub fn new(tx: Sender<Msg>, eq: Equalizer, around: Surround, volume: u16) -> Engine {
         let out = Output::new();
         out.set_volume(volume);
-        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), asked: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, twins: Twins::default(), next: None, owed: None, again: false, later: None, copy: None, sound: 0, cue: None, kept: None, ahead: false }
+        Engine { tx, out, eq, around, turn: 0, now: None, ready: None, job: None, jobs: 0, wanted: None, told: false, checked: Instant::now(), asked: None, spotify: None, news: Vec::new(), files: HashMap::new(), fade: 0.0, last: None, twins: Twins::default(), next: None, owed: None, again: false, later: None, copy: None, sound: 0, cue: None, kept: None, #[cfg(test)] deaf: false }
     }
 
     /// What plays or is about to must be found again.
@@ -407,12 +412,8 @@ impl Engine {
             return;
         }
         // The beats of a song on this PC are known before it plays.
-        if let Some(f) = crate::mood::file_of(&t, &self.files) {
-            if self.ahead {
-                let (energy, item) = (self.out.energy(), self.out.moods().item(&t, f));
-                // Asking about the drive can take a while.
-                std::thread::spawn(move || if mix::may_listen(&item.file) { energy.soon(item) });
-            }
+        if let Some(n) = crate::mood::file_of(&t, &self.files).and_then(|f| self.out.moods().next(&t, &f)) {
+            self.out.energy().soon(n);
         }
         self.drop_job();
         self.ready = None;
@@ -478,7 +479,9 @@ impl Engine {
 
     /// Nothing plays or gets ready any more, and nothing of it is heard later.
     pub fn stop(&mut self) {
-        self.uncue();
+        if self.uncue() {
+            self.unheard();
+        }
         self.unkeep();
         (self.owed, self.later) = (None, None);
         self.cancel();
@@ -510,6 +513,10 @@ impl Engine {
     }
 
     fn device(&mut self, t: &Track) -> bool {
+        #[cfg(test)]
+        if self.deaf {
+            return true;
+        }
         if let Err(e) = self.out.open(&self.eq, &self.around) {
             self.wanted = None;
             self.fade = 0.0;
@@ -691,7 +698,13 @@ impl Engine {
         self.out.energy().forget(c.turn);
         self.out.moods().forget(c.turn);
         match c.player {
-            Player::Spotify => self.end(Player::Spotify),
+            Player::Spotify => {
+                self.end(Player::Spotify);
+                // That dropped what was loaded, and the ordinary fade needs it soon.
+                if let (Some(s), Some(id)) = (&self.spotify, self.spotify_id(&c.track)) {
+                    s.preload(&id);
+                }
+            }
             p => self.kept = Some((c.track.clone(), p, c.other)),
         }
         self.news.push(News::Unmixed(c.track));
@@ -699,10 +712,17 @@ impl Engine {
     }
 
     /// Spotify plays one of the two, and is about to go.
-    fn uncue_spotify(&mut self) {
+    fn uncue_spotify(&mut self) -> bool {
         let is = |p: &Player| matches!(p, Player::Spotify);
-        if self.cue.as_ref().is_some_and(|c| is(&c.player) || self.now.as_ref().is_some_and(|n| is(&n.1))) {
-            self.uncue();
+        self.cue.as_ref().is_some_and(|c| is(&c.player) || self.now.as_ref().is_some_and(|n| is(&n.1))) && self.uncue()
+    }
+
+    /// The next song came in in the very moment in which everything was silenced. For everybody else it never did.
+    fn unheard(&mut self) {
+        for n in &mut self.news {
+            if let News::Mixed(t) = n {
+                *n = News::Unmixed(t.clone());
+            }
         }
     }
 
@@ -732,16 +752,21 @@ impl Engine {
         self.cue.as_ref().is_some_and(|c| c.turn == self.out.turn())
     }
 
+    /// The same, also when the news of it still waits.
+    fn untold(&self) -> bool {
+        self.settling() || self.news.iter().any(|n| matches!(n, News::Mixed(_)))
+    }
+
     /// The second of the playing song. None when the next one came in and nobody was told yet.
     pub fn place(&self) -> Option<f64> {
         let at = self.out.position();
-        (!self.settling()).then_some(at)
+        (!self.untold()).then_some(at)
     }
 
     /// The same as it comes out of the speakers.
     pub fn heard_place(&self) -> Option<f64> {
         let at = self.out.heard_place();
-        (!self.settling()).then_some(at)
+        (!self.untold()).then_some(at)
     }
 
     pub fn seek(&mut self, at: f64) {
@@ -863,7 +888,9 @@ impl Engine {
     /// Let go of the Spotify player. Its thread may be waiting for room in the sound buffer, so its turn ends first,
     /// and nobody here waits for it.
     pub fn drop_spotify(&mut self) {
-        self.uncue_spotify();
+        if self.uncue_spotify() && !matches!(self.now, Some((_, Player::YouTube(..)))) {
+            self.unheard();
+        }
         let Some(s) = self.spotify.take() else { return };
         if !matches!(self.now, Some((_, Player::YouTube(..)))) {
             self.now = None;
@@ -875,7 +902,6 @@ impl Engine {
     /// Look at the speakers now and then.
     pub fn watch(&mut self) {
         youtube::rest();
-        self.arrive();
         if self.cue.is_some() && self.out.misfit() {
             self.uncue();
         }
@@ -1045,6 +1071,11 @@ mod tests {
     }
 
     impl Player2 {
+        /// As the program does with every picture.
+        fn watch(&mut self) {
+            self.e.arrive();
+            self.e.watch();
+        }
         fn go(&mut self, secs: f64, until: impl Fn(&Engine) -> bool) {
             let mut out = [0.0; 882];
             for _ in 0..(secs * 100.0) as usize {
@@ -1086,15 +1117,15 @@ mod tests {
         p.go(20.0, |e| e.out.turn() != old);
         // Nobody was told yet, so the place isn't that of the song before.
         assert!(p.e.out.fading() && p.e.place().is_none() && p.e.now.as_ref().unwrap().0 == p.a);
-        p.e.watch();
+        p.watch();
         assert_eq!(p.news(), ["mixed comes-b"]);
         assert!(p.e.now.as_ref().unwrap().0 == b && p.e.last.is_some() && p.e.place().is_some_and(|t| t < 0.1) && p.e.turn == p.e.out.turn());
         p.go(9.0, |e| !e.out.fading());
-        p.e.watch();
+        p.watch();
         assert!(p.e.last.is_none() && p.news().is_empty(), "the song before is let go");
         // The next one is heard to its end as any other.
         p.go(70.0, |e| e.out.finished());
-        p.e.watch();
+        p.watch();
         assert_eq!(p.news(), ["ended"]);
         assert!((p.e.out.position() - 62.0).abs() < 0.01 && p.e.out.speed() == 1.0);
     }
@@ -1266,9 +1297,103 @@ mod tests {
         p.e.spotify_gone();
         assert!(p.e.cue.is_none() && !p.e.playing() && p.e.kept.is_some());
         p.go(20.0, |_| false);
-        p.e.watch();
+        p.watch();
         assert_eq!(p.news(), ["mixing gone-b true", "unmixed gone-b", "failed gone-a"]);
         assert!(!p.e.playing());
+    }
+
+    #[test]
+    fn a_change_in_the_moment_of_a_stop_is_never_told() {
+        let mut p = two("stop");
+        p.e.mix(p.b.clone(), 5.0);
+        p.go(20.0, |e| e.settling());
+        p.e.stop();
+        assert_eq!(p.news(), ["mixing stop-b true", "unmixed stop-b"]);
+        assert!(!p.e.playing() && p.e.last.is_none());
+        // The same when Spotify goes, which plays the new song.
+        for spotify in [true, false] {
+            let mut p = two("drop");
+            p.e.mix(p.b.clone(), 5.0);
+            p.go(20.0, |e| e.settling());
+            if spotify {
+                p.e.cue.as_mut().unwrap().player = Player::Spotify;
+            } else {
+                p.e.now.as_mut().unwrap().1 = Player::Spotify;
+            }
+            p.e.drop_spotify();
+            assert_eq!(p.news(), ["mixing drop-b true", if spotify { "unmixed drop-b" } else { "mixed drop-b" }]);
+        }
+    }
+
+    #[test]
+    fn nobody_sees_the_place_of_a_song_that_was_not_told_yet() {
+        let mut p = two("place");
+        p.e.mix(p.b.clone(), 5.0);
+        p.go(20.0, |e| e.settling());
+        p.e.watch();
+        assert!(p.e.place().is_none() && p.e.heard_place().is_none(), "only the main loop asks for it");
+        p.e.uncue();
+        assert!(p.e.place().is_none() && p.e.heard_place().is_none(), "the news still waits");
+        p.news();
+        assert!(p.e.place().is_some_and(|t| t < 0.1));
+    }
+
+    /// The song didn't come in on the beat, so its decoder has read on already and has to go back to the start.
+    #[test]
+    fn the_ordinary_fade_after_a_refusal_plays_the_song_from_its_start() {
+        let temp = |kind: &str, b: &[u8]| {
+            let p = std::env::temp_dir().join(format!("termi-play-kept-{}.{kind}", std::process::id()));
+            std::fs::write(&p, b).unwrap();
+            p
+        };
+        let wav = drums("kept", 124.0, 0.21, 20);
+        let files = [PathBuf::from(&*wav.id), temp("mp3", include_bytes!("samples/jump.mp3")), temp("m4a", include_bytes!("samples/jump.m4a"))];
+        let open = |i: usize| if i < 3 { Song::open_file(&files[i]).unwrap() } else { crate::stream::tests::web("kept", 7000) };
+        for (i, (kind, near)) in [("wav", 0), ("mp3", 0), ("m4a", 0), ("the web", 44)].into_iter().enumerate() {
+            let (mut want, mut s) = (Vec::new(), open(i));
+            while want.len() < 300_000 && s.next().unwrap() {
+                want.extend_from_slice(&s.out);
+            }
+            let mut e = Engine::new(channel().0, Equalizer::default(), Surround::default(), 100);
+            e.deaf = true;
+            e.checked = Instant::now() + Duration::from_secs(3600);
+            let t = |id: &str| Track { service: Service::YouTube, id: format!("{kind} {id}").into(), title: id.into(), artist: "".into(), secs: 200, cover: None };
+            e.turn = e.out.start(150.0);
+            e.now = Some((t("a"), Player::YouTube(channel().0, Arc::default())));
+            let place = |at: f64| crate::mood::Place { bpm: 120.0, beat_at: at, sure: 1.0 };
+            let turn = e.out.cue(mix::plan(150.0, place(170.0), 200, place(0.1), 200, 5.0).unwrap()).unwrap();
+            let player = e.decoder(Box::new(open(i)), Arc::default(), turn, 0.0);
+            e.cue = Some(Cue { track: t("b"), player, turn, other: 0 });
+            let wait = |f: &dyn Fn() -> bool| {
+                let end = Instant::now() + Duration::from_secs(20);
+                while !f() {
+                    assert!(Instant::now() < end, "{kind}");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            // Its two seconds are here, and the decoder waits for room, or is at its end.
+            wait(&|| e.out.room(turn).is_some_and(|r| r < 20_000));
+            assert!(!e.uncue());
+            e.start(t("b"), 0.0);
+            assert!(e.kept.is_none() && e.playing() && e.job.is_none(), "{kind}: the same decoder goes on");
+            assert!(matches!(&e.news[..], [News::Unmixed(x), News::Started(y)] if *x == t("b") && *y == t("b")));
+            let (mut d, mut tone) = (crate::dsp::Dsp::new(RATE), crate::hearing::Tone::new(&e.out.desk()));
+            let mut all = Vec::new();
+            for _ in 0..150 {
+                wait(&|| e.out.room(e.turn).is_some_and(|r| r < 100_000) || e.out.left().is_some());
+                let mut out = [0.0; 882];
+                e.out.pull(&mut d, &mut tone, &mut out);
+                all.extend(out);
+            }
+            let got = &all[d.delay() * 2..];
+            let off = |by: usize, back: bool| {
+                let (a, b) = if back { (&want[by * 2..], got) } else { (&want[..], &got[by * 2..]) };
+                a.iter().zip(b).skip(2000).take(80_000).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            };
+            let (best, _) = (0..1500).flat_map(|n| [(n, true), (n, false)]).map(|(n, back)| (n, off(n, back))).fold((9999, f32::MAX), |a, b| if b.1 < a.1 { b } else { a });
+            assert!(best <= near && got.iter().any(|v| v.abs() > 0.01), "{kind}: {best} frames beside its start");
+        }
+        files.iter().for_each(|f| _ = std::fs::remove_file(f));
     }
 
     #[test]

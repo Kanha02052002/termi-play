@@ -1,7 +1,8 @@
 //! How loud a song is at each place, for the progress line. Of every song only 120 small numbers are kept, never its sound.
 use crate::audio::RATE;
 use crate::model::Track;
-use crate::mood::{Item, Reading, State, Todo};
+use crate::mood::mark::Marks;
+use crate::mood::{Item, Next, Reading, State, Todo};
 use crate::stream::Song;
 use crate::{store, win};
 use serde::{Deserialize, Serialize};
@@ -172,6 +173,8 @@ struct Job {
     to: Arc<Ahead>,
     /// Tempo and mood are found out in the same go.
     mood: Option<Reading>,
+    /// The song, whatever file it is in.
+    song: u64,
 }
 
 /// What the one reader is asked for.
@@ -179,7 +182,7 @@ enum Order {
     /// The song that plays. It comes before everything else.
     Play(Job),
     /// The song that plays next, for its tempo alone.
-    Soon(Item),
+    Soon(Next),
     /// What there is to do beside that. Takes the place of the list before.
     Idle(Todo),
 }
@@ -196,6 +199,8 @@ struct Inner {
     ahead: Option<Arc<Ahead>>,
     /// The way to the one thread that reads ahead.
     reader: Option<Sender<Order>>,
+    /// Files that are better left alone.
+    marks: Marks,
 }
 
 impl Inner {
@@ -224,7 +229,7 @@ impl Inner {
     fn order(&mut self, o: Order) -> bool {
         if self.reader.is_none() {
             let (tx, rx) = channel();
-            if std::thread::Builder::new().name("energy".into()).spawn(move || reader(rx)).is_ok() {
+            if std::thread::Builder::new().name("energy".into()).spawn({ let marks = self.marks.clone(); move || reader(rx, marks) }).is_ok() {
                 self.reader = Some(tx);
             }
         }
@@ -260,6 +265,11 @@ pub struct Energy(Arc<Mutex<Inner>>);
 impl Energy {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Files that ended the program before are left out from now on. To be told before anything is read.
+    pub fn heed(&self, m: &Marks) {
+        self.lock().marks = m.clone();
     }
 
     pub fn load(&self) {
@@ -345,13 +355,13 @@ impl Energy {
             return;
         }
         let to = Arc::new(Ahead { key: k, stop: AtomicBool::new(false), done: AtomicBool::new(false), steps: std::array::from_fn(|_| AtomicU8::new(0)) });
-        if i.order(Order::Play(Job { file, first, from, tap, to: to.clone(), mood })) {
+        if i.order(Order::Play(Job { file, first, from, tap, to: to.clone(), mood, song: key(t, 0) })) {
             i.ahead = Some(to);
         }
     }
 
     /// Listen to the song that plays next, for its tempo.
-    pub fn soon(&self, s: Item) {
+    pub fn soon(&self, s: Next) {
         self.lock().order(Order::Soon(s));
     }
 
@@ -406,9 +416,9 @@ pub(crate) fn turn(path: &Path) -> Option<File> {
 }
 
 /// The one thread that reads files: the song that plays, then the one that comes next, then those that wait.
-fn reader(orders: Receiver<Order>) {
+fn reader(orders: Receiver<Order>, marks: Marks) {
     win::behind();
-    let mut r = Reader { orders, soon: None, todo: None, turn: None, seen: HashMap::new() };
+    let mut r = Reader { orders, soon: None, todo: None, turn: None, seen: HashMap::new(), marks };
     let mut next: Option<Order> = None;
     // How long it is quiet before something is read that isn't playing.
     let mut rest = PAUSE;
@@ -439,12 +449,13 @@ const PAUSE: Duration = Duration::from_millis(500);
 
 struct Reader {
     orders: Receiver<Order>,
-    soon: Option<Item>,
+    soon: Option<Next>,
     todo: Option<Todo>,
     /// Held as long as this window reads ahead.
     turn: Option<File>,
     /// What was read since the start, or couldn't be, each with its stamp: a list doesn't know yet what came of it.
     seen: HashMap<u64, u64>,
+    marks: Marks,
 }
 
 impl Reader {
@@ -477,7 +488,7 @@ impl Reader {
         // A file that can't be read shows that when it plays. Over a network reading would fetch the whole song once more.
         if !job.to.stop.load(Relaxed) && !win::far(&job.file) {
             let key = job.mood.as_ref().map(Reading::key);
-            if let (Ok((stamp, true)), Some(k)) = (read(&mut job), key) {
+            if let (Ok((stamp, true)), Some(k)) = (read(&mut job, &self.marks), key) {
                 self.seen.insert(k, stamp);
             }
         }
@@ -488,7 +499,7 @@ impl Reader {
     /// Read one song that isn't playing. Returns the order that came in between, and how long to rest.
     fn idle(&mut self) -> (Option<Order>, Duration) {
         if let Some(s) = self.soon.take() {
-            let o = if win::far(&s.file) { None } else { self.listen(&s).1 };
+            let o = if s.now() { self.listen(&s.item).1 } else { None };
             // Only a song that plays takes its place.
             if self.soon.is_none() && o.as_ref().is_some_and(|o| matches!(o, Order::Idle(_))) {
                 self.soon = Some(s);
@@ -554,7 +565,9 @@ impl Reader {
             return (Did::Read, None);
         }
         let Some(mut mood) = s.start(stamp) else { return (Did::Knew, None) };
+        let Some(hold) = self.marks.begin(s.key(), stamp) else { return (Did::Missed, None) };
         let Ok(mut song) = Song::open_file(&s.file) else {
+            hold.fine();
             self.seen.insert(s.key(), stamp);
             return (Did::Missed, None);
         };
@@ -573,6 +586,7 @@ impl Reader {
                 break false;
             }
         };
+        hold.fine();
         self.seen.insert(s.key(), stamp);
         mood.end(ended);
         (Did::Read, None)
@@ -588,7 +602,17 @@ enum Did {
 }
 
 /// Read the song that plays. Tells its stamp, and whether it came to its end.
-fn read(job: &mut Job) -> Result<(u64, bool), String> {
+fn read(job: &mut Job, marks: &Marks) -> Result<(u64, bool), String> {
+    let hold = marks.begin(job.song, Song::stamp_of(std::fs::metadata(&job.file))).ok_or("This song's audio can't be read.")?;
+    let r = read_on(job);
+    // Broken off it says nothing about the rest of the file.
+    if !matches!(r, Ok((_, false))) {
+        hold.fine();
+    }
+    r
+}
+
+fn read_on(job: &mut Job) -> Result<(u64, bool), String> {
     let mut song = Song::open_file(&job.file)?;
     if job.first > 0 {
         song.seek(job.from)?;

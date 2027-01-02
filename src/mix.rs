@@ -23,6 +23,11 @@ const SAME: f64 = 0.004;
 /// Hits may be this far from where they were planned. High notes, such as a hi-hat, often come a little before the kick.
 const NEAR: f64 = 0.03;
 const HIGH: f64 = 0.045;
+/// Both are on the beat for no longer than this: a tempo that is a little wrong draws them apart.
+const BEATS: f64 = 16.0;
+const LONGEST: f64 = 7.99;
+/// The distances between the hits may differ by this share from the planned ones.
+const STEADY: f64 = 0.0035;
 
 /// How one song goes over into the next. Frames are counted from the first one of the next song.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,6 +63,9 @@ pub fn plan(now: f64, a: Place, long: u32, b: Place, next: u32, fade: f64) -> Op
     // Whole bars, or a few beats when the change is short.
     let n = (fade / pa).round();
     let n = if n >= 6.0 { (n / 4.0).round() * 4.0 } else { n.max(2.0) };
+    // What is left of the length that was chosen isn't made up for.
+    let most = BEATS.min((LONGEST - b.beat_at % pb / speed) / pa);
+    let n = if n <= most { n } else if most >= 4.0 { (most / 4.0).floor() * 4.0 } else { most.floor() };
     if (speed - 1.0).abs() * (n + 1.0) * pa < SAME {
         speed = 1.0;
     }
@@ -273,15 +281,48 @@ impl Hits {
                 return None;
             }
         }
-        Some(low * STEP)
+        // Hits that lie well now drift away later when the tempo isn't quite right.
+        (stretch(&lines, period)?.abs() <= STEADY).then_some(low * STEP)
+    }
+
+    /// By what share the hits are further apart than planned.
+    pub fn stretch(&self, period: f64) -> Option<f64> {
+        stretch(&std::array::from_fn(|i| self.line(i)), period)
     }
 }
 
-// ---- listening ahead ----
+/// Lays the lines over themselves, two beats later or one, and looks where they match best.
+fn stretch(lines: &[Line; 3], period: f64) -> Option<f64> {
+    // The first steps are only the filters getting used to the sound.
+    const SKIP: usize = 14;
+    let n = lines[0].0.len().checked_sub(SKIP)?;
+    let beats = if n as f64 * STEP >= 3.0 * period { 2.0 } else { 1.0 };
+    let whole = beats * period / STEP;
+    let (mid, wide) = (whole.round() as usize, (whole * 0.02) as usize + 2);
+    if mid + wide + 50 > n {
+        return None;
+    }
+    let mut sums = vec![0.0f64; 2 * wide + 1];
+    for l in lines {
+        let l: Vec<f64> = l.0[SKIP..].windows(3).map(|w| (w[0] + 2.0 * w[1] + w[2]) as f64 / 4.0).collect();
+        let all = l.iter().map(|v| v * v).sum::<f64>() + 1e-12;
+        for (k, s) in sums.iter_mut().enumerate() {
+            *s += l.iter().zip(&l[mid - wide + k..]).map(|(a, b)| a * b).sum::<f64>() / all;
+        }
+    }
+    let k = (0..sums.len()).max_by(|a, b| sums[*a].total_cmp(&sums[*b]))?;
+    if k == 0 || k == 2 * wide {
+        return None;
+    }
+    // The top lies between two steps.
+    let (a, b, c) = (sums[k - 1], sums[k], sums[k + 1]);
+    let top = if a - 2.0 * b + c < 0.0 { (a - c) / (2.0 * (a - 2.0 * b + c)) } else { 0.0 };
+    Some(((mid - wide + k) as f64 + top) / whole - 1.0)
+}
 
-/// Whether the next song's file may be read before it plays: on the mains, from a drive that is built in, and when the file is really here.
-pub fn may_listen(file: &std::path::Path) -> bool {
-    crate::win::mains() && crate::win::fixed(file)
+/// Whether two songs, whose hits are further apart by these shares, stay together for so many seconds.
+pub fn together(a: f64, b: f64, secs: f64) -> bool {
+    (a - b).abs() * secs <= NEAR
 }
 
 #[cfg(test)]

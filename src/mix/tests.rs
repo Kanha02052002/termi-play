@@ -105,11 +105,24 @@ fn beats_meet_within_six_percent() {
                 assert!(near(pa.min(pb / speed)) < 1e-3 && (k % 2 == 1 && pb < pa * 0.7 || near(pa) < 1e-3), "{a} {b}: beat {k} at {t}");
             }
             assert!(start + len <= 179.5 && start <= 180.0 - fade && start > 150.0, "{p:?}");
-            assert!((len - fade).abs() <= (fade / 2.0).max(pa * 2.0) + pa, "{fade} s became {len}");
+            assert!((len - fade.min(8.0)).abs() <= (fade / 2.0).max(pa * 2.0) + pa, "{fade} s became {len}");
+            assert!(len <= 8.0 && (len - first / speed) / pa < 16.001, "{a} {b}, {fade} s: {len}");
             assert!(p.hand < p.len && p.wide <= p.hand && p.back as f64 / R <= 32.0 * pa + 1e-3);
             // The fade ends on a beat too.
             let end = (start + len - 0.137) / pa;
             assert!((end - end.round()).abs() * pa < 1e-3);
+        }
+    }
+}
+
+#[test]
+fn both_are_on_the_beat_for_no_longer_than_a_slightly_wrong_tempo_allows() {
+    for bpm in [60.0, 72.0, 88.0, 100.0, 120.0, 140.0, 160.0, 180.0] {
+        for (fade, first) in (1..=12).flat_map(|f| [(f as f64, 0.0), (f as f64, 0.3), (f as f64, 55.0 / bpm)]) {
+            let p = plan(150.0, late(bpm, 0.137, 180.0, 0.9), 180, place(bpm, first, 0.9), 200, fade).unwrap_or_else(|| panic!("{bpm} {fade}"));
+            let beats = (p.len as f64 / R - first) * bpm / 60.0;
+            assert!(p.len as f64 / R <= 8.0 && (1.99..16.01).contains(&beats) && (beats - beats.round()).abs() < 0.01, "{bpm} {fade} {first}: {beats} beats, {p:?}");
+            assert!(p.start as f64 / R <= 180.0 - fade, "the ordinary fade could still come");
         }
     }
 }
@@ -196,6 +209,23 @@ fn a_certain_mistake_is_noticed_in_the_sound() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The hits are where they should be in the middle of what is looked at, but the tempo isn't quite right.
+#[test]
+fn a_tempo_that_is_a_little_wrong_is_noticed_in_the_distances() {
+    for bpm in [84.0, 95.0, 104.0, 120.0, 128.0, 140.0, 158.0] {
+        let b = drums(bpm, 0.137, 20.0);
+        for (wrong, fine) in [(0.0, true), (0.002, true), (-0.002, true), (0.005, false), (-0.005, false), (0.01, false)] {
+            let n = (0..40).filter(|k| {
+                let from = *k as f64 * 0.43;
+                let p = 60.0 / bpm;
+                let mid = 0.137 + ((from + 0.9 - 0.137) / p).round() * p;
+                asked(&b, from, bpm * (1.0 + wrong), mid).is_some()
+            }).count();
+            assert_eq!(n, if fine { 40 } else { 0 }, "{bpm}, {:.1} % wrong", wrong * 100.0);
+        }
+    }
 }
 
 #[test]
@@ -339,6 +369,40 @@ fn the_hits_of_both_songs_meet_all_the_way() {
         }
     }
     assert!(worst.0 <= 15.0, "{worst:?}");
+}
+
+/// The tempo that is known is a little wrong, and nobody can hear it at the end either.
+#[test]
+fn a_tempo_that_is_a_little_wrong_keeps_the_hits_together_to_the_end() {
+    let mut worst = 0f64;
+    for (a, b) in [(120.0, 124.0), (128.0, 122.0), (100.0, 100.0), (95.0, 99.0), (140.0, 140.0)] {
+        for (x, y) in [(0.002, 0.0), (-0.002, 0.0), (0.0, 0.002), (0.0, -0.002), (0.002, 0.002), (0.005, 0.0), (0.0, -0.005)] {
+            let (one, two) = (drums(a, 0.137, LONG), drums(b, 0.2, 60.0));
+            let (wa, wb) = (a * (1.0 + x), b * (1.0 + y));
+            // Right near the change, as it is when the last 30 seconds were measured.
+            let real = 0.137 + ((58.0 - 0.137) * a / 60.0).round() * 60.0 / a;
+            let first = real - ((real - 41.0) * wa / 60.0).floor() * 60.0 / wa;
+            let mut s = Sim::new();
+            s.plays(&one.side(0), FROM);
+            let p = plan(FROM, place(wa, first, 0.9), LONG as u32, place(wb, 0.2, 0.9), 60, 12.0).unwrap();
+            let turn = s.o.cue(p).unwrap();
+            s.deck(turn, two.side(1));
+            s.go(p.start as f64 / R - FROM - 0.02);
+            if f64::max(x.abs(), y.abs()) > 0.004 {
+                assert_eq!(s.o.fits(), Some(false), "{a} {b} {x} {y}");
+                continue;
+            }
+            assert_eq!(s.o.fits(), Some(true), "{a} {b} {x} {y}");
+            s.go(p.len as f64 / R + 1.0);
+            let (start, end) = (p.start as f64 / R, (p.start + p.len as u64) as f64 / R);
+            let off: Vec<f64> = (0..200).map(|k| 0.137 + k as f64 * 60.0 / a).filter(|t| (start + 0.06..end - 0.2).contains(t)).filter_map(|t| Some((hit(s.heard(), 1, t - FROM)? - hit(s.heard(), 0, t - FROM)?) * 1000.0)).collect();
+            let most = off.iter().fold(0f64, |m, v| m.max(v.abs()));
+            println!("{a} ({:+.1} %) -> {b} ({:+.1} %), {:.1} s: {:.1} ms apart at the end, {most:.1} at most", x * 100.0, y * 100.0, end - start, off.last().unwrap());
+            worst = worst.max(most);
+        }
+    }
+    println!("worst {worst:.1} ms");
+    assert!(worst <= 30.0, "{worst}");
 }
 
 #[test]

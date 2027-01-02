@@ -129,12 +129,12 @@ For lyrics, TermiPlay sends the song's title, artist and length to lrclib.net. F
 
 Press `W` and type what you feel like: "calm, no singing, 2 hours" or "over 120 bpm for an hour, not sad". TermiPlay makes a queue from your own songs: saved songs, playlists made here, music on this PC, and what you played before.
 
-It understands mood, tempo, singing, length, artists and "not". It doesn't know kinds of music such as rock or jazz. It tells you which words it didn't understand. Whether somebody sings is often a guess, and sometimes wrong.
+It understands mood, tempo, singing, length, artists and "not". It doesn't know kinds of music such as rock or jazz. It tells you which words it didn't understand, and asks you to say it differently when a wish can mean two things. Whether somebody sings is often a guess, and sometimes wrong.
 
 <details>
 <summary>How it gets to know your songs</summary>
 
-It learns from every song you play. Once you have opened this page, it also listens to the music on this PC in the background, without a sound. It does that only while the PC is plugged in, and only for files on built-in drives. The page shows how far it is. **Listen ahead** in Settings turns it off. Nothing of it leaves your PC.
+It learns from every song you play. Once you have opened this page, it also listens to the music on this PC in the background, without a sound. It does that only while the PC is plugged in, and only for files on built-in drives. The page shows how far it is. **Listen ahead** in Settings turns it off. A damaged file that made TermiPlay close is left out from then on, and you are told its name once. Nothing of it leaves your PC.
 
 </details>
 

@@ -14,6 +14,9 @@ pub struct Mixing {
     no: Option<Arc<str>>,
     /// The playing song came in like that, so its tempo may still be on the way back to its own.
     came: bool,
+    /// How often it was worked out whether anything speaks against it.
+    #[cfg(test)]
+    looked: std::cell::Cell<u32>,
 }
 
 impl App {
@@ -40,7 +43,9 @@ impl App {
         let changed = self.pace() != 1.0 || self.practice.pitch != 0 || self.practice.part.is_some();
         let away = self.in_room() || self.follows() || self.testing() || self.resting() || self.focus_holds() || self.focus_fades();
         let ends = self.queue.repeat == Repeat::Song || self.sleep == Some(Sleep::AfterSong);
-        if !self.set.beat || fade == 0 || changed || away || ends || !self.loaded || self.ended || self.over || self.borrowed || self.pending.is_some() {
+        #[cfg(test)]
+        self.mixing.looked.set(self.mixing.looked.get() + 1);
+        if !self.set.mixes() || changed || away || ends || !self.loaded || self.ended || self.over || self.borrowed || self.pending.is_some() {
             return None;
         }
         // Where talking is left out, the song ends at another place.
@@ -51,7 +56,7 @@ impl App {
         let next = self.next_up()?.track;
         // Spotify has only one player.
         let own = |t: &Track| t.service == Service::Spotify;
-        (next.secs >= crate::mix::SHORTEST && next != *now && !(own(now) && own(&next)) && !self.on_one_album(now, &next)).then_some(next)
+        (next.secs >= crate::mix::SHORTEST && next != *now && !(own(now) && own(&next))).then_some(next)
     }
 
     /// The next song of the same album can go on without a gap, and a fade with a beat of its own would spoil that.
@@ -80,11 +85,16 @@ impl App {
         if was {
             return;
         }
-        let (Some(next), Some(now)) = (self.may_mix(), self.now()) else { return };
+        // The time first: this is asked with every picture, and the rest takes longer.
+        let (Some(now), fade) = (self.now(), self.set.fade as f64) else { return };
         let left = now.secs as f64 - self.at;
-        let ready = matches!(&self.prep, Some((t, Ready::Yes)) if *t == next);
-        if self.sounding() && ready && left < self.set.fade as f64 + EARLY && left > self.set.fade as f64 && self.mixing.no.as_ref() != Some(&now.id) && self.t - self.mixing.asked >= AGAIN {
-            self.mixing.asked = self.t;
+        if !self.set.mixes() || !(fade..fade + EARLY).contains(&left) || !self.sounding() || self.t - self.mixing.asked < AGAIN || self.mixing.no.as_ref() == Some(&now.id) {
+            return;
+        }
+        let ready = |t: &Track| matches!(&self.prep, Some((p, Ready::Yes)) if p == t);
+        let next = self.may_mix().filter(|n| ready(n) && !self.on_one_album(now, n));
+        self.mixing.asked = self.t;
+        if let Some(next) = next {
             self.cmds.push(Cmd::Mix(next, self.set.fade as f32));
         }
     }
@@ -115,6 +125,8 @@ impl App {
     /// The next song has come in. From here on everything is as when an ordinary fade begins.
     pub(super) fn mixed(&mut self, t: Track) {
         self.mix_anew();
+        // A jump that still waits was meant for the song before.
+        self.cmds.retain(|c| !matches!(c, Cmd::Seek(_) | Cmd::Mark(_) | Cmd::Part(..)));
         let other = self.pending.take_if(|p| p.track != t);
         let mut astray = false;
         if self.pending.is_none() {
@@ -189,6 +201,47 @@ mod tests {
         let mut a = near_end();
         a.prep = Some((song("b", 200), Ready::Working));
         assert!(!asks(&pass(&mut a, 30.0)), "not ready");
+    }
+
+    #[test]
+    fn for_most_of_a_song_nothing_is_worked_out() {
+        let mut a = near_end();
+        a.at = 10.0;
+        for _ in 0..100 {
+            pass(&mut a, 30.0);
+        }
+        assert_eq!(a.mixing.looked.get(), 0);
+        a.at = 185.0;
+        for _ in 0..100 {
+            pass(&mut a, 30.0);
+        }
+        assert!((1..6).contains(&a.mixing.looked.get()), "{}", a.mixing.looked.get());
+    }
+
+    #[test]
+    fn a_jump_for_the_song_before_is_dropped() {
+        let mut a = near_end();
+        a.hear(Event::Mixing(song("b", 200), Some(193.0)));
+        // What is skipped at the end of the song, in the very pass in which the next one comes in.
+        a.talk = vec![Part { from: 184.0, to: 190.0 }];
+        a.advance(30.0, &[0.0; BANDS]);
+        assert!(a.cmds.iter().any(|c| matches!(c, Cmd::Seek(_))));
+        a.hear(Event::Mixed(song("b", 200)));
+        assert!(!a.cmds.iter().any(|c| matches!(c, Cmd::Seek(_))) && a.at == 0.0);
+    }
+
+    #[test]
+    fn the_reader_hears_when_songs_may_be_mixed() {
+        let mut a = near_end();
+        let learns = |a: &mut App, r: SetRow, d: i32| {
+            a.cmds.clear();
+            a.set_change(r, d);
+            a.cmds.contains(&Cmd::Learn)
+        };
+        assert!(learns(&mut a, SetRow::Beat, 1) && !a.set.mixes() && !learns(&mut a, SetRow::Fade, 1));
+        assert!(learns(&mut a, SetRow::Beat, 1) && a.set.mixes() && !learns(&mut a, SetRow::Fade, 1));
+        a.set.fade = 1;
+        assert!(learns(&mut a, SetRow::Fade, -1) && !a.set.mixes() && learns(&mut a, SetRow::Fade, 1));
     }
 
     #[test]
