@@ -308,7 +308,7 @@ impl Page {
 }
 
 /// Every page with its name, and a short one for narrow windows.
-pub const PAGES: [(Page, &str, &str); 9] = [(Page::Home, "Home", "Home"), (Page::Playlists, "Playlists", "Lists"), (Page::Explore, "Explore", "New"), (Page::YouTube, "YouTube", "YT"), (Page::Spotify, "Spotify", "SP"), (Page::Podcasts, "Podcasts", "Pods"), (Page::Pc, "This PC", "PC"), (Page::Played, "Played", "Past"), (Page::Settings, "Settings", "Settings")];
+pub const PAGES: [(Page, &str, &str); 9] = [(Page::Home, "Home", "Home"), (Page::Playlists, "Playlists", "Lists"), (Page::Explore, "Explore", "New"), (Page::YouTube, "YouTube", "YT"), (Page::Spotify, "Spotify", "SP"), (Page::Podcasts, "Podcasts", "Pods"), (Page::Pc, "This PC", "PC"), (Page::Played, "Played", "Past"), (Page::Settings, "Settings", "Set")];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum SetRow {
@@ -2032,7 +2032,9 @@ impl App {
         }
         // Somebody chose another song while one is heard: that one fades out.
         if !auto {
-            self.fade_over();
+            if track.service != Service::Podcast {
+                self.fade_over();
+            }
             self.start_all = None;
         }
         self.whole = None;

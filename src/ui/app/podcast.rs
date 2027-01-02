@@ -565,7 +565,9 @@ impl App {
     /// A key that only songs have was pressed on an episode. Says so.
     pub(super) fn pod_stays(&mut self, c: char) -> bool {
         let chosen = self.song().map(|s| s.0);
-        let t = if matches!(c, 'd' | 'B') { chosen.or_else(|| self.now().cloned()) } else { chosen };
+        // There the key is for what the cursor is on, whatever plays.
+        let other = self.mode == Mode::Best || (self.focus == 1 && matches!(self.rows(1).get(self.sel[1]), Some(Row::Save(_))));
+        let t = if matches!(c, 'd' | 'B') && !other { chosen.or_else(|| self.now().cloned()) } else { chosen };
         if !t.as_ref().is_some_and(is) {
             return false;
         }

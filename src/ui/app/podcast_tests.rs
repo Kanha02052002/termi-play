@@ -455,3 +455,42 @@ fn an_address_that_is_too_long_says_so() {
     a.paste(&"word ".repeat(200));
     assert!(!a.text.is_empty());
 }
+
+#[test]
+fn a_song_does_not_fade_into_an_episode() {
+    let mut a = app();
+    open(&mut a, 1);
+    play_song(&mut a);
+    started(&mut a);
+    a.at = 50.0;
+    choose(&mut a, |r| matches!(r, Row::Song(_, From::Episode(0))));
+    a.key(Key::Enter);
+    assert!(a.cmds.iter().any(|c| matches!(c, Cmd::Start(..))) && !a.cmds.iter().any(|c| matches!(c, Cmd::Fade(_))), "{:?}", a.cmds);
+}
+
+#[test]
+fn keys_are_for_what_the_cursor_is_on_while_an_episode_plays() {
+    let mut a = app();
+    open(&mut a, 1);
+    play(&mut a, 0);
+    a.cmds.clear();
+    assert!(a.pod_stays('d') && a.pod_stays('B'), "the episode itself");
+    a.items.push(crate::save::Item { n: 1, track: song("a"), list: String::new(), state: crate::save::State::Failed("no".into()) });
+    a.show_page(Page::Pc);
+    choose(&mut a, |r| matches!(r, Row::Save(_)));
+    assert!(!a.pod_stays('d'), "a download that failed is tried again");
+    a.mode = Mode::Best;
+    assert!(!a.pod_stays('B'), "the search for the best version too");
+}
+
+#[test]
+fn all_pages_have_room_beside_an_open_side() {
+    let mut a = app();
+    for w in 84..100 {
+        a.resize(w, 30);
+        assert!(text(&a).lines().take(6).any(|l| l.contains(" Set")), "{w}");
+        let s = draw(&a, false);
+        let n = PAGES.iter().filter(|p| s.hits.iter().any(|h| matches!(h.act, Act::Page(q) if q == p.0))).count();
+        assert_eq!(n, PAGES.len(), "{w}");
+    }
+}
