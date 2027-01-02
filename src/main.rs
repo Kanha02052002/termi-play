@@ -534,6 +534,8 @@ impl Main {
         if let Some(l) = self.app.set.youtube.clone() {
             self.app.hear(Event::Account(Service::YouTube, Account::Busy));
             self.youtube_in(Some(l));
+        } else {
+            self.aside(|_| browser::tidy());
         }
         if spotify::remembered() {
             self.app.hear(Event::Account(Service::Spotify, Account::Busy));
@@ -705,15 +707,20 @@ impl Main {
         }
     }
 
-    /// What came since the last picture. News of the player come before the keys and clicks that came with them,
-    /// so that those mean the song that plays now.
+    /// What came since the last picture. A click means the row that was seen, so it comes before everything.
+    /// News of the player come before the keys that came with them, so that those mean the song that plays now.
     fn answers(&mut self, batch: Vec<Msg>) {
+        let (clicks, batch): (Vec<Msg>, Vec<Msg>) = batch.into_iter().partition(|m| matches!(m, Msg::Input(Input::Mouse(_))));
+        for m in clicks {
+            if let Msg::Input(Input::Mouse(m)) = m {
+                self.mouse(m);
+            }
+        }
         self.news();
         let mut typed = Vec::new();
         for m in batch {
             match m {
                 Msg::Input(Input::Key(k)) if k.kind != KeyEventKind::Release => typed.extend(key_of(k)),
-                Msg::Input(Input::Mouse(m)) => self.mouse(m),
                 Msg::Input(Input::Paste(s)) => {
                     // What comes this soon after a long paste is the rest of it.
                     let rest = self.flood.is_some_and(|f| f.elapsed() < Duration::from_secs(1));
@@ -982,7 +989,9 @@ impl Main {
             Cmd::SignOut(Service::YouTube) => {
                 self.youtube_try.store(true, Relaxed);
                 *self.login.lock().unwrap() = None;
-                browser::forget();
+                if !browser::forget() {
+                    self.app.warn("The YouTube login couldn't be deleted from this PC, because another program uses the file. It isn't used any more, and is deleted at the next start.");
+                }
             }
             Cmd::SignOut(Service::Spotify) => {
                 self.spotify_try.1.store(true, Relaxed);
@@ -1911,8 +1920,13 @@ mod passes {
         assert!(browser::read().is_some());
         // The browser hands it over in the moment in which it is signed out.
         stop.store(true, Relaxed);
-        browser::forget();
+        assert!(browser::forget() && browser::forget(), "nothing to delete is fine");
         assert!(browser::keep("a", &stop).is_err() && browser::read().is_none());
+        // Something that can't be deleted stands in its place.
+        let held = store::data_dir().join("youtube.login");
+        std::fs::create_dir_all(&held).unwrap();
+        assert!(!browser::forget());
+        std::fs::remove_dir(held).unwrap();
     }
 
     /// A song got ready in the moment in which a key was pressed. The key means what plays now.

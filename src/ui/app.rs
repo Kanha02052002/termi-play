@@ -2933,11 +2933,13 @@ impl App {
                 self.set.youtube = None;
                 self.shelve(Service::YouTube, Vec::new());
                 self.tube_forget();
-                // The accounts lie over the page that was open, and it waits for its songs again.
+                self.cmds.extend([Cmd::SignOut(Service::YouTube), Cmd::Save]);
+                // An answer that is still on its way belongs to the account and never comes.
+                self.homing[1] = false;
+                // The accounts lie over the page that was open, and it waits for its songs again. It is asked for after signing out, or this answer wouldn't come either.
                 if self.page == Page::YouTube && !self.set.tube.all {
                     self.ask_front(Service::YouTube);
                 }
-                self.cmds.extend([Cmd::SignOut(Service::YouTube), Cmd::Save]);
                 self.say("YouTube account disconnected. Search and playing still work.");
             }
             Job::Density => {
