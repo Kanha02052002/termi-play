@@ -17,6 +17,7 @@ mod mix;
 mod even;
 pub mod follow;
 pub mod offline;
+mod scrobble;
 use crate::explore;
 use crate::history::{self, History};
 use crate::link;
@@ -204,6 +205,8 @@ pub enum Cmd {
     /// Followed artists: their file, and questions about them.
     Follow(crate::follow::Order),
     Offline(crate::keep::Order),
+    /// Sending what was played.
+    Scrobble(crate::scrobble::Order),
 }
 
 #[derive(Clone, Debug)]
@@ -268,6 +271,7 @@ pub enum Event {
     Mixed(Track),
     Follow(crate::follow::News),
     Offline(Box<crate::keep::News>),
+    Scrobble(crate::scrobble::News),
 }
 
 /// The pages of the middle pane.
@@ -387,6 +391,8 @@ pub enum Mode {
     /// Keep a list offline.
     Offline,
     OfflineTitles,
+    /// Sending what was played.
+    Scrobble,
 }
 
 /// What the line at the top asks for when it isn't a search.
@@ -407,6 +413,9 @@ pub enum Ask {
     RoomName,
     Describe,
     Artist,
+    ScrobbleToken,
+    ScrobbleKey,
+    ScrobbleSecret,
 }
 
 impl Ask {
@@ -428,6 +437,9 @@ impl Ask {
             Ask::RoomName => "The name the others see, then enter",
             Ask::Describe => "For example: calm, no singing, 2 hours",
             Ask::Artist => "Name of an artist, then enter",
+            Ask::ScrobbleToken => "Paste the token, then enter",
+            Ask::ScrobbleKey => "Paste the API key, then enter",
+            Ask::ScrobbleSecret => "Paste the shared secret, then enter",
         }
     }
 }
@@ -541,6 +553,7 @@ pub enum Job {
     Described(Wanted),
     Follow(follow::FollowJob),
     Offline(offline::OfflineJob),
+    Scrobble(scrobble::ScrobbleJob),
 }
 
 /// What to do with a description.
@@ -892,6 +905,7 @@ pub struct App {
     mixing: mix::Mixing,
     pub artists: follow::Artists,
     offline: offline::Offline,
+    pub scrobble: scrobble::Scrobble,
 }
 
 fn count(n: usize, one: &str) -> String {
@@ -1060,6 +1074,7 @@ impl App {
             mixing: Default::default(),
             artists: Default::default(),
             offline: Default::default(),
+            scrobble: Default::default(),
             set,
             library,
             apple: Default::default(),
@@ -1083,6 +1098,7 @@ impl App {
         self.queue.restore(s.added, context, s.now);
         self.room_restore(s.left);
         self.focus_restore(s.work);
+        self.scrobble_restore(s.listen, s.left_heard);
         if let Some(t) = self.now().cloned() {
             // A song that was all but over starts again.
             self.at = if t.secs > 0 && s.at > t.secs as f64 - 5.0 { 0.0 } else { s.at.max(0.0) };
@@ -1285,6 +1301,7 @@ impl App {
                 Mode::Which => self.which_rows(),
                 Mode::Offline => self.offline_rows(),
                 Mode::OfflineTitles => self.offline_titles(),
+                Mode::Scrobble => self.scrobble_rows(),
             }),
         }
     }
@@ -1796,6 +1813,7 @@ impl App {
             Row::Blank,
         ]);
         o.append(&mut self.apple_account());
+        o.append(&mut self.scrobble_account());
         o.extend([Row::Blank, Row::Note(format!("Memory in use: {} MB", self.memory))]);
         o
     }
@@ -2872,6 +2890,7 @@ impl App {
             }
             Ask::Describe => self.described_as(text),
             Ask::Artist => self.follow_named(text),
+            Ask::ScrobbleToken | Ask::ScrobbleKey | Ask::ScrobbleSecret => self.scrobble_answer(a, text),
         }
     }
 
@@ -3715,6 +3734,7 @@ impl App {
         match e {
             Event::Started(t) => {
                 let Some(p) = self.pending.take_if(|p| p.track == t) else { return };
+                self.scrobble_back(p.pick.as_ref().and_then(Pick::uid));
                 self.room_song_is_back(p.pick.as_ref());
                 let replaces = p.pick.as_ref().is_some_and(|k| self.queue.replaces(k));
                 let skipped = self.held(0, |a| p.pick.map_or(0, |k| a.queue.commit(k)));
@@ -3731,6 +3751,7 @@ impl App {
                 self.over = false;
                 self.paused = p.hold;
                 self.at = p.at;
+                self.scrobble_start(&t, p.at);
                 self.practice.part = None;
                 self.part_again(&t);
                 self.misses = 0;
@@ -3794,6 +3815,7 @@ impl App {
             }
             Event::Mixing(t, at) => self.mix_news(t, at),
             Event::Mixed(t) => self.mixed(t),
+            Event::Scrobble(n) => self.scrobble_news(n),
             Event::Prepared(t) => {
                 if self.prep.as_ref().is_some_and(|p| p.0 == t) {
                     self.prep = Some((t, Ready::Yes));
@@ -3820,6 +3842,7 @@ impl App {
                 if self.queue.repeat == Repeat::Song {
                     self.at = 0.0;
                     self.talk = self.all_talk.clone();
+                    self.scrobble_again();
                     self.cmds.push(Cmd::Seek(0.0));
                 } else {
                     // True until the next song plays, however long that takes.

@@ -1,6 +1,6 @@
 //! Turns the app's state into a screen of cells. Widths are fixed by the window, never by a label, so nothing shifts.
 use crate::spatial::{KINDS, Kind, Motion, SPOTS, places};
-use super::app::{Ask, MAP, PAGES, SurRow, Act, App, EqRow, From, Key, Mode, Page, Ready, Row, SetRow, Target, Typing};
+use super::app::{MAP, PAGES, SurRow, Act, App, EqRow, From, Key, Mode, Page, Ready, Row, SetRow, Target, Typing};
 use crate::explore::Item;
 use crate::lyrics::Lyrics;
 use crate::save::State;
@@ -156,9 +156,9 @@ impl Draw<'_> {
             room = at.saturating_sub(from + 1);
         }
         // A secret is only shown as dots.
-        let hidden = "•".repeat(if a.typing == Typing::Line(Ask::ClientSecret) { a.path.chars().count() } else { 0 });
+        let hidden = "•".repeat(if a.hides() { a.path.chars().count() } else { 0 });
         let text = match a.typing {
-            Typing::Line(Ask::ClientSecret) => &hidden,
+            Typing::Line(_) if a.hides() => &hidden,
             Typing::Line(_) => &a.path,
             _ => &a.text,
         };
@@ -250,6 +250,7 @@ impl Draw<'_> {
             Mode::Which => "Which artist",
             Mode::Offline => "Offline",
             Mode::OfflineTitles => "Titles",
+            Mode::Scrobble => "Send what you play",
             _ => "",
         };
         // The pages side by side, where there is room for their names.
@@ -1300,7 +1301,7 @@ impl Draw<'_> {
                 (_, Mode::Focus) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("up/down", "move", None, true), esc],
                 (_, Mode::OfflineTitles) => vec![("up/down", "move", None, true), esc],
                 (_, Mode::Offline) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, matches!(r, Some(Row::Set(_)))), ("up/down", "move", None, true), esc],
-                (_, Mode::Accounts) => vec![("enter", "choose", Some(Enter), true), esc],
+                (_, Mode::Accounts | Mode::Scrobble) => vec![("enter", "choose", Some(Enter), true), esc],
                 (_, Mode::Practice) if matches!(r, Some(Row::Set(SetRow::Loop))) => {
                     let what = match a.practice.part {
                         None => "mark the start",

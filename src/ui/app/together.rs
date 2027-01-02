@@ -44,6 +44,8 @@ struct Kept {
     undo: Vec<Step>,
     /// How much of its song was heard, and whether that counted.
     heard: (f64, bool),
+    /// The same for sending it.
+    listen: Option<crate::scrobble::Listen>,
 }
 
 /// Milliseconds between two songs that start, and until a song that didn't is tried once more.
@@ -686,7 +688,7 @@ impl App {
     /// The guest's own queue waits until the room is left.
     fn put_aside(&mut self) {
         let (playing, heard) = self.focus_yields();
-        let kept = Kept { at: self.at, playing, heard, ended: self.ended, undo: self.queue_steps(), queue: std::mem::take(&mut self.queue) };
+        let kept = Kept { at: self.at, playing, heard, listen: self.scrobble.now.take(), ended: self.ended, undo: self.queue_steps(), queue: std::mem::take(&mut self.queue) };
         self.together.kept = Some(Box::new(kept));
         if self.just_tested() {
             self.together.away = true;
@@ -798,6 +800,8 @@ impl App {
                 }
                 Some(Some(t)) => {
                     (self.together.begun, self.together.tries, self.together.missed) = (Some(m.turn), 0, false);
+                    // Also the same song once more counts anew.
+                    self.scrobble.now = None;
                     self.begin(t, want, play);
                 }
             }
@@ -880,8 +884,13 @@ impl App {
     // ---- leaving ----
 
     /// The guest's own queue and its place, for the session on the disk.
-    pub(super) fn room_kept(&self) -> Option<(&Queue, f64)> {
-        self.together.kept.as_ref().map(|k| (&k.queue, k.at))
+    pub(super) fn room_kept(&self) -> Option<(&Queue, f64, Option<&crate::scrobble::Listen>)> {
+        self.together.kept.as_ref().map(|k| (&k.queue, k.at, k.listen.as_ref()))
+    }
+
+    /// What was heard of the song that waits for the end of the room.
+    pub(super) fn room_listen(&mut self) -> Option<&mut crate::scrobble::Listen> {
+        self.together.kept.as_mut()?.listen.as_mut()
     }
 
     /// Let go of lists from there in the queue that waits for the end of the room, too.
@@ -950,6 +959,7 @@ impl App {
                 // One that was all but over starts again.
                 if k.at > 0.0 && (o.secs == 0 || k.at < o.secs as f64 - 5.0) {
                     self.together.left.push((uid, o, k.at));
+                    self.scrobble.left.extend(k.listen.map(|l| (uid, l)));
                 }
             }
         } else {
@@ -957,6 +967,7 @@ impl App {
             (self.loaded, self.paused, self.ended, self.at) = (false, true, k.ended, k.at);
             (self.lyrics, self.shown) = (None, k.at);
             (self.listened, self.counted) = k.heard;
+            self.scrobble.now = k.listen;
             if let Some(o) = own {
                 self.cmds.push(Cmd::Cover(o.clone()));
                 if k.at > 0.0 {
@@ -969,6 +980,7 @@ impl App {
         }
         let here: Vec<u64> = self.queue.added.iter().map(|e| e.uid).collect();
         self.together.left.retain(|l| here.contains(&l.0));
+        self.scrobble.left.retain(|l| here.contains(&l.0));
         if goes && rest {
             self.focus_rests();
         }

@@ -166,6 +166,9 @@ pub struct Session {
     pub work: Option<Box<Session>>,
     /// Added songs that a room interrupted, by their number, and where they go on.
     pub left: Vec<(u64, Track, f64)>,
+    /// What was heard of `now` and of the songs in `left`, only while somebody is signed in to ListenBrainz or Last.fm.
+    pub listen: Option<crate::scrobble::Listen>,
+    pub left_heard: Vec<(u64, crate::scrobble::Listen)>,
 }
 
 impl Session {
@@ -179,8 +182,10 @@ impl Session {
         let list = |a: &Context, b: &Context| Arc::ptr_eq(&a.list, &b.list) && Arc::ptr_eq(&a.order, &b.order) && a.pos == b.pos;
         let lists = match (&self.context, &o.context) { (Some(a), Some(b)) => list(a, b), (a, b) => a.is_none() && b.is_none() };
         let work = match (&self.work, &o.work) { (Some(a), Some(b)) => a.same(b), (a, b) => a.is_none() && b.is_none() };
+        // How much was heard only grows while the place moves on, and that is looked at below.
+        let of = |s: &Session| s.listen.iter().map(|l| (0, l.sent)).chain(s.left_heard.iter().map(|l| (l.0, l.1.sent))).collect::<Vec<_>>();
         lists && work && self.now == o.now && self.now.as_ref().map(|t| t.secs) == o.now.as_ref().map(|t| t.secs)
-            && (self.at, self.shuffle, self.repeat, self.looped) == (o.at, o.shuffle, o.repeat, o.looped) && self.added == o.added && self.left == o.left
+            && (self.at, self.shuffle, self.repeat, self.looped) == (o.at, o.shuffle, o.repeat, o.looped) && self.added == o.added && self.left == o.left && of(self) == of(o)
     }
 }
 
@@ -273,7 +278,7 @@ fn load_from<T: DeserializeOwned + Default>(path: &Path) -> T {
 }
 
 /// Keep a file that can't be read, so nothing is lost for good.
-fn aside(path: &Path) -> bool {
+pub fn aside(path: &Path) -> bool {
     let to = (1..100).map(|n| path.with_extension(if n == 1 { "damaged".into() } else { format!("damaged{n}") })).find(|p| !p.exists());
     to.is_some_and(|to| {
         let done = std::fs::rename(path, &to).is_ok();
