@@ -1,9 +1,10 @@
 //! Sends the songs that were played to ListenBrainz and Last.fm, once the user signed in there. Until then nothing here runs.
 //! Only title, artist, album, length and the time the song began are sent. Logins and songs that wait are kept in one file that only this Windows user can read.
 //! Nothing here writes to the log, and what a service answers is never repeated in a message.
+use crate::model::{Service, Track};
 use crate::{net, store, win};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
@@ -20,11 +21,22 @@ pub const MOST: usize = 1000;
 const GROUP: usize = 50;
 /// Letters of a title, an artist or an album.
 const LONG: usize = 200;
-/// More than any answer needs.
+/// More than any answer needs; the one about 50 songs repeats all their names.
 const MAX_ANSWER: u64 = 64 * 1024;
+const MAX_SONGS: u64 = 1024 * 1024;
+/// The form of the file. One with a higher number is never changed.
+const VERSION: u64 = 1;
+const DAY: u64 = 24 * 60 * 60;
+/// Times in which private was on are kept for so long, and a song that took longer isn't sent.
+const KEEP: u64 = 8 * DAY;
+const PERIODS: usize = 100;
+/// Stretches in which one song was heard.
+const SPANS: usize = 32;
 /// How long the user may take in the browser.
 const SIGN_IN: Duration = Duration::from_secs(900);
 const BUSY: &str = "Another TermiPlay window is busy with the songs to send. Try again.";
+const NEWER: &str = "The logins for ListenBrainz and Last.fm were kept by a newer TermiPlay, so this one doesn't send songs. Update it with: termi-play update";
+const DAMAGED: &str = "The logins for ListenBrainz and Last.fm were damaged, so you are signed out there. Press i to sign in again. Signing out later also deletes the damaged file.";
 const ODD: &str = "The answer couldn't be understood. Try again later.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -65,8 +77,42 @@ pub struct Play {
     pub album: String,
     /// 0 when unknown.
     pub secs: u32,
-    /// When it began, in seconds since 1970.
-    pub began: u64,
+    /// From when to when it was heard, in seconds since 1970, the earliest first.
+    pub spans: Vec<(u64, u64)>,
+}
+
+/// How much of a song was heard. It stays with the song through a break, a room or a restart of the program.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Listen {
+    pub service: Service,
+    pub id: Arc<str>,
+    /// Seconds of the song, without what was repeated.
+    pub heard: f64,
+    /// It was handed over, and counts only once.
+    pub sent: bool,
+    pub spans: Vec<(u64, u64)>,
+}
+
+impl Listen {
+    pub fn new(t: &Track) -> Listen {
+        Listen { service: t.service, id: t.id.clone(), heard: 0.0, sent: false, spans: Vec::new() }
+    }
+
+    pub fn of(&self, t: &Track) -> bool {
+        self.service == t.service && self.id == t.id
+    }
+
+    /// It was heard in the last `secs` seconds.
+    pub fn now(&mut self, clock: u64, secs: f64) {
+        let from = clock.saturating_sub(secs as u64);
+        let full = self.spans.len() >= SPANS;
+        match self.spans.last_mut() {
+            // When there are too many, the time between two counts as heard too: then rather a song too few is sent.
+            Some(s) if clock >= s.1 && (s.1 + 2 >= from || full) => s.1 = clock,
+            _ => self.spans.push((from, clock)),
+        }
+        self.spans.truncate(SPANS);
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -74,7 +120,8 @@ pub enum Order {
     /// Tell what is kept.
     Look,
     Heard(Play),
-    Private(bool),
+    /// Private was switched on or off at this second.
+    Private(bool, u64),
     /// Sign in to ListenBrainz with this token.
     Token(Secret),
     /// Sign in to Last.fm with this key and its secret.
@@ -119,6 +166,12 @@ struct Login {
     secret: String,
     #[serde(default)]
     refused: bool,
+    /// Songs that began before the sign-in aren't sent.
+    #[serde(default)]
+    since: u64,
+    /// What a later version keeps here.
+    #[serde(flatten)]
+    more: Map<String, Value>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -134,14 +187,22 @@ struct Waiting {
     began: u64,
     /// Which services still have to get it.
     to: [bool; 2],
+    #[serde(flatten)]
+    more: Map<String, Value>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Kept {
+    version: u64,
+    /// On now, and since when; then from when to when it was on before.
     private: bool,
+    since: u64,
+    periods: Vec<(u64, u64)>,
     logins: [Option<Login>; 2],
     plays: Vec<Waiting>,
+    #[serde(flatten)]
+    more: Map<String, Value>,
 }
 
 impl Kept {
@@ -160,16 +221,46 @@ impl Kept {
         self.plays.retain(|p| p.to != [false; 2]);
     }
 
+    /// Every window tells its switch here, and every song is compared with all of them.
+    fn switch(&mut self, on: bool, at: u64) {
+        if on == self.private || self.logins.iter().all(Option::is_none) {
+            return;
+        }
+        if on {
+            self.since = at;
+        } else {
+            // A clock may have been set back in between.
+            self.periods.push((self.since.min(at), self.since.max(at)));
+            self.periods.retain(|p| p.1 + KEEP >= at);
+            while self.periods.len() > PERIODS {
+                // Rather a song too few is sent.
+                let first = self.periods.remove(0);
+                self.periods[0] = (first.0.min(self.periods[0].0), first.1.max(self.periods[0].1));
+            }
+        }
+        self.private = on;
+    }
+
+    /// Whether some of this was heard in private.
+    fn secret(&self, spans: &[(u64, u64)]) -> bool {
+        self.private || self.periods.iter().any(|p| spans.iter().any(|s| s.0 <= p.1 && p.0 <= s.1))
+    }
+
     fn add(&mut self, p: &Play) {
-        let to = self.logins.each_ref().map(|l| l.is_some());
+        let (Some(began), Some(end)) = (p.spans.first().map(|s| s.0), p.spans.last().map(|s| s.1)) else { return };
+        if self.secret(&p.spans) || began + KEEP - DAY < end {
+            return;
+        }
+        // A sign-in later than the whole song only means that the clock was set back.
+        let to = self.logins.each_ref().map(|l| l.as_ref().is_some_and(|l| l.since <= began || l.since > end));
         let (title, artist) = (clean(&p.title), clean(p.artist.strip_suffix(" - Topic").unwrap_or(&p.artist)));
         // Both services want a title and an artist.
-        if self.private || to == [false; 2] || title.is_empty() || artist.is_empty() {
+        if to == [false; 2] || title.is_empty() || artist.is_empty() {
             return;
         }
         let mut n = [0; 8];
         let _ = getrandom::fill(&mut n);
-        self.plays.push(Waiting { n: u64::from_le_bytes(n), title, artist, album: clean(&p.album), secs: p.secs, began: p.began, to });
+        self.plays.push(Waiting { n: u64::from_le_bytes(n), title, artist, album: clean(&p.album), secs: p.secs, began, to, more: Map::new() });
         let over = self.plays.len().saturating_sub(MOST);
         self.plays.drain(..over);
     }
@@ -177,7 +268,7 @@ impl Kept {
 
 /// Titles can come from anybody, also from others in a room.
 fn clean(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).take(LONG).collect::<String>().trim().into()
+    crate::local::clean(s).chars().take(LONG).collect::<String>().trim().into()
 }
 
 /// A right that only one thread among all TermiPlay windows has at a time. It stays on the thread that took it, as Windows wants.
@@ -232,7 +323,7 @@ enum Fate {
 }
 
 /// Send something, only over https and never on to another address.
-fn ask(url: &str, token: Option<&str>, body: Option<(&str, String)>) -> Result<Answer, String> {
+fn ask(url: &str, token: Option<&str>, body: Option<(&str, String)>, most: u64) -> Result<Answer, String> {
     let auth = token.map(|t| format!("Token {t}"));
     let r = match body {
         Some((kind, body)) => {
@@ -253,7 +344,7 @@ fn ask(url: &str, token: Option<&str>, body: Option<(&str, String)>) -> Result<A
     let mut r = r.map_err(|e| net::plain(&e))?;
     let wait = ["retry-after", "x-ratelimit-reset-in"].iter().find_map(|h| r.headers().get(*h)?.to_str().ok()?.trim().parse().ok());
     let mut b = Vec::new();
-    let whole = r.body_mut().as_reader().take(MAX_ANSWER + 1).read_to_end(&mut b).is_ok() && b.len() as u64 <= MAX_ANSWER;
+    let whole = r.body_mut().as_reader().take(most + 1).read_to_end(&mut b).is_ok() && b.len() as u64 <= most;
     Ok(Answer { status: r.status().as_u16(), wait, body: if whole { serde_json::from_slice(&b).unwrap_or_default() } else { Value::Null } })
 }
 
@@ -329,6 +420,8 @@ struct Place {
     last: String,
     allow: String,
     file: PathBuf,
+    /// A damaged file was put aside, and that wasn't said yet.
+    hurt: Arc<AtomicBool>,
     /// For the turns among windows.
     name: String,
     /// Between two calls, and between two looks whether the user has agreed.
@@ -345,6 +438,7 @@ impl Place {
             last: at("https://ws.audioscrobbler.com/2.0/"),
             allow: at("https://www.last.fm/api/auth/"),
             file: store::data_dir().join("scrobble.login"),
+            hurt: Arc::default(),
             name: "scrobble".into(),
             // ListenBrainz asks for no more than one call in a second.
             pause: [Duration::from_millis(1100), Duration::from_secs(5)],
@@ -355,18 +449,24 @@ impl Place {
     // ---- the file ----
 
     fn read(&self) -> Result<Kept, String> {
+        let new = || Kept { version: VERSION, ..Kept::default() };
         for _ in 0..5 {
             match std::fs::read(&self.file) {
                 Ok(b) => {
-                    let k = win::unlock(&b).and_then(|b| serde_json::from_slice(&b).ok());
-                    // One that can't be read, perhaps of a later version, is put aside and not written over.
-                    return match k {
-                        Some(k) => Ok(k),
-                        None if store::aside(&self.file) => Ok(Kept::default()),
+                    let v: Option<Value> = win::unlock(&b).and_then(|b| serde_json::from_slice(&b).ok());
+                    if v.as_ref().is_some_and(|v| v["version"].as_u64().is_some_and(|n| n > VERSION)) {
+                        return Err(NEWER.into());
+                    }
+                    return match v.and_then(|v| serde_json::from_value(v).ok()) {
+                        Some(k) => Ok(Kept { version: VERSION, ..k }),
+                        None if store::aside(&self.file) => {
+                            self.hurt.store(true, SeqCst);
+                            Ok(new())
+                        }
                         None => Err(BUSY.into()),
                     };
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Kept::default()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(new()),
                 // A virus scanner may hold it for a moment.
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
             }
@@ -389,11 +489,12 @@ impl Place {
     }
 
     fn write(&self, k: &Kept, text: &[u8]) -> Result<(), String> {
-        let empty = !k.private && k.plays.is_empty() && k.logins.iter().all(Option::is_none);
+        // Without a login there is nothing to keep, and nothing to be private about.
+        let empty = k.logins.iter().all(Option::is_none);
         let locked = if empty { Vec::new() } else { win::lock(text).ok_or("Windows couldn't protect the login, so it isn't kept.")? };
         let mut r = Ok(());
         for _ in 0..10 {
-            r = if empty { std::fs::remove_file(&self.file).map_err(|_| "The login couldn't be deleted, because another program uses the file. Try again.".into()) } else { store::replace(&self.file, &locked) };
+            r = if empty { std::fs::remove_file(&self.file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }).map_err(|_| "The login couldn't be deleted, because another program uses the file. Try again.".into()) } else { store::replace(&self.file, &locked) };
             if r.is_ok() {
                 break;
             }
@@ -403,42 +504,74 @@ impl Place {
     }
 
     /// Keep a login, unless signing in was stopped. Songs that wait for somebody else are forgotten.
-    fn keep(&self, s: Site, login: Login, stop: &AtomicBool) -> Result<State, String> {
+    fn keep(&self, s: Site, mut login: Login, stop: &AtomicBool) -> Result<State, String> {
         let (kept, state) = self.change(|k| {
             if stop.load(SeqCst) {
                 return false;
             }
-            let was = k.logins[s as usize].replace(login);
-            if was.map(|l| l.name) != k.logins[s as usize].as_ref().map(|l| l.name.clone()) {
-                k.done(s, |_| true);
+            match k.logins[s as usize].take().filter(|l| l.name == login.name) {
+                Some(was) => login.since = was.since,
+                None => k.done(s, |_| true),
             }
+            k.logins[s as usize] = Some(login);
             true
         })?;
         if kept { Ok(state) } else { Err("Stopped.".into()) }
     }
 
     fn sign_out(&self, s: Site) -> Result<State, String> {
-        Ok(self.change(|k| {
+        let state = self.change(|k| {
             k.logins[s as usize] = None;
             k.done(s, |_| true);
-        })?.1)
+        })?.1;
+        self.sweep()?;
+        Ok(state)
+    }
+
+    /// A damaged file and one that was never finished can hold a login too.
+    fn sweep(&self) -> Result<(), String> {
+        let _turn = Turn::take(&self.name, Duration::from_secs(5)).ok_or(BUSY)?;
+        self.hurt.store(false, SeqCst);
+        let (Some(dir), Some(stem)) = (self.file.parent(), self.file.file_stem().and_then(|s| s.to_str())) else { return Ok(()) };
+        let ours = ["damaged", "new"].map(|e| format!("{stem}.{e}"));
+        let mut left = true;
+        for _ in 0..10 {
+            left = false;
+            for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if f.file_name().to_str().is_some_and(|n| ours.iter().any(|o| n.starts_with(o.as_str()))) {
+                    left |= std::fs::remove_file(f.path()).is_err();
+                }
+            }
+            if !left {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        if left { Err("You are signed out, but a damaged file with a login couldn't be deleted. Close other programs, then sign in and out once more.".into()) } else { Ok(()) }
+    }
+
+    /// A damaged file is told once.
+    fn told(&self, tell: &dyn Fn(News)) {
+        if self.hurt.swap(false, SeqCst) {
+            tell(News::Trouble(DAMAGED.into()));
+        }
     }
 
     // ---- signing in ----
 
     fn token(&self, token: &str) -> Result<Login, String> {
         check(Site::ListenBrainz, token)?;
-        let a = ask(&format!("{}/1/validate-token", self.brainz), Some(token), None)?;
+        let a = ask(&format!("{}/1/validate-token", self.brainz), Some(token), None, MAX_ANSWER)?;
         if a.status == 401 || a.body["valid"] == false {
             return Err("ListenBrainz doesn't know this token. Copy it again from its page.".into());
         }
         let name = a.body["user_name"].as_str().map(clean).filter(|n| !n.is_empty() && a.status == 200 && a.body["valid"] == true).ok_or(ODD)?;
-        Ok(Login { name, token: token.into(), key: String::new(), secret: String::new(), refused: false })
+        Ok(Login { name, token: token.into(), key: String::new(), secret: String::new(), refused: false, since: seconds(), more: Map::new() })
     }
 
     fn call(&self, method: &str, key: &str, secret: &str, more: impl IntoIterator<Item = (String, String)>) -> Result<Answer, String> {
         let fields = [("method".into(), method.into()), ("api_key".into(), key.into())].into_iter().chain(more).collect();
-        ask(&self.last, None, Some(("application/x-www-form-urlencoded", signed(fields, secret))))
+        ask(&self.last, None, Some(("application/x-www-form-urlencoded", signed(fields, secret))), if method == "track.scrobble" { MAX_SONGS } else { MAX_ANSWER })
     }
 
     /// Ask for a token, let the user allow it in the browser, and trade it for a session.
@@ -467,7 +600,7 @@ impl Place {
             let Ok(a) = self.call("auth.getSession", key, secret, [("token".into(), token.clone())]) else { continue };
             let s = &a.body["session"];
             match (error(&a), s["name"].as_str().map(clean), s["key"].as_str().filter(|k| plain(k))) {
-                (None, Some(name), Some(session)) if !name.is_empty() => return Ok(Login { name, token: session.into(), key: key.into(), secret: secret.into(), refused: false }),
+                (None, Some(name), Some(session)) if !name.is_empty() => return Ok(Login { name, token: session.into(), key: key.into(), secret: secret.into(), refused: false, since: seconds(), more: Map::new() }),
                 // Not allowed yet, or Last.fm is busy.
                 (Some(8 | 11 | 14 | 16 | 29), ..) => {}
                 (None, ..) if a.status >= 500 || a.status == 429 => {}
@@ -492,7 +625,7 @@ impl Place {
                     json!({"listened_at": p.began, "track_metadata": song})
                 };
                 let body = json!({"listen_type": if plays.len() == 1 { "single" } else { "import" }, "payload": plays.iter().map(listen).collect::<Vec<_>>()});
-                match ask(&format!("{}/1/submit-listens", self.brainz), Some(&l.token), Some(("application/json", body.to_string()))) {
+                match ask(&format!("{}/1/submit-listens", self.brainz), Some(&l.token), Some(("application/json", body.to_string())), MAX_ANSWER) {
                     Err(_) => Fate::Later(None),
                     Ok(a) => match a.status {
                         200 => Fate::Taken,
@@ -516,7 +649,8 @@ impl Place {
                 let Ok(a) = self.call("track.scrobble", &l.key, &l.secret, f) else { return Fate::Later(None) };
                 match error(&a) {
                     // Songs that Last.fm leaves out are in this answer too; they are done as well.
-                    None if a.status == 200 && a.body["scrobbles"].is_object() => Fate::Taken,
+                    // So are they when the answer is cut or can't be read: an error would be short, and sending them again would never end.
+                    None if a.status == 200 => Fate::Taken,
                     None | Some(2 | 3 | 8 | 11 | 16 | 29) => Fate::Later(a.wait),
                     Some(4 | 9 | 10 | 13 | 14 | 15 | 17 | 26) => Fate::Login,
                     Some(_) => Fate::Bad,
@@ -581,6 +715,10 @@ impl Place {
     }
 }
 
+fn seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 /// How sending to one service goes.
 #[derive(Default)]
 struct Line {
@@ -637,8 +775,8 @@ impl Desk {
             Order::Stop(s) => _ = self.stop(s),
             Order::Token(t) => self.sign_in(Site::ListenBrainz, tell, move |p, _| p.token(&t.0)),
             Order::Key(key, secret) => self.sign_in(Site::LastFm, tell, move |p, stop| p.session(&key, &secret.0, stop)),
-            // Whoever never signed in has no file, and then nothing happens.
-            Order::Look | Order::Heard(_) if !self.place.file.exists() => {}
+            // Without a login there is no file. Another window may have signed out, so the page is told.
+            Order::Look | Order::Heard(_) | Order::Private(..) if !self.place.file.exists() => tell(News::State(State::default())),
             o => {
                 if let Order::Out(s) = o {
                     self.stop(s);
@@ -647,22 +785,44 @@ impl Desk {
                 let tx = self.orders.get_or_insert_with(|| {
                     let (tx, rx) = channel();
                     std::thread::spawn(move || {
+                        // Songs and switches that couldn't be written yet, in their order: a switch that got lost would send a private song.
+                        let mut late: Vec<Order> = Vec::new();
+                        let mut said = None;
                         for o in rx {
-                            let r = match &o {
-                                Order::Heard(p) => place.change(|k| k.add(p)),
-                                Order::Private(on) => place.change(|k| k.private = *on),
-                                Order::Out(s) => place.sign_out(*s).map(|s| ((), s)),
-                                _ => place.change(|_| ()),
-                            };
+                            let out = if let Order::Out(s) = o { Some(s) } else { None };
+                            if matches!(o, Order::Heard(_) | Order::Private(..)) {
+                                late.push(o);
+                            }
+                            let r = place.change(|k| late.iter().for_each(|o| match o {
+                                Order::Heard(p) => k.add(p),
+                                Order::Private(on, at) => k.switch(*on, *at),
+                                _ => {}
+                            }));
+                            if r.is_ok() {
+                                late.clear();
+                            } else if late.len() > PERIODS {
+                                // Songs are given up first.
+                                let i = late.iter().position(|o| matches!(o, Order::Heard(_))).unwrap_or(0);
+                                late.remove(i);
+                            }
+                            let r = out.map_or_else(|| r.map(|r| r.1), |s| place.sign_out(s));
+                            place.told(&*tell);
                             match r {
-                                Ok((_, state)) => {
+                                Ok(state) => {
+                                    said = None;
                                     let waits = state.waiting != [0; 2];
                                     tell(News::State(state));
                                     if waits {
                                         rouse(&wake, &place, &tell, None);
                                     }
                                 }
-                                Err(e) => tell(News::Trouble(e)),
+                                // The same isn't said with every song.
+                                Err(e) => {
+                                    if said.as_ref() != Some(&e) {
+                                        tell(News::Trouble(e.clone()));
+                                    }
+                                    said = Some(e);
+                                }
                             }
                         }
                     });
@@ -677,16 +837,15 @@ impl Desk {
         let (stop, place, wake) = (self.stop(s), self.place.clone(), self.wake.clone());
         std::thread::spawn(move || {
             let r = f(&place, &stop).and_then(|l| place.keep(s, l, &stop));
-            // After a stop the page shows something else already.
-            if stop.load(SeqCst) {
-                return;
-            }
+            place.told(&*tell);
             match r {
                 Ok(state) => {
                     tell(News::State(state));
                     tell(News::In(s));
                     rouse(&wake, &place, &tell, Some(s));
                 }
+                // After a stop the page shows something else already. A login that was kept in the same moment is told all the same: the page signs out again.
+                Err(_) if stop.load(SeqCst) => {}
                 Err(e) => tell(News::Failed(s, e)),
             }
         });
@@ -737,4 +896,4 @@ fn rouse(wake: &Mutex<Option<Sender<Option<Site>>>>, place: &Place, tell: &Tell,
 
 #[cfg(test)]
 #[path = "scrobble_tests.rs"]
-mod tests;
+pub mod tests;

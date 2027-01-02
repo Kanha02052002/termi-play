@@ -1062,6 +1062,7 @@ impl App {
         self.queue.restore(s.added, context, s.now);
         self.room_restore(s.left);
         self.focus_restore(s.work);
+        self.scrobble_restore(s.listens);
         if let Some(t) = self.now().cloned() {
             // A song that was all but over starts again.
             self.at = if t.secs > 0 && s.at > t.secs as f64 - 5.0 { 0.0 } else { s.at.max(0.0) };
@@ -1075,7 +1076,7 @@ impl App {
     }
 
     pub fn session(&self) -> Session {
-        self.focus_session()
+        Session { listens: self.scrobble_kept(), ..self.focus_session() }
     }
 
     pub fn now(&self) -> Option<&Track> {
@@ -3678,6 +3679,7 @@ impl App {
                 self.over = false;
                 self.paused = p.hold;
                 self.at = p.at;
+                self.scrobble_start(&t, p.at);
                 self.practice.part = None;
                 self.part_again(&t);
                 self.misses = 0;

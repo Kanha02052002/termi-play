@@ -117,6 +117,7 @@ fn fake(special: impl Fn(&Got, usize) -> Option<Reply> + Send + Sync + 'static) 
         last: format!("{base}/2.0/"),
         allow: format!("{base}/allow"),
         file: dir.join("scrobble.login"),
+        hurt: Arc::default(),
         name,
         pause: [Duration::from_millis(1); 2],
         open: Arc::new(move |u| o.lock().unwrap().push(u.into())),
@@ -125,13 +126,29 @@ fn fake(special: impl Fn(&Got, usize) -> Option<Reply> + Send + Sync + 'static) 
 }
 
 fn play(n: u64) -> Play {
-    Play { title: format!("Title {n}"), artist: "Ärtist & Co".into(), album: if n % 2 == 0 { "Album".into() } else { String::new() }, secs: if n % 3 == 0 { 0 } else { 200 }, began: 1_800_000_000 + n }
+    Play { title: format!("Title {n}"), artist: "Ärtist & Co".into(), album: if n % 2 == 0 { "Album".into() } else { String::new() }, secs: if n % 3 == 0 { 0 } else { 200 }, spans: vec![(1_800_000_000 + n, 1_800_000_100 + n)] }
 }
 
 fn login(s: Site) -> Login {
-    match s {
-        Site::ListenBrainz => Login { name: "ana".into(), token: TOKEN.into(), key: String::new(), secret: String::new(), refused: false },
-        Site::LastFm => Login { name: "bob".into(), token: "session-of-bob".into(), key: KEY.into(), secret: SECRET.into(), refused: false },
+    serde_json::from_value(match s {
+        Site::ListenBrainz => json!({"name": "ana", "token": TOKEN}),
+        Site::LastFm => json!({"name": "bob", "token": "session-of-bob", "key": KEY, "secret": SECRET}),
+    }).unwrap()
+}
+
+/// What the windows of one user share, for the tests of the screen. The services don't answer, so every song that is kept stays.
+pub struct Shared(Fake);
+
+impl Shared {
+    pub fn new() -> Shared {
+        Shared(fake(|_, _| Some((503, "", String::new()))).with(&[ListenBrainz], 0))
+    }
+    pub fn desk(&self) -> Desk {
+        Desk::at(self.0.place.clone())
+    }
+    /// Titles of the songs that will be sent.
+    pub fn waiting(&self) -> Vec<String> {
+        self.0.place.change(|k| k.plays.iter().map(|p| p.title.clone()).collect()).unwrap().0
     }
 }
 
@@ -448,28 +465,28 @@ fn the_desk_from_signing_in_to_signing_out() {
     let f = fake(|_, _| None);
     let mut d = Desk::at(f.place.clone());
     let (tx, rx) = channel();
-    let mut order = |o| {
+    let order = |d: &mut Desk, o| {
         let tx = Mutex::new(tx.clone());
         d.order(o, move |n| _ = tx.lock().unwrap().send(n));
     };
     let until = |what: &dyn Fn(&News) -> bool| while !what(&rx.recv_timeout(Duration::from_secs(20)).unwrap()) {};
-    order(Order::Heard(play(1)));
-    order(Order::Look);
+    order(&mut d, Order::Heard(play(1)));
+    order(&mut d, Order::Look);
     std::thread::sleep(Duration::from_millis(50));
-    assert!(rx.try_recv().is_err() && !f.place.file.exists());
-    order(Order::Token(Secret(TOKEN.into())));
+    assert!(rx.try_iter().all(|n| matches!(n, News::State(s) if s == State::default())) && !f.place.file.exists() && d.orders.is_none());
+    order(&mut d, Order::Token(Secret(TOKEN.into())));
     until(&|n| matches!(n, News::In(ListenBrainz)));
-    order(Order::Heard(play(2)));
+    order(&mut d, Order::Heard(play(2)));
     until(&|n| matches!(n, News::State(s) if s.waiting == [1, 0]));
     until(&|n| matches!(n, News::State(s) if s.waiting == [0, 0]));
     assert_eq!(f.listens(), ["Title 2"]);
-    order(Order::Key(KEY.into(), Secret(SECRET.into())));
+    order(&mut d, Order::Key(KEY.into(), Secret(SECRET.into())));
     until(&|n| matches!(n, News::In(LastFm)));
-    order(Order::Out(ListenBrainz));
-    order(Order::Out(LastFm));
+    order(&mut d, Order::Out(ListenBrainz));
+    order(&mut d, Order::Out(LastFm));
     until(&|n| matches!(n, News::State(s) if s.names == [None, None]));
     assert!(!f.place.file.exists());
-    order(Order::Page(LastFm));
+    order(&mut d, Order::Page(LastFm));
     assert_eq!(f.opened.lock().unwrap().last().unwrap(), LastFm.page());
 }
 
@@ -489,4 +506,99 @@ fn a_full_file_stays_small_and_quick() {
     f.place.change(|k| k.add(&long)).unwrap();
     println!("full: {} bytes, one more song in {:?}", std::fs::metadata(&f.place.file).unwrap().len(), t.elapsed());
     assert!(std::fs::metadata(&f.place.file).unwrap().len() < 400_000);
+}
+
+// ---- what a review found ----
+
+#[test]
+fn a_long_answer_to_songs_that_arrived_is_an_answer() {
+    let one = json!({"artist": {"#text": "Ärtist", "corrected": "0"}, "track": {"#text": "x".repeat(2000), "corrected": "0"}});
+    let good = json!({"scrobbles": {"@attr": {"accepted": 50, "ignored": 0}, "scrobble": vec![one; 50]}}).to_string();
+    assert!(good.len() > 100_000);
+    // Whole, larger than anything that is read, cut, and nothing at all.
+    for text in [good.clone(), good.replace('x', "xxxxxxxxxxxxxxxx"), good[..50_000].to_string(), String::new()] {
+        let f = fake(move |_, _| Some((200, "", text.clone()))).with(&[LastFm], 60);
+        assert!(!f.deliver(LastFm, &mut Line::default()).0);
+        assert_eq!((f.got().len(), f.state().waiting), (2, [0, 0]));
+    }
+}
+
+/// What a desk says to these orders within a while.
+fn says(f: &Fake, orders: &[Order]) -> Vec<News> {
+    let mut d = Desk::at(f.place.clone());
+    let (tx, rx) = channel();
+    for o in orders {
+        let tx = Mutex::new(tx.clone());
+        d.order(o.clone(), move |n| _ = tx.lock().unwrap().send(n));
+    }
+    let mut all = Vec::new();
+    while let Ok(n) = rx.recv_timeout(Duration::from_millis(1500)) {
+        all.push(n);
+    }
+    all
+}
+
+fn files(f: &Fake) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(f.place.file.parent().unwrap()).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn a_damaged_file_is_told_and_goes_when_signing_out() {
+    let f = fake(|_, _| None);
+    std::fs::write(&f.place.file, b"rubbish").unwrap();
+    let told = says(&f, &[Order::Look, Order::Look]);
+    assert_eq!(told.iter().filter(|n| matches!(n, News::Trouble(t) if t.contains("damaged"))).count(), 1);
+    assert_eq!(files(&f), ["scrobble.damaged"]);
+    let f = f.with(&[ListenBrainz], 1);
+    // What a crash in the middle of writing leaves, and what belongs to somebody else.
+    for n in ["scrobble.new77-3", "scrobble.damaged2", "other.login"] {
+        std::fs::write(f.place.file.with_file_name(n), b"token").unwrap();
+    }
+    says(&f, &[Order::Out(ListenBrainz)]);
+    assert_eq!(files(&f), ["other.login"]);
+}
+
+#[test]
+fn uninstalling_takes_every_file_with_a_login() {
+    assert!(include_str!("../install.ps1").contains("-Filter 'scrobble.*'"));
+}
+
+fn raw(f: &Fake) -> Value {
+    serde_json::from_slice(&win::unlock(&std::fs::read(&f.place.file).unwrap()).unwrap()).unwrap()
+}
+
+#[test]
+fn a_later_version_loses_nothing() {
+    let f = fake(|_, _| None).with(&[ListenBrainz], 1);
+    let mut v = raw(&f);
+    v["mood"] = json!({"a": 1});
+    v["logins"][0]["colour"] = "red".into();
+    v["plays"][0]["stars"] = 5.into();
+    let write = |v: &Value| std::fs::write(&f.place.file, win::lock(v.to_string().as_bytes()).unwrap()).unwrap();
+    write(&v);
+    f.place.change(|k| k.add(&play(2))).unwrap();
+    let now = raw(&f);
+    assert_eq!((&now["mood"], &now["logins"][0]["colour"], &now["plays"][0]["stars"]), (&json!({"a": 1}), &json!("red"), &json!(5)));
+    // One with another form is left alone, and that is said once.
+    let later = json!({"version": 2, "logins": {"x": 1}});
+    write(&later);
+    let told = says(&f, &[Order::Look, Order::Heard(play(3)), Order::Heard(play(4))]);
+    assert_eq!(told.iter().filter(|n| matches!(n, News::Trouble(t) if t.contains("newer"))).count(), 1);
+    assert_eq!((raw(&f), files(&f)), (later, vec!["scrobble.login".to_string()]));
+}
+
+#[test]
+fn names_cannot_turn_the_text_around() {
+    let f = fake(|_, _| Some((200, "", json!({"valid": true, "user_name": "a\u{202e}nn\u{2066}a\u{200f}"}).to_string())));
+    assert_eq!(f.place.token(TOKEN).unwrap().name, "anna");
+}
+
+#[test]
+fn without_a_login_there_is_nothing_to_switch() {
+    let f = fake(|_, _| None);
+    f.place.change(|k| k.private = true).unwrap();
+    assert!(files(&f).is_empty());
+    assert!(matches!(&says(&f, &[Order::Look])[..], [News::State(s)] if *s == State::default()), "the page learns that nobody is signed in");
 }

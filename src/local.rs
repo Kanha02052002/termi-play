@@ -352,7 +352,7 @@ fn first(to: &mut String, value: &str) {
 }
 
 /// Tags and names end up on a terminal, which must not take orders from them.
-fn clean(s: &str) -> String {
+pub fn clean(s: &str) -> String {
     let order = |c: char| c.is_control() || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     let kept: String = s.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !order(*c)).take(LONGEST).collect();
     kept.trim().into()

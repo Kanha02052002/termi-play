@@ -1,9 +1,11 @@
 //! Sending what was played to ListenBrainz and Last.fm: the page, and when a song counts. The sending itself is in `crate::scrobble`.
 use super::*;
-use crate::scrobble::{News, Order, Play, Secret, Site, State, check};
+use crate::scrobble::{Listen, News, Order, Play, Secret, Site, State, check};
 
 /// Songs must be longer than this, in seconds.
 const SHORT: u32 = 30;
+/// Songs that were interrupted and may go on.
+const PAST: usize = 20;
 
 #[derive(Default)]
 pub struct Scrobble {
@@ -13,14 +15,9 @@ pub struct Scrobble {
     failed: [Option<String>; 2],
     /// Last.fm's key, until its secret is there too.
     key: String,
-    /// When this song began.
-    began: u64,
-    /// What was heard of it before it began again, and in repeated parts.
-    off: f64,
-    /// It counts as played, and wasn't sent yet.
-    pub(super) owed: bool,
-    /// The private switch was on during this song.
-    hushed: bool,
+    /// The song that plays, and those that were interrupted, the latest last.
+    now: Option<Listen>,
+    past: Vec<Listen>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -36,36 +33,50 @@ pub enum ScrobbleJob {
 impl App {
     // ---- when a song counts ----
 
-    /// Another song plays.
-    pub(super) fn scrobble_fresh(&mut self) {
+    /// This song starts at `at`. One that goes on keeps what was heard of it before, and when.
+    pub(super) fn scrobble_start(&mut self, t: &Track, at: f64) {
         let s = &mut self.scrobble;
-        (s.began, s.off, s.owed, s.hushed) = (self.clock, 0.0, false, false);
+        s.past.extend(s.now.take());
+        let was = s.past.iter().position(|l| l.of(t)).map(|i| s.past.remove(i));
+        s.now = Some(was.filter(|_| at > 0.0).unwrap_or_else(|| Listen::new(t)));
+        let over = s.past.len().saturating_sub(PAST);
+        s.past.drain(..over);
     }
 
     /// The same song plays once more from its start, and may count once more.
     pub(super) fn scrobble_again(&mut self) {
-        self.scrobble_fresh();
-        (self.scrobble.off, self.scrobble.owed) = (self.listened, self.counted);
+        if let Some(t) = self.now().cloned() {
+            self.scrobble_start(&t, 0.0);
+        }
     }
 
-    /// `secs` more of this song were heard.
+    /// For the next start of the program.
+    pub(super) fn scrobble_kept(&self) -> Vec<Listen> {
+        self.scrobble.past.iter().chain(&self.scrobble.now).cloned().collect()
+    }
+
+    pub(super) fn scrobble_restore(&mut self, l: Vec<Listen>) {
+        self.scrobble.past = l;
+    }
+
+    /// This song was heard for so many seconds more. Whether any of it was private is decided where all windows write it down.
     pub(super) fn scrobble_along(&mut self, now: &Track, secs: f64) {
-        if self.looping() {
-            self.scrobble.off += secs;
+        if !self.scrobble.now.as_ref().is_some_and(|l| l.of(now)) {
+            self.scrobble_start(now, self.at.max(0.1));
         }
-        let s = &mut self.scrobble;
-        s.hushed |= s.state.private;
-        if !s.owed || !history::counts(now.secs, self.listened - s.off) {
-            return;
-        }
-        s.owed = false;
+        let more = if self.looping() { 0.0 } else { secs * self.pace() };
+        let clock = self.clock;
+        let Some(l) = &mut self.scrobble.now else { return };
+        l.now(clock, secs);
+        l.heard += more;
         // A length of 0 isn't known, and then 4 minutes were heard.
-        if s.hushed || (1..=SHORT).contains(&now.secs) {
+        if l.sent || !history::counts(now.secs, l.heard) || (1..=SHORT).contains(&now.secs) {
             return;
         }
-        let began = s.began;
+        l.sent = true;
+        let spans = l.spans.clone();
         let album = if now.service == Service::Local { self.music.iter().find(|m| m.path.to_str() == Some(&*now.id)).map(|m| m.album.clone()) } else { None };
-        self.cmds.push(Cmd::Scrobble(Order::Heard(Play { title: now.title.to_string(), artist: now.artist.to_string(), album: album.unwrap_or_default(), secs: now.secs, began })));
+        self.cmds.push(Cmd::Scrobble(Order::Heard(Play { title: now.title.to_string(), artist: now.artist.to_string(), album: album.unwrap_or_default(), secs: now.secs, spans })));
     }
 
     // ---- the page ----
@@ -97,12 +108,12 @@ impl App {
         let mut o = vec![
             Row::Blank,
             note("ListenBrainz and Last.fm keep a list of the songs you play. This is off until you sign in to one of them here."),
-            note("Sent for each song: title, artist, album if it is known, length, and when it began. Nothing else. Others may see it on your profile there."),
+            note("Sent for each song: title, artist, album if it is known, length, and when it began. Nothing else. Others may see it on your profile there. This includes YouTube videos and names taken from your files."),
             note("A song is sent once you heard half of it or 4 minutes, if it is longer than 30 seconds. Without a connection the last 1,000 songs wait on this PC."),
-            Row::Blank,
-            job(ScrobbleJob::Private, format!("Private: {}", if q.state.private { "on, nothing is sent" } else { "off" })),
-            note("Songs you play while this is on are never sent."),
         ];
+        if q.state.names.iter().any(Option::is_some) {
+            o.extend([Row::Blank, job(ScrobbleJob::Private, format!("Private: {}", if q.state.private { "on, nothing is sent" } else { "off" })), note("Songs you play while this is on are never sent.")]);
+        }
         for s in Site::ALL {
             let i = s as usize;
             o.extend([Row::Blank, Row::Head(s.name().to_uppercase(), self.scrobble_state(s))]);
@@ -122,10 +133,17 @@ impl App {
             }
             if !known || refused {
                 let (how, page, enter) = match s {
-                    Site::ListenBrainz => ("Free. Sign in on its page, copy the user token there, and paste it here.", "Open the page with your token", "Paste the token"),
-                    Site::LastFm => ("Free. Last.fm wants a key of your own: make one on its page (any name and description will do, and no callback is needed). Then paste the API key and the shared secret here, and allow TermiPlay in the browser.", "Open the page to make a key", "Paste the API key"),
+                    Site::ListenBrainz => (&["Free. Sign in on its page, copy the user token there, and paste it here."][..], "Open the page with your token", "Paste the token"),
+                    Site::LastFm => (&[
+                        "Free. Last.fm wants a key of your own. Once:",
+                        "1. Open the page below and sign in to Last.fm.",
+                        "2. Fill in the form. Any name and description will do. Leave \"Callback URL\" empty, then send it.",
+                        "3. Copy the \"API key\" that it shows, and paste it here.",
+                        "4. Copy the \"Shared secret\" and paste it here too. Then allow TermiPlay in the browser.",
+                    ][..], "Open the page to make a key", "Paste the API key"),
                 };
-                o.extend([note(how), job(ScrobbleJob::Page(s), page.into()), job(ScrobbleJob::Enter(s), enter.into())]);
+                o.extend(how.iter().map(|t| note(t)));
+                o.extend([job(ScrobbleJob::Page(s), page.into()), job(ScrobbleJob::Enter(s), enter.into())]);
             }
             if known {
                 o.extend([job(ScrobbleJob::Out(s), format!("Sign out of {}", s.name())), note("This deletes the login and the songs that wait for it from this PC.")]);
@@ -144,8 +162,7 @@ impl App {
             ScrobbleJob::Private => {
                 let on = !self.scrobble.state.private;
                 self.scrobble.state.private = on;
-                self.scrobble.hushed |= on;
-                self.cmds.push(Cmd::Scrobble(Order::Private(on)));
+                self.cmds.push(Cmd::Scrobble(Order::Private(on, self.clock)));
                 self.say(if on { "Private: nothing you play is sent." } else { "Private is off. It counts again from the next song." });
             }
             ScrobbleJob::Page(s) => self.cmds.push(Cmd::Scrobble(Order::Page(s))),
@@ -165,7 +182,7 @@ impl App {
 
     /// The line at the top holds something that is only shown as dots.
     pub fn hides(&self) -> bool {
-        matches!(self.typing, Typing::Line(Ask::ClientSecret | Ask::ScrobbleToken | Ask::ScrobbleSecret))
+        matches!(self.typing, Typing::Line(Ask::ClientSecret | Ask::ScrobbleToken | Ask::ScrobbleKey | Ask::ScrobbleSecret))
     }
 
     pub(super) fn scrobble_answer(&mut self, a: Ask, text: String) {
@@ -189,13 +206,12 @@ impl App {
 
     pub(super) fn scrobble_news(&mut self, n: News) {
         match n {
-            News::State(s) => self.held(1, |a| {
-                a.scrobble.hushed |= s.private;
-                a.scrobble.state = s;
-            }),
+            News::State(s) => self.held(1, |a| a.scrobble.state = s),
+            // Stopped in the moment in which it was done.
+            News::In(s) if !self.scrobble.busy[s as usize] => self.cmds.push(Cmd::Scrobble(Order::Out(s))),
             News::In(s) => {
                 self.held(1, |a| (a.scrobble.busy[s as usize], a.scrobble.failed[s as usize]) = (false, None));
-                self.say(format!("Signed in to {}. What you play is sent there from now on.", s.name()));
+                self.say(format!("Signed in to {}. What you play is sent there from the next song on.", s.name()));
             }
             News::Failed(s, e) => {
                 self.held(1, |a| (a.scrobble.busy[s as usize], a.scrobble.failed[s as usize]) = (false, Some(e.clone())));

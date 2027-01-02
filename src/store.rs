@@ -156,6 +156,8 @@ pub struct Session {
     pub work: Option<Box<Session>>,
     /// Added songs that a room interrupted, by their number, and where they go on.
     pub left: Vec<(u64, Track, f64)>,
+    /// How much was heard of the songs that go on later.
+    pub listens: Vec<crate::scrobble::Listen>,
 }
 
 impl Session {
@@ -164,8 +166,10 @@ impl Session {
         let list = |a: &Context, b: &Context| Arc::ptr_eq(&a.list, &b.list) && Arc::ptr_eq(&a.order, &b.order) && a.pos == b.pos;
         let lists = match (&self.context, &o.context) { (Some(a), Some(b)) => list(a, b), (a, b) => a.is_none() && b.is_none() };
         let work = match (&self.work, &o.work) { (Some(a), Some(b)) => a.same(b), (a, b) => a.is_none() && b.is_none() };
+        // How much was heard only grows while the place moves on, and that is looked at below.
+        let listens = self.listens.iter().map(|l| (l.service, &l.id, l.sent)).eq(o.listens.iter().map(|l| (l.service, &l.id, l.sent)));
         lists && work && self.now == o.now && self.now.as_ref().map(|t| t.secs) == o.now.as_ref().map(|t| t.secs)
-            && (self.at, self.shuffle, self.repeat, self.looped) == (o.at, o.shuffle, o.repeat, o.looped) && self.added == o.added && self.left == o.left
+            && (self.at, self.shuffle, self.repeat, self.looped) == (o.at, o.shuffle, o.repeat, o.looped) && self.added == o.added && self.left == o.left && listens
     }
 }
 

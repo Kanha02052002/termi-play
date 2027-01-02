@@ -594,7 +594,7 @@ impl App {
 
     /// What the program goes on with next time: never the break's list, but what the user chose, and the queues that wait.
     pub(super) fn focus_session(&self) -> Session {
-        let part = |q: &Queue, at: f64| Session { added: q.added.clone(), context: q.context.clone(), now: q.playing().cloned(), at, shuffle: q.shuffle, repeat: q.repeat, looped: true, work: None, left: self.room_left(q) };
+        let part = |q: &Queue, at: f64| Session { added: q.added.clone(), context: q.context.clone(), now: q.playing().cloned(), at, shuffle: q.shuffle, repeat: q.repeat, looped: true, work: None, left: self.room_left(q), listens: Vec::new() };
         let (mut s, rest) = match self.rounds.aside.split_last() {
             Some((own, rest)) if self.lent() && !self.picked() => {
                 let mut s = part(&own.queue, own.at);

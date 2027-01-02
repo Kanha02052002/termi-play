@@ -5,6 +5,8 @@ use crate::save::{Exists, Folders, State};
 
 /// Lyrics scrolled by hand stay there this long before they follow the song again.
 const READING: f64 = 5000.0;
+/// No more seconds than this pass between two looks at a song that is heard, except when the PC sleeps.
+const STEP: f64 = 5.0;
 const DAY: u64 = 24 * 60 * 60;
 /// Songs shown of each list on the Home page, and on the Played page.
 const FEW: usize = 5;
@@ -480,7 +482,6 @@ impl App {
         (self.listened, self.counted, self.faded, self.more) = (0.0, false, None, false);
         (self.asked_for, self.asking) = (None, false);
         (self.lyrics, self.read_at, self.lit_was) = (None, -9999.0, None);
-        self.scrobble_fresh();
         self.talk.clear();
         self.all_talk.clear();
         self.off[2] = 0;
@@ -503,15 +504,16 @@ impl App {
             return;
         }
         let Some(now) = self.now().cloned() else { return };
-        self.listened += ms / 1000.0 * self.pace();
+        // While the PC slept nothing was heard.
+        let secs = (ms / 1000.0).min(STEP);
+        self.listened += secs * self.pace();
         if !self.counted && history::counts(now.secs, self.listened) {
             self.counted = true;
             self.history.heard(&now, self.clock);
             self.cmds.push(Cmd::SaveHistory);
             self.show_history();
-            self.scrobble.owed = true;
         }
-        self.scrobble_along(&now, ms / 1000.0 * self.pace());
+        self.scrobble_along(&now, secs);
         // Whoever has marked where a part starts wants to hear the rest up to its end.
         if self.pending.is_some() || self.follows() || self.looping() || matches!(self.practice.part, Some((_, None))) {
             return;
