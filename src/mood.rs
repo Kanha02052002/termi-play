@@ -544,6 +544,11 @@ impl Moods {
         self.lock().taps.retain(|t| t.0 != turn);
     }
 
+    /// A number that grows whenever something is learned.
+    pub(crate) fn turn(&self) -> u32 {
+        self.lock().book.turn
+    }
+
     /// How many songs were listened to.
     pub fn count(&self) -> usize {
         self.lock().book.songs.values().filter(|s| s.heard > 0).count()

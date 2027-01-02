@@ -635,6 +635,8 @@ enum Step {
     Swap(mend::Home, Vec<crate::repair::Change>),
     /// A smart playlist as it was, and its place.
     Smart(usize, crate::smart::Smart),
+    /// A rule that was taken out of the smart playlist with this number, and its place.
+    Rule(u64, usize, crate::smart::Rule),
 }
 
 /// The list that is copied, where to, and the songs that go in with it.
@@ -813,7 +815,7 @@ pub struct App {
     items_n: u64,
     /// Saved songs and their files.
     pub downloads: Vec<(Track, PathBuf)>,
-    pub music: Vec<local::Song>,
+    pub music: Arc<Vec<local::Song>>,
     /// Songs found so far while the music folders are looked through.
     scanning: Option<usize>,
     pub carry: Option<Carry>,
@@ -973,7 +975,7 @@ impl App {
             items: Vec::new(),
             items_n: 0,
             downloads: Vec::new(),
-            music: Vec::new(),
+            music: Arc::default(),
             scanning: None,
             carry: None,
             tube: Default::default(),
@@ -1687,7 +1689,7 @@ impl App {
             o.extend([Row::Blank, Row::Do(Job::KeepList, "Keep it in my playlists".into(), None)]);
         }
         if !self.list.tracks.is_empty() {
-            o.extend([Row::Blank, Row::Head("USE IT AGAIN".into(), String::new()), Row::Do(Job::CopyList, if self.smart_open().is_some() { "Freeze it: an ordinary playlist with the songs of now" } else { "Make my own copy, to change as I like" }.into(), None), Row::Do(Job::PutAll, "Put all its songs into another playlist".into(), None)]);
+            o.extend([Row::Blank, Row::Head("USE IT AGAIN".into(), String::new()), Row::Do(Job::CopyList, if self.smart_open().is_some() { "Freeze it with the songs it has now" } else { "Make my own copy, to change as I like" }.into(), None), Row::Do(Job::PutAll, "Put all its songs into another playlist".into(), None)]);
         }
         if let Some(w) = &self.work {
             o.extend([Row::Warn(w.clone()), Row::Do(Job::StopWork, "Stop this".into(), None)]);
@@ -2171,6 +2173,7 @@ impl App {
             }
             Some(Step::Swap(h, done)) => self.swap_back(h, done),
             Some(Step::Smart(at, s)) => self.smart_back(at, s),
+            Some(Step::Rule(id, at, r)) => self.rule_back(id, at, r),
             Some(Step::Brought(made, added)) => {
                 made.iter().for_each(|id| drop(self.own.remove(*id)));
                 added.iter().for_each(|(id, songs)| self.own.take_out(*id, songs));
@@ -2468,7 +2471,7 @@ impl App {
         self.load_error = None;
         self.start_all = None;
         let (id, name) = (self.shelves[i].id.clone(), self.shelves[i].name.clone());
-        let kept = self.kept_list(&id);
+        let kept = self.kept_now(&id);
         let playing = self.queue.context.as_ref().map(|c| c.list.clone()).filter(|l| l.from == id.key() && !l.tracks.is_empty() && id != ListId::Saved);
         self.loading = None;
         if let Some(tracks) = kept {
@@ -2478,7 +2481,9 @@ impl App {
         } else {
             self.list = Arc::new(List { from: id.key(), name, tracks: Vec::new() });
             self.loading = Some(id.clone());
-            self.cmds.push(Cmd::Load(id));
+            if !matches!(id, ListId::Smart(_)) {
+                self.cmds.push(Cmd::Load(id));
+            }
         }
         self.top();
     }
@@ -2503,7 +2508,7 @@ impl App {
     /// A list on this PC changed while it may be open.
     fn refresh(&mut self, id: ListId) {
         if self.shelves[self.open].id == id {
-            if let Some(tracks) = self.kept_list(&id) {
+            if let Some(tracks) = self.kept_now(&id) {
                 let list = self.shared(List { from: id.key(), name: self.list.name.clone(), tracks });
                 return self.held(1, |a| a.list = list);
             }
@@ -2565,7 +2570,7 @@ impl App {
                     Some(i) => {
                         self.open_list(i);
                         // Lists on this PC show what is in them now; the others what is playing.
-                        if self.kept_list(&self.shelves[i].id).is_none() {
+                        if !matches!(self.shelves[i].id, ListId::Smart(_)) && self.kept_list(&self.shelves[i].id).is_none() {
                             self.loading = None;
                             self.cmds.retain(|c| !matches!(c, Cmd::Load(_)));
                             self.list = l;
@@ -3990,7 +3995,7 @@ impl App {
         let secs = self.now().map_or(0, |t| t.secs).max(1);
         let line = if self.sounding() { ((self.w * self.dots) as u32).div_ceil(secs).clamp(1, 30) * if self.practice.speed > 100 { 2 } else { 1 } } else { 0 };
         let line = if self.breathing() { line.max(15) } else { line };
-        if self.pending.is_some() || self.waiting() { line.max(12) } else { line }
+        if self.pending.is_some() || self.waiting() || self.smart_busy() { line.max(12) } else { line }
     }
 
     pub fn sounding(&self) -> bool {

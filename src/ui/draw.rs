@@ -643,14 +643,16 @@ impl Draw<'_> {
                     room.saturating_sub(5)
                 } else { room };
                 let at = from + 16;
+                // Words take more room than pictures, and here one more stands at the end.
+                let wide = if matches!(e, SetRow::Smart(_)) && !self.s.pics { 13 } else { 15 };
                 if App::steps(*e) {
                     let n = if self.s.pics { 2 } else { 4 };
                     self.icon(at, y, Icon::Left, "less", ink(Accent));
                     self.s.hit(at, y, n, Act::Step(i, -1));
                     let on = value != "off";
-                    self.s.text(at + n + 1, y, 13, &value, if sel { ink(Fg) } else { th.pen(if on { H3 } else { Dim }).on(bg).bold() });
-                    self.icon(at + n + 15, y, Icon::Right, "more", ink(Accent));
-                    self.s.hit(at + n + 15, y, n, Act::Step(i, 1));
+                    self.s.text(at + n + 1, y, wide - 2, &value, if sel { ink(Fg) } else { th.pen(if on { H3 } else { Dim }).on(bg).bold() });
+                    self.icon(at + n + wide, y, Icon::Right, "more", ink(Accent));
+                    self.s.hit(at + n + wide, y, n, Act::Step(i, 1));
                     let left = room.saturating_sub(2 * n + 33);
                     if width(about) <= left {
                         self.s.text(at + 2 * n + 17, y, left, about, ink(Dim));

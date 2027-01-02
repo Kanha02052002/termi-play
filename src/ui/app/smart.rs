@@ -1,13 +1,18 @@
 //! Smart playlists on the screen: making one, its rules, and when its songs are looked up again. What fits is worked out in `crate::smart`.
 use super::*;
-use crate::smart::{Added, DAY, Facts, KINDS, Lists, Order, READY, RULES, Rule, Smart, date, local, ready, sort_out};
-use std::cell::Cell;
+use crate::smart::{Added, DAY, Facts, KINDS, Lists, Order, READY, RULES, Rule, Smart, Sorted, date, local, ready, sort_out};
+use std::cell::{Cell, RefCell};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 /// Milliseconds without a change before the rules are written, and between two looks at what is new.
 const REST: f64 = 800.0;
 const LOOK: f64 = 1000.0;
 /// The same before a file that couldn't be written is tried again.
 const LATER: f64 = 10_000.0;
+/// Milliseconds between two looks at what was learned by listening.
+const EAR: f64 = 10_000.0;
+/// With more songs than these, looking through them takes longer than a picture may, so a thread does it.
+const MANY: usize = 10_000;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum View {
@@ -75,6 +80,45 @@ struct Seen {
     no_length: usize,
 }
 
+/// Everything a thread needs to look through the songs.
+struct Work {
+    list: Option<Smart>,
+    /// The songs that are kept; those on this PC from downloads come first.
+    songs: Vec<Track>,
+    saved: usize,
+    files: Arc<Vec<local::Song>>,
+    played: Vec<Track>,
+    failed: HashSet<Arc<str>>,
+    plays: crate::smart::Plays,
+    added: Added,
+    tastes: crate::mood::Moods,
+    /// Note first which songs are new.
+    note: bool,
+    today: u32,
+}
+
+impl Work {
+    fn done(mut self) -> Option<Sorted> {
+        self.songs.extend(self.files.iter().map(track_of));
+        if self.note {
+            self.added.note(self.songs.iter().map(crate::mood::key), self.today);
+        }
+        let l = self.list?;
+        let here: HashSet<u64> = self.songs[..self.saved].iter().map(crate::mood::key).collect();
+        // A copy, so that the screen never waits for it.
+        let added = self.added.with(|a| a.clone());
+        let songs = self.songs.into_iter().chain(self.played).filter(|t| !self.failed.contains(&t.id));
+        Some(sort_out(&l, songs, &Facts { plays: &self.plays, added: &added, here: &|t| here.contains(&crate::mood::key(t)), mood: &|t| self.tastes.of(t), today: self.today, seed: self.today as u64 ^ l.id }))
+    }
+}
+
+/// A thread that looks through the songs: for which list, if any, and what number it had.
+struct Aside {
+    turn: u64,
+    list: Option<u64>,
+    answer: Receiver<Option<Sorted>>,
+}
+
 pub struct Smarts {
     pub lists: Lists,
     /// The same as in the file.
@@ -82,6 +126,16 @@ pub struct Smarts {
     added: Added,
     /// Something changed that can change which songs fit.
     stale: bool,
+    /// The songs of the open list have to be looked up again. Stays until that is done, whatever is in front of it.
+    old: Cell<bool>,
+    /// Which songs are new has to be noted.
+    note: Cell<bool>,
+    /// What was learned by listening when the open list was looked up, and when that was compared last.
+    learned: Cell<u32>,
+    ear: f64,
+    /// Counts what was asked of the thread: only an answer to the last of it is good.
+    turn: Cell<u64>,
+    aside: RefCell<Option<Aside>>,
     looked: f64,
     /// The day on the wall.
     day: u64,
@@ -103,6 +157,12 @@ impl Default for Smarts {
             base: Lists::default(),
             added: Added::default(),
             stale: true,
+            old: Cell::default(),
+            note: Cell::default(),
+            learned: Cell::default(),
+            ear: 0.0,
+            turn: Cell::default(),
+            aside: RefCell::default(),
             looked: f64::MIN,
             day: 0,
             unsaved: None,
@@ -162,26 +222,140 @@ impl App {
 
     /// Once a second: when something changed, note which songs are new, and look up the songs of the list on screen again.
     pub(super) fn smart_tick(&mut self) {
+        self.smart_answered();
         if self.t - self.smart.looked < LOOK {
             return;
         }
         self.smart.looked = self.t;
         let day = local(self.clock) / DAY;
         self.smart.stale |= std::mem::replace(&mut self.smart.day, day) != day;
+        if std::mem::take(&mut self.smart.stale) {
+            self.smart.note.set(true);
+            self.smart.old.set(true);
+        }
+        let shown = matches!(self.mode, Mode::List | Mode::Smart(_)) && self.smart_open().is_some();
+        if shown && self.t - self.smart.ear >= EAR {
+            self.smart.ear = self.t;
+            if self.smart_open().is_some_and(|l| l.rules.iter().any(Rule::by_ear)) && self.tastes.turn() != self.smart.learned.get() {
+                self.smart.old.set(true);
+            }
+        }
         // With a list that couldn't be read all its songs would count as new the next time.
-        if !std::mem::take(&mut self.smart.stale) || crate::store::held().is_some() {
+        if crate::store::held().is_some() {
+            self.smart.note.set(false);
+        }
+        if self.smart.note.get() && !self.smart_many() {
+            self.smart.note.set(false);
+            self.smart_note();
+        }
+        // A list that is still on its way is waited for, whatever is in front of it.
+        if (shown || self.loading.is_some()) && self.smart.old.get() {
+            self.smart_again();
+        }
+        if self.smart.note.get() {
+            self.smart_aside(None);
+        }
+    }
+
+    /// Note which songs are new.
+    fn smart_note(&self) {
+        let files = self.music.iter().map(|s| crate::mood::key_of(Service::Local, &s.path.to_string_lossy()));
+        self.smart.added.note(self.kept_songs().map(crate::mood::key).chain(files), self.smart_day());
+    }
+
+    /// The day on the wall.
+    fn smart_day(&self) -> u32 {
+        (local(self.clock) / DAY) as u32
+    }
+
+    /// More songs than can be looked through between two pictures.
+    fn smart_many(&self) -> bool {
+        self.downloads.len() + self.library.saved.len() + self.own.all.iter().map(|p| p.tracks.len()).sum::<usize>() + self.music.len() > MANY
+    }
+
+    /// A thread looks through the songs.
+    pub(super) fn smart_busy(&self) -> bool {
+        self.smart.aside.borrow().is_some()
+    }
+
+    /// The songs of a list on this PC. None when they come later: with many songs a thread looks up those of a smart playlist.
+    pub(super) fn kept_now(&self, id: &ListId) -> Option<Vec<Track>> {
+        match id {
+            ListId::Smart(n) if self.smart_many() => {
+                let Some(l) = self.smart.lists.get(*n) else { return Some(Vec::new()) };
+                self.smart_fresh(*n);
+                self.smart_aside(Some(l));
+                None
+            }
+            _ => self.kept_list(id),
+        }
+    }
+
+    /// The songs of this list are being looked up, with all that is known now.
+    fn smart_fresh(&self, id: u64) {
+        if self.smart_open().is_some_and(|l| l.id == id) {
+            self.smart.old.set(false);
+            self.smart.learned.set(self.tastes.turn());
+        }
+    }
+
+    /// Look through the songs in a thread, for this list or only for what is new. There is never more than one: the next begins when it is done.
+    fn smart_aside(&self, l: Option<&Smart>) {
+        let s = &self.smart;
+        if l.is_some() {
+            s.turn.set(s.turn.get() + 1);
+        }
+        if self.smart_busy() {
             return;
         }
-        let files = self.music.iter().map(|s| crate::mood::key_of(Service::Local, &s.path.to_string_lossy()));
-        self.smart.added.note(self.kept_songs().map(crate::mood::key).chain(files), (self.clock / DAY) as u32);
-        if matches!(self.mode, Mode::List | Mode::Smart(_)) {
-            self.smart_again();
+        let w = Work {
+            list: l.cloned(),
+            songs: self.kept_songs().cloned().collect(),
+            saved: self.downloads.len(),
+            files: self.music.clone(),
+            played: self.history.recent(usize::MAX),
+            failed: self.failed.clone(),
+            plays: self.history.plays(),
+            added: s.added.clone(),
+            tastes: self.tastes.clone(),
+            note: s.note.take() && crate::store::held().is_none(),
+            today: self.smart_day(),
+        };
+        let (tx, answer) = channel();
+        *s.aside.borrow_mut() = Some(Aside { turn: s.turn.get(), list: l.map(|l| l.id), answer });
+        std::thread::spawn(move || tx.send(w.done()));
+    }
+
+    /// Take what the thread found. What was asked before the last change is thrown away, and asked again.
+    fn smart_answered(&mut self) {
+        let got = match self.smart.aside.borrow().as_ref().map(|a| a.answer.try_recv()) {
+            None | Some(Err(TryRecvError::Empty)) => return,
+            Some(x) => x.ok().flatten(),
+        };
+        let Some(a) = self.smart.aside.take() else { return };
+        let open = self.smart_open().map(|l| (l.id, l.name.clone()));
+        if a.turn != self.smart.turn.get() {
+            self.smart.old.set(true);
+            self.smart.looked = f64::MIN;
+            return;
+        }
+        let Some((id, name)) = open.filter(|o| Some(o.0) == a.list) else { return };
+        let from = ListId::Smart(id).key();
+        let tracks = got.map(|s| { self.smart_seen(id, &s); s.tracks }).unwrap_or_default();
+        let list = self.shared(List { from, name, tracks });
+        self.held(1, |a| (a.list, a.loading) = (list, None));
+        if self.start_all.take_if(|s| *s == ListId::Smart(id)).is_some() {
+            self.play_open();
         }
     }
 
     /// Look up the songs of the open list again.
     fn smart_again(&mut self) {
-        if let Some(id) = self.smart_open().map(|s| s.id) {
+        if let Some((id, name)) = self.smart_open().map(|s| (s.id, s.name.clone())) {
+            // Another window or an undo may have given it another name.
+            if self.list.name != name {
+                self.list = self.shared(List { from: self.list.from.clone(), name, tracks: self.list.tracks.clone() });
+            }
             self.refresh(ListId::Smart(id));
         }
     }
@@ -200,11 +374,12 @@ impl App {
         self.smart.lists.all.iter().map(|s| Shelf { id: ListId::Smart(s.id), name: s.name.clone(), service: None, guest: false }).collect()
     }
 
-    /// The songs that fit now.
+    /// The songs that fit now, looked up at once.
     pub(super) fn smart_songs(&self, id: u64) -> Vec<Track> {
         let Some(l) = self.smart.lists.get(id) else { return Vec::new() };
         #[cfg(test)]
         self.smart.sorted.set(self.smart.sorted.get() + 1);
+        self.smart_fresh(id);
         let here: HashSet<u64> = self.downloads.iter().map(|d| crate::mood::key(&d.0)).collect();
         let plays = self.history.plays();
         let s = self.smart.added.with(|added| sort_out(l, self.every_song(), &Facts {
@@ -212,11 +387,15 @@ impl App {
             added,
             here: &|t| here.contains(&crate::mood::key(t)),
             mood: &|t| self.tastes.of(t),
-            today: (self.clock / DAY) as u32,
-            seed: local(self.clock) / DAY ^ id,
+            today: self.smart_day(),
+            seed: self.smart_day() as u64 ^ id,
         }));
-        self.smart.seen.set(Seen { id, fit: s.fit, taken: s.tracks.len(), unheard: s.unheard, no_length: s.no_length });
+        self.smart_seen(id, &s);
         s.tracks
+    }
+
+    fn smart_seen(&self, id: u64, s: &Sorted) {
+        self.smart.seen.set(Seen { id, fit: s.fit, taken: s.tracks.len(), unheard: s.unheard, no_length: s.no_length });
     }
 
     fn smart_name(&self, name: &str, except: u64) -> String {
@@ -226,7 +405,7 @@ impl App {
 
     /// The name of a copy. That of a smart playlist says from when its songs are.
     pub(super) fn copy_name(&self, name: &str) -> String {
-        if self.smart_open().is_some() { format!("{}, {}", cut(name, 40), date((local(self.clock) / DAY) as u32)) } else { name.into() }
+        if self.smart_open().is_some() { format!("{}, {}", cut(name, 40), date(self.smart_day())) } else { name.into() }
     }
 
     /// Change the open list. Its songs follow at once, and the file a moment later.
@@ -242,13 +421,26 @@ impl App {
         Some((at, was))
     }
 
-    /// Undo: the list as it was.
-    pub(super) fn smart_back(&mut self, at: usize, s: Smart) {
+    /// Undo: the list that was deleted. When another one has its name now, it gets a number.
+    pub(super) fn smart_back(&mut self, at: usize, mut s: Smart) {
+        s.name = self.smart_name(&s.name, s.id);
         self.smart.lists.put(at, s);
         self.smart.unsaved = Some(self.t);
         self.show_own();
         self.smart_again();
-        self.say("The smart playlist is back as it was.");
+        self.say("The smart playlist is back.");
+    }
+
+    /// Undo: this rule is in its list again. Whatever else was changed since stays.
+    pub(super) fn rule_back(&mut self, id: u64, at: usize, r: Rule) {
+        let Some(l) = self.smart.lists.all.iter_mut().find(|l| l.id == id) else { return self.say("The smart playlist this rule was in is gone.") };
+        if l.rules.len() >= RULES {
+            return self.say("There can be no more rules than these.");
+        }
+        l.rules.insert(at.min(l.rules.len()), r);
+        self.smart.unsaved = Some(self.t);
+        self.smart_again();
+        self.say("The rule is back.");
     }
 
     // ---- rows ----
@@ -276,7 +468,8 @@ impl App {
                 let Some(l) = self.smart_open() else { return vec![Row::Blank, note("This playlist is gone.")] };
                 let s = self.smart.seen.get();
                 let fit = if s.id != l.id { String::new() } else if s.taken < s.fit { format!("takes {} of {} that fit", s.taken, count(s.fit, "song")) } else { format!("{} now", count(s.fit, "song")) };
-                let mut o = vec![Row::Head(cut(&l.name, self.width_of(1).saturating_sub(40)).to_uppercase(), fit), go(SmartJob::Name, "Rename it".into()), Row::Blank];
+                let room = self.width_of(1).saturating_sub(width(&fit) + 6);
+                let mut o = vec![Row::Head(cut(&l.name, room).to_uppercase(), fit), go(SmartJob::Name, "Rename it".into()), Row::Blank];
                 o.extend([Row::Head("RULES".into(), format!("{} of {RULES}", l.rules.len())), Row::Set(SetRow::Smart(SmartRow::Any))]);
                 o.extend(l.rules.iter().zip(0..).map(|(r, i)| Row::Set(SetRow::Smart(if r.typed() { SmartRow::Words(i) } else { SmartRow::Rule(i) }))));
                 o.push(if l.rules.len() < RULES { go(SmartJob::Add, "Add a rule".into()) } else { note("There can be no more rules than these.") });
@@ -462,11 +655,8 @@ impl App {
             Words::Name => {
                 let Some(id) = self.smart_open().map(|l| l.id) else { return };
                 let name = self.smart_name(&text, id);
-                self.smart_edit(|l| l.name = name.clone());
-                self.show_own();
-                let list = self.shared(List { from: self.list.from.clone(), name, tracks: self.list.tracks.clone() });
-                self.list = list;
-                return;
+                self.smart_edit(|l| l.name = name);
+                return self.show_own();
             }
             Words::Artist(at) => (Rule::Artist(text), at),
             Words::Title(at) => (Rule::Title(text), at),
@@ -484,8 +674,8 @@ impl App {
             _ => None,
         };
         let Some(i) = at else { return false };
-        if let Some((n, was)) = self.smart_edit(|l| if i < l.rules.len() { l.rules.remove(i); }) {
-            self.undo.push(Step::Smart(n, was));
+        if let Some((_, was)) = self.smart_edit(|l| if i < l.rules.len() { l.rules.remove(i); }) {
+            self.undo.push(Step::Rule(was.id, i, was.rules[i].clone()));
             self.say("The rule is out. Press u to undo.");
         }
         self.fix(1);
@@ -560,7 +750,7 @@ mod tests {
         let mut a = app(n);
         a.show_page(Page::Playlists);
         choose(&mut a, SmartJob::New);
-        assert!(seen(&a).contains("Long not heard: songs you played"), "{}", seen(&a));
+        assert!(seen(&a).contains("Long not heard: not in the last 60 days"), "{}", seen(&a));
         choose(&mut a, SmartJob::Make(3));
         assert_eq!(a.mode, Mode::Smart(View::Rules));
         a
@@ -731,11 +921,248 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_list_behind_something_else_is_fresh_when_it_is_seen_again() {
+        let mut a = app(5);
+        a.smart_job(SmartJob::Make(3));
+        a.close_all();
+        pass(&mut a, 1500.0);
+        assert_eq!(a.list.tracks.len(), 5);
+        for (key, back) in [('?', Key::Esc), ('/', Key::Esc)] {
+            let n = a.list.tracks.len();
+            a.key(Key::Char(key));
+            a.library.saved.push(song(50 + n));
+            a.cmds.push(Cmd::Save);
+            (0..3).for_each(|_| pass(&mut a, 1500.0));
+            a.key(back);
+            assert_eq!(a.mode, Mode::List);
+            pass(&mut a, 1500.0);
+            assert_eq!(a.list.tracks.len(), n + 1, "{key}");
+        }
+    }
+
+    /// TermiPlay has listened to this song.
+    fn learn(a: &App, t: &Track) {
+        let sound: Vec<f32> = (0..crate::audio::RATE as usize * 6).map(|i| (i as f32 * 0.02).sin() * 0.01).collect();
+        a.tastes.begin(1, t, 0.0, 0);
+        a.tastes.add(1, &sound);
+        a.tastes.end(1);
+        assert!(a.tastes.of(t).is_some());
+    }
+
+    #[test]
+    fn what_was_just_learned_shows_by_itself() {
+        let mut a = fresh(4);
+        rule(&mut a, |r| matches!(r, Rule::Mood(_)));
+        pass(&mut a, 1500.0);
+        assert!(seen(&a).contains("0 songs now") && seen(&a).contains("4 songs are left out"));
+        learn(&a, &song(2));
+        (0..12).for_each(|_| pass(&mut a, 1000.0));
+        assert!(seen(&a).contains("1 song now") && seen(&a).contains("3 songs are left out"), "{}", seen(&a));
+        // The list itself too, and nothing is worked out while nothing is learned.
+        a.smart_job(SmartJob::Done);
+        learn(&a, &song(3));
+        (0..12).for_each(|_| pass(&mut a, 1000.0));
+        assert_eq!(a.list.tracks.len(), 2);
+        let n = a.smart.sorted.get();
+        (0..30).for_each(|_| pass(&mut a, 1000.0));
+        assert_eq!(a.smart.sorted.get(), n);
+    }
+
+    #[test]
+    fn many_songs_are_sorted_out_beside_the_screen() {
+        let mut a = app(5);
+        a.library.saved = (0..12_000).map(song).collect();
+        (a.smart.added, a.smart.stale) = (Added::default(), true);
+        a.smart_job(SmartJob::Make(3));
+        pass(&mut a, 1500.0);
+        assert_eq!(a.smart.sorted.get(), 0);
+        a.smart_edit(|l| l.limit = Limit::Songs(1000));
+        arrive(&mut a);
+        assert!(a.list.tracks.len() == 1000 && a.loading.is_none() && seen(&a).contains("takes 1000 of 12000 songs that fit"), "{}", seen(&a));
+        // Two changes at once: what is found for the first is thrown away, and never seen.
+        a.smart_edit(|l| l.rules.push(Rule::From(Service::YouTube)));
+        a.smart_edit(|l| l.rules = vec![Rule::Artist("nirvana".into())]);
+        for _ in 0..500 {
+            pass(&mut a, 20.0);
+            assert!(matches!(a.list.tracks.len(), 1000 | 10), "{}", a.list.tracks.len());
+            if !a.smart_busy() && a.list.tracks.len() == 10 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(a.list.tracks.len() == 10 && seen(&a).contains("10 songs now"), "{}", seen(&a));
+        // What comes later is noted and found, and playing from the left waits for the songs.
+        a.smart_edit(|l| l.rules = vec![Rule::Added(1)]);
+        arrive(&mut a);
+        assert!(a.list.tracks.is_empty());
+        a.keep(&song(20_000));
+        pass(&mut a, 1500.0);
+        arrive(&mut a);
+        assert_eq!(a.list.tracks, [song(20_000)]);
+        let n = a.open;
+        a.close_all();
+        a.open_list(0);
+        a.play_shelf(n);
+        assert!(a.loading.is_some() && a.now().is_none());
+        arrive(&mut a);
+        pass(&mut a, 20.0);
+        assert!(a.now() == Some(&song(20_000)) && a.smart.sorted.get() == 0);
+    }
+
+    /// What the screen still does itself: hand the songs over, and take the answer.
+    #[test]
+    fn fifty_thousand_songs_leave_time_to_draw() {
+        let mut a = app(5);
+        a.library.saved = (0..10_000).map(song).collect();
+        a.music = Arc::new((0..40_000).map(|i| local::Song { path: format!("D:\\Music\\Artist\\Album\\{i:05} Song.mp3").into(), title: format!("File {i}"), artist: "Me".into(), album: String::new(), number: 0, secs: 200, size: 1, changed: 1 }).collect());
+        a.smart_job(SmartJob::Make(3));
+        arrive(&mut a);
+        let mut all: Vec<f64> = (0..9).map(|_| {
+            a.cmds.push(Cmd::Save);
+            let t = std::time::Instant::now();
+            pass(&mut a, 1500.0);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            arrive(&mut a);
+            ms
+        }).collect();
+        all.sort_by(f64::total_cmp);
+        println!("50,000 songs, on the screen's thread: {:.1} ms, at most {:.1} ms", all[4], all[8]);
+        assert!(all[4] < 33.0, "{all:?}");
+    }
+
+    /// Wait for the thread, ten seconds at most.
+    fn arrive(a: &mut App) {
+        for _ in 0..1000 {
+            pass(a, 20.0);
+            if !a.smart_busy() && !a.smart.old.get() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the songs never came");
+    }
+
+    #[test]
+    fn days_change_at_midnight_on_the_wall() {
+        // India is five and a half hours ahead: it is 23:54 there.
+        crate::smart::AHEAD.set(19_800);
+        let mut a = app(3);
+        a.clock = 20_000 * DAY + 66_240;
+        a.smart_job(SmartJob::Make(3));
+        a.smart_edit(|l| l.rules = vec![Rule::Added(1)]);
+        a.keep(&song(60));
+        pass(&mut a, 1500.0);
+        assert_eq!(a.list.tracks, [song(60)]);
+        a.clock += 600;
+        pass(&mut a, 1500.0);
+        assert!(a.list.tracks.is_empty(), "the day is over");
+        crate::smart::AHEAD.set(0);
+    }
+
+    #[test]
+    fn plays_and_new_songs_belong_to_the_day_on_the_wall() {
+        crate::smart::AHEAD.set(19_800);
+        let mut a = app(3);
+        // A few minutes after midnight in India.
+        a.clock = 20_000 * DAY + 66_840;
+        a.play_all(Arc::new(List { from: String::new(), name: String::new(), tracks: vec![song(1)] }));
+        pass(&mut a, 1.0);
+        pass(&mut a, 120_000.0);
+        let day = a.history.plays()[&crate::mood::key(&song(1))].1;
+        let mut b = App::new(Settings::default(), Library::default(), 7);
+        b.clock = a.clock;
+        b.resize(160, 46);
+        pass(&mut b, 1500.0);
+        b.smart_job(SmartJob::Make(2));
+        assert!(day == 20_001 && seen(&b).contains("5 October 2024"), "{day} {}", seen(&b));
+        crate::smart::AHEAD.set(0);
+    }
+
+    #[test]
+    fn undo_gives_back_only_what_was_taken() {
+        let mut a = fresh(4);
+        rule(&mut a, |r| matches!(r, Rule::Here(_)));
+        rule(&mut a, |r| matches!(r, Rule::AtMost(_)));
+        a.sel[1] = at(&a, |r| matches!(r, Row::Set(SetRow::Smart(SmartRow::Rule(0)))));
+        a.key(Key::Char('x'));
+        a.smart_answer(Words::Name, "Later".into());
+        a.key(Key::Char('u'));
+        let l = a.smart_open().unwrap();
+        assert_eq!((l.name.as_str(), l.rules.len(), &l.rules[0], a.list.name.as_str()), ("Later", 2, &Rule::Here(true), "Later"));
+    }
+
+    #[test]
+    fn a_deleted_list_whose_name_is_taken_comes_back_with_a_number() {
+        let mut a = fresh(4);
+        a.smart_answer(Words::Name, "Later".into());
+        a.smart_job(SmartJob::Delete);
+        let id = a.own.create("Later");
+        a.show_own();
+        a.key(Key::Char('u'));
+        assert!(a.smart.lists.all[0].name == "Later 2" && a.shelves.iter().any(|f| f.name == "Later 2") && a.own.get(id).unwrap().name == "Later");
+    }
+
+    #[test]
+    fn nothing_is_cut_off_in_a_small_window() {
+        for (w, h) in [(64, 30), (84, 30)] {
+            let mut a = app(3);
+            a.resize(w, h);
+            for m in [View::New, View::Add] {
+                a.mode = Mode::Smart(m);
+                let s = seen(&a);
+                for r in a.rows(1) {
+                    if let Row::Do(_, t, _) = r {
+                        assert!(s.contains(&t), "{w}: {t}\n{s}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn small(w: usize) -> App {
+        let mut a = app(3);
+        a.resize(w, 30);
+        a.smart_job(SmartJob::Make(3));
+        a.smart_add(Rule::AtMost(0));
+        a
+    }
+
+    #[test]
+    fn a_name_is_whole_where_there_is_room() {
+        for w in [64, 84] {
+            assert!(seen(&small(w)).contains("SMART PLAYLIST"), "{w}\n{}", seen(&small(w)));
+        }
+    }
+
+    #[test]
+    fn words_in_a_row_stand_apart() {
+        for w in [84, 64] {
+            assert!(!seen(&small(w)).contains("morecut") && seen(&small(w)).contains("more  "), "{w}\n{}", seen(&small(w)));
+        }
+    }
+
+    #[test]
+    fn what_a_job_does_is_said_in_plain_words() {
+        for w in [64, 84] {
+            let mut a = small(w);
+            a.close_all();
+            a.key(Key::Char('O'));
+            assert!(seen(&a).contains("with the songs it has now"), "{w}\n{}", seen(&a));
+        }
+    }
+
+    #[test]
+    fn rules_are_named_in_plain_words() {
+        let all: Vec<&str> = KINDS.iter().map(|k| k.1).collect();
+        assert!(all.contains(&"Played at least a number of times") && all.contains(&"Added in the last few days"));
+    }
+
     /// The whole way with 5,000 songs of every kind: cargo test --release, or with -- --nocapture to see it.
     #[test]
     fn five_thousand_songs_of_the_app_are_quick() {
         let mut a = app(4000);
-        a.music = (0..1000).map(|i| local::Song { path: format!("D:\\Music\\Artist\\Album\\{i:04} Song.mp3").into(), title: format!("File {i}"), artist: "Me".into(), album: String::new(), number: 0, secs: 200, size: 1, changed: 1 }).collect();
+        a.music = Arc::new((0..1000).map(|i| local::Song { path: format!("D:\\Music\\Artist\\Album\\{i:04} Song.mp3").into(), title: format!("File {i}"), artist: "Me".into(), album: String::new(), number: 0, secs: 200, size: 1, changed: 1 }).collect());
         (0..2000).for_each(|i| a.history.heard(&song(i), NOW - DAY));
         a.smart_job(SmartJob::Make(3));
         a.smart_edit(|l| (l.any, l.limit, l.rules) = (true, Limit::All, vec![Rule::Artist("me".into()), Rule::Title("song 1".into()), Rule::Mood(crate::smart::Feel::Calm), Rule::Longer(900), Rule::AtLeast(1), Rule::Here(true)]));

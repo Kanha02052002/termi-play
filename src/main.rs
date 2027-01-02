@@ -224,7 +224,7 @@ fn run() -> Result<(), String> {
     app.history = store::load("history.json");
     app.show_history();
     app.downloads = store::load("downloads.json");
-    app.music = store::load("music.json");
+    app.music = Arc::new(store::load("music.json"));
     app.linked = [Service::Spotify, Service::YouTube].map(link::linked);
     (app.apple.can, app.apple.kept) = (apple::ready(), apple::has_login());
     app.restore(store::load::<Session>("session.json"));

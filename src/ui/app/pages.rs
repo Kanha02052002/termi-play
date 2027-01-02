@@ -507,7 +507,7 @@ impl App {
         self.listened += ms / 1000.0 * self.pace();
         if !self.counted && history::counts(now.secs, self.listened) {
             self.counted = true;
-            self.history.heard(&now, self.clock);
+            self.history.heard(&now, crate::smart::local(self.clock));
             self.cmds.push(Cmd::SaveHistory);
             self.show_history();
         }
@@ -587,7 +587,7 @@ impl App {
     pub fn show_history(&mut self) {
         self.held(1, |a| {
             a.recent = a.history.recent(MANY);
-            a.most = a.history.most(MANY, Some(a.clock.saturating_sub(30 * DAY))).into_iter().map(|m| m.0).collect();
+            a.most = a.history.most(MANY, Some(crate::smart::local(a.clock).saturating_sub(30 * DAY))).into_iter().map(|m| m.0).collect();
         });
     }
 
@@ -707,7 +707,7 @@ impl App {
             Job::Folder => self.ask(Ask::Folder),
             Job::DropFolder(i) if i < self.set.folders.len() => {
                 let f = self.set.folders.remove(i);
-                self.music.retain(|s| !s.path.starts_with(&f));
+                Arc::make_mut(&mut self.music).retain(|s| !s.path.starts_with(&f));
                 self.refresh(ListId::Local);
                 self.cmds.extend([Cmd::Save, Cmd::Scan]);
                 self.say(format!("{} is no longer used. Its files stay where they are.", f.display()));
@@ -1055,7 +1055,7 @@ impl App {
                 for s in &v {
                     self.failed.remove(&track_of(s).id);
                 }
-                (self.music, self.scanning) = (v, None);
+                (self.music, self.scanning) = (Arc::new(v), None);
                 self.refresh(ListId::Local);
                 self.cmds.push(Cmd::Learn);
                 if self.mode == Mode::Page(Page::Pc) {

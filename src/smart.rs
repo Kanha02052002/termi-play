@@ -63,17 +63,17 @@ pub enum Rule {
 
 /// Every kind of rule as it begins, with what the page says of it. Artist and title are typed first.
 pub const KINDS: [(Rule, &str); 13] = [
-    (Rule::AtLeast(5), "Played at least so many times"),
-    (Rule::AtMost(0), "Played at most so many times, or never"),
-    (Rule::Rest(30), "Not played for so many days"),
-    (Rule::Added(30), "Added in the last days"),
+    (Rule::AtLeast(5), "Played at least a number of times"),
+    (Rule::AtMost(0), "Played at most a number of times"),
+    (Rule::Rest(30), "Not played for a number of days"),
+    (Rule::Added(30), "Added in the last few days"),
     (Rule::Artist(String::new()), "By this artist"),
     (Rule::Title(String::new()), "Title contains these words"),
     (Rule::From(Service::YouTube), "From one service, or your own files"),
     (Rule::Here(true), "Saved on this PC, or not"),
-    (Rule::Longer(360), "Longer than so many minutes"),
-    (Rule::Shorter(180), "Shorter than so many minutes"),
-    (Rule::Mood(Feel::Calm), "Mood: calm, lively, happy, sad, for dancing, for working"),
+    (Rule::Longer(360), "Longer than a number of minutes"),
+    (Rule::Shorter(180), "Shorter than a number of minutes"),
+    (Rule::Mood(Feel::Calm), "Mood: calm, happy, for dancing and more"),
     (Rule::Tempo(Tempo::Slow), "Tempo: slow, medium or fast"),
     (Rule::Sung(false), "With singing, or without"),
 ];
@@ -229,7 +229,7 @@ pub struct Smart {
 }
 
 /// The ready ones to start from: name, and what the page says.
-pub const READY: [(&str, &str); 3] = [("Most played", "the songs you play most"), ("Long not heard", "songs you played, but not in the last 60 days"), ("Added lately", "what came in the last 30 days")];
+pub const READY: [(&str, &str); 3] = [("Most played", "the songs you play most"), ("Long not heard", "not in the last 60 days"), ("Added lately", "new in the last 30 days")];
 
 /// One of the ready ones; with any other number a list without rules.
 pub fn ready(i: usize) -> Smart {
@@ -403,22 +403,74 @@ fn mix(x: u64) -> u64 {
 
 // ---- the lists, and their file ----
 
+impl Smart {
+    /// Take in what another window changed in this list since both had `was`. Where both changed the same thing, mine stays.
+    fn join(&mut self, was: &Smart, theirs: &Smart) {
+        fn one<T: PartialEq + Clone>(mine: &mut T, was: &T, theirs: &T) {
+            if mine == was {
+                mine.clone_from(theirs);
+            }
+        }
+        one(&mut self.name, &was.name, &theirs.name);
+        one(&mut self.any, &was.any, &theirs.any);
+        one(&mut self.order, &was.order, &theirs.order);
+        one(&mut self.limit, &was.limit, &theirs.limit);
+        self.rules = join_rules(&self.rules, &was.rules, &theirs.rules);
+    }
+}
+
+/// Where each rule of before is now. One that isn't there as it was is the next of the same kind, changed; None when it was taken out.
+fn places(was: &[Rule], now: &[Rule]) -> Vec<Option<usize>> {
+    let (mut at, mut used) = (vec![None; was.len()], vec![false; now.len()]);
+    for exact in [true, false] {
+        for (w, at) in was.iter().zip(&mut at).filter(|x| x.1.is_none()) {
+            *at = (0..now.len()).find(|i| !used[*i] && if exact { now[*i] == *w } else { std::mem::discriminant(&now[*i]) == std::mem::discriminant(w) });
+            at.iter().for_each(|i| used[*i] = true);
+        }
+    }
+    at
+}
+
+/// The rules with the changes of both. A rule that one window took out and the other changed stays.
+fn join_rules(mine: &[Rule], was: &[Rule], theirs: &[Rule]) -> Vec<Rule> {
+    let (here, there) = (places(was, mine), places(was, theirs));
+    let mut o: Vec<Rule> = Vec::new();
+    for (w, at) in was.iter().zip(here.iter().zip(&there)) {
+        match (at.0.map(|i| &mine[i]), at.1.map(|i| &theirs[i])) {
+            (Some(m), Some(t)) => o.push(if m == w { t } else { m }.clone()),
+            (Some(r), None) | (None, Some(r)) if r != w => o.push(r.clone()),
+            _ => {}
+        }
+    }
+    let new = |all: &[Rule], at: &[Option<usize>]| -> Vec<Rule> { all.iter().enumerate().filter(|(i, _)| !at.contains(&Some(*i))).map(|(_, r)| r.clone()).collect() };
+    let added = new(mine, &here);
+    let more: Vec<Rule> = new(theirs, &there).into_iter().filter(|r| !added.contains(r)).collect();
+    o.extend(added);
+    o.extend(more);
+    o.truncate(RULES);
+    o
+}
+
 /// The smart playlists. What a later version wrote and this one doesn't know stays in the file as it is.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(from = "Written", into = "Written")]
 pub struct Lists {
     pub all: Vec<Smart>,
     pub others: Vec<Value>,
+    /// What it wrote beside the lists.
+    rest: serde_json::Map<String, Value>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Written {
     lists: Vec<Value>,
+    #[serde(flatten)]
+    rest: serde_json::Map<String, Value>,
 }
 
 impl From<Written> for Lists {
     fn from(w: Written) -> Lists {
-        let mut l = Lists::default();
+        let mut l = Lists { rest: w.rest, ..Lists::default() };
         for v in w.lists {
             match Smart::deserialize(&v) {
                 Ok(s) if s.rules.len() <= RULES => l.all.push(s),
@@ -431,7 +483,7 @@ impl From<Written> for Lists {
 
 impl From<Lists> for Written {
     fn from(l: Lists) -> Written {
-        Written { lists: l.all.iter().filter_map(|s| serde_json::to_value(s).ok()).chain(l.others).collect() }
+        Written { lists: l.all.iter().filter_map(|s| serde_json::to_value(s).ok()).chain(l.others).collect(), rest: l.rest }
     }
 }
 
@@ -455,8 +507,13 @@ impl Lists {
     /// Write them. What another window changed since `base` comes in.
     pub fn save(&mut self, base: &mut Lists) -> Result<(), String> {
         if let Some(file) = store::current::<Lists>(FILE)? {
+            for m in &mut self.all {
+                if let (Some(was), Some(theirs)) = (base.get(m.id), file.get(m.id)) {
+                    m.join(was, theirs);
+                }
+            }
             store::merge(&mut self.all, &base.all, file.all, |a, b| a.id == b.id, |a, b| a == b);
-            self.others = file.others;
+            (self.others, self.rest) = (file.others, file.rest);
         }
         store::save(FILE, self)?;
         *base = self.clone();
@@ -618,8 +675,21 @@ fn joined(mine: Dates, fresh: &[u64], file: Option<Dates>) -> Dates {
 
 // ---- days ----
 
+#[cfg(test)]
+thread_local! {
+    /// Seconds by which the wall is ahead of world time, for a test. They don't depend on where the PC stands.
+    pub static AHEAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Seconds since 1970 as the clock on the wall shows them.
 pub fn local(secs: u64) -> u64 {
+    #[cfg(test)]
+    return secs + AHEAD.get();
+    #[cfg(not(test))]
+    wall(secs)
+}
+
+fn wall(secs: u64) -> u64 {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
     // Windows counts tenths of a microsecond from the year 1601.
@@ -814,7 +884,7 @@ mod tests {
     #[test]
     fn what_a_later_version_wrote_stays() {
         let mine = Smart { id: 1, rules: KINDS.iter().take(6).map(|k| k.0.clone()).collect(), ..ready(0) };
-        let text = serde_json::to_string(&Lists { all: vec![mine.clone()], others: Vec::new() }).unwrap();
+        let text = serde_json::to_string(&Lists { all: vec![mine.clone()], ..Lists::default() }).unwrap();
         let (one, later) = (text.strip_prefix("{\"lists\":[").unwrap().strip_suffix("]}").unwrap(), r#"{"id":2,"name":"N","rules":[{"Genre":"Jazz"}],"any":false,"order":"Newest","limit":"All"}"#);
         let extra = one.replacen("\"id\":1", "\"id\":3,\"cover\":\"x\"", 1);
         let l: Lists = serde_json::from_str(&format!("{{\"lists\":[{later},{one},{extra},7]}}")).unwrap();
@@ -852,12 +922,75 @@ mod tests {
         assert_eq!((d.since, d.songs.get(&1), d.songs[&2].0, d.songs[&3].0, d.songs[&5].0), (Some(8), None, 8, 9, 8));
     }
 
+    /// A file of its own for each test, since they run side by side.
+    static FILES: Mutex<()> = Mutex::new(());
+
+    /// Both windows begin with the same list, change it, and write it one after the other.
+    fn both(start: Smart, a: impl Fn(&mut Smart), b: impl Fn(&mut Smart)) -> Smart {
+        let _one = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let p = crate::store::data_dir().join(FILE);
+        let _ = std::fs::remove_file(&p);
+        Lists { all: vec![start], ..Lists::default() }.save(&mut Lists::default()).unwrap();
+        let (mut x, mut y) = (Lists::load(), Lists::load());
+        let (mut x0, mut y0) = (x.clone(), y.clone());
+        a(&mut x.all[0]);
+        x.save(&mut x0).unwrap();
+        b(&mut y.all[0]);
+        y.save(&mut y0).unwrap();
+        let l = Lists::load();
+        assert_eq!((l.all.len(), &l.all, l.others.len()), (1, &y.all, 0));
+        let _ = std::fs::remove_file(&p);
+        l.all[0].clone()
+    }
+
+    #[test]
+    fn a_list_changed_in_two_windows_keeps_both_changes() {
+        use Rule::*;
+        let start = || Smart { id: 1, ..list(&[AtLeast(1), Rest(30)]) };
+        let r = both(start(), |s| s.rules.push(Here(true)), |s| s.name = "New name".into());
+        assert_eq!((r.name.as_str(), r.rules), ("New name", vec![AtLeast(1), Rest(30), Here(true)]));
+        let r = both(start(), |s| (s.any, s.order) = (true, Order::Chance), |s| s.limit = Limit::Hours(2));
+        assert_eq!((r.any, r.order, r.limit), (true, Order::Chance, Limit::Hours(2)));
+        for (a, b, want) in [
+            // Both add; each changes another one; one takes out what the other leaves.
+            (vec![AtLeast(1), Rest(30), Here(true)], vec![AtLeast(1), Rest(30), Sung(true)], vec![AtLeast(1), Rest(30), Sung(true), Here(true)]),
+            (vec![AtLeast(5), Rest(30)], vec![AtLeast(1), Rest(60)], vec![AtLeast(5), Rest(60)]),
+            (vec![Rest(30)], vec![AtLeast(1), Rest(60)], vec![Rest(60)]),
+            (vec![AtLeast(1)], vec![Rest(30)], vec![]),
+            // Both changed the same one: the later window is right. Both did the same: once.
+            (vec![AtLeast(1), Rest(60)], vec![AtLeast(1), Rest(90)], vec![AtLeast(1), Rest(90)]),
+            (vec![AtLeast(1), Rest(30), Here(true)], vec![AtLeast(1), Rest(30), Here(true)], vec![AtLeast(1), Rest(30), Here(true)]),
+            // Taken out here, changed there: the change stays.
+            (vec![AtLeast(1), Rest(60)], vec![AtLeast(1)], vec![AtLeast(1), Rest(60)]),
+        ] {
+            assert_eq!(both(start(), |s| s.rules = a.clone(), |s| s.rules = b.clone()).rules, want, "{a:?} {b:?}");
+        }
+        // Together they never make more rules than a list can have.
+        let r = both(start(), |s| s.rules.extend([Here(true), Here(true), Here(true)]), |s| s.rules.extend([Sung(true), Sung(true), Sung(true)]));
+        assert!(r.rules.len() == RULES && r.rules.iter().filter(|r| **r == Sung(true)).count() == 3);
+    }
+
+    #[test]
+    fn what_a_later_version_wrote_beside_the_lists_stays() {
+        let _one = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let p = crate::store::data_dir().join(FILE);
+        let _ = std::fs::create_dir_all(crate::store::data_dir());
+        std::fs::write(&p, r#"{"version":3,"lists":[],"folders":{"a":[1,2]}}"#).unwrap();
+        let mut l = Lists::load();
+        l.all.push(ready(0));
+        l.save(&mut Lists::default()).unwrap();
+        let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert!(v["version"] == 3 && v["folders"]["a"][1] == 2 && v["lists"].as_array().is_some_and(|l| l.len() == 1), "{v}");
+    }
+
     #[test]
     fn files_of_two_windows_join() {
+        let _one = FILES.lock().unwrap_or_else(|e| e.into_inner());
         let p = crate::store::data_dir().join(FILE);
         let _ = std::fs::remove_file(&p);
         let named = |id: u64, n: &str| Smart { id, name: n.into(), ..ready(0) };
-        let (mut a, mut a0) = (Lists { all: vec![named(1, "one"), named(2, "two")], others: vec![] }, Lists::default());
+        let (mut a, mut a0) = (Lists { all: vec![named(1, "one"), named(2, "two")], ..Lists::default() }, Lists::default());
         a.save(&mut a0).unwrap();
         let (mut b, mut b0) = (Lists::load(), Lists::load());
         assert_eq!(a, b);
@@ -892,7 +1025,7 @@ mod tests {
         for (d, s) in [(0, "1 January 1970"), (59, "1 March 1970"), (11_016, "29 February 2000"), (20_820, "2 January 2027"), (20_819, "1 January 2027"), (20_818, "31 December 2026")] {
             assert_eq!(date(d), s);
         }
-        assert!(local(1_800_000_000).abs_diff(1_800_000_000) <= 14 * 3600);
+        assert!(wall(1_800_000_000).abs_diff(1_800_000_000) <= 14 * 3600);
     }
 
     /// The promise: 5,000 songs in under 20 ms, with the dearest rules.
