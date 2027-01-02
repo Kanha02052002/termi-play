@@ -245,6 +245,7 @@ impl Draw<'_> {
             Mode::Lyrics => "Lyrics",
             Mode::Focus => "Focus",
             Mode::Describe => "Describe it",
+            Mode::Offline => "Offline",
             _ => "",
         };
         // The pages side by side, where there is room for their names.
@@ -275,7 +276,11 @@ impl Draw<'_> {
         }
         if p == 1 && a.mode == Mode::List && a.w >= 84 {
             let n = a.list.tracks.len();
-            self.s.right(x + w - 12, y, &format!("{n} song{}", if n == 1 { "" } else { "s" }), th.pen(Dim).on(bg));
+            let s = self.s.right(x + w - 12, y, &format!("{n} song{}", if n == 1 { "" } else { "s" }), th.pen(Dim).on(bg));
+            if let Some(t) = a.offline_title(w) {
+                let from = self.s.right(s - 2, y, &t, th.pen(Accent).on(bg));
+                self.s.hit(from, y, width(&t), Act::Offline);
+            }
         }
         if p == 1 && !over.is_empty() {
             let t = if th.quiet { over.to_string() } else { format!(" {over} ") };
@@ -292,7 +297,7 @@ impl Draw<'_> {
         };
         let mut at = x + 1;
         for &t in tabs {
-            let room = if tabs.len() == 1 { w - if p == 1 { 26 } else { 2 } } else if t == 1 { 18 } else { 11 };
+            let room = if tabs.len() == 1 { w - if p == 1 { 26 + a.offline_title(w).map_or(0, |t| width(&t)) } else { 2 } } else if t == 1 { 18 } else { 11 };
             let label = format!(" {} {} ", t + 1, cut(&self.name_of(t), room - 4));
             let pen = if t == a.focus { th.chip(TAB[t]) } else { th.pen(TAB[t]).bold().on(bg) };
             let n = self.s.text(at, y, room, &label, if th.quiet { pen.on(bg).fg(th.get(if t == a.focus { Accent } else { Dim })) } else { pen });
@@ -548,7 +553,11 @@ impl Draw<'_> {
                 let f = &a.shelves[*n];
                 let playing = a.queue.context.as_ref().is_some_and(|c| c.list.from == f.id.key());
                 let open = a.carry.as_ref().is_some_and(|c| matches!((c.over, &f.id), (Some(Target::Own(id)), super::app::ListId::Own(own)) if id == *own)) || playing;
-                self.s.text(from, y, room.saturating_sub(3), &f.name, if open && !sel { ink(Fg).bold() } else { ink(if open { Fg } else { Dim }) });
+                let mark = a.offline_mark(&f.id);
+                if let Some(m) = &mark {
+                    self.s.right(end - 3, y, m, ink(Dim));
+                }
+                self.s.text(from, y, room.saturating_sub(3 + mark.map_or(0, |m| width(&m) + 1)), &f.name, if open && !sel { ink(Fg).bold() } else { ink(if open { Fg } else { Dim }) });
                 if playing {
                     self.icon(end - 2, y, Icon::Note, "on", ink(H3));
                 }
@@ -1268,6 +1277,7 @@ impl Draw<'_> {
                 (_, Mode::Hearing) if a.testing() => vec![("space", "I hear it", Some(Char(' ')), true), ("any other key", "stop", Some(Esc), true)],
                 (_, Mode::Hearing) => vec![("enter", "choose", Some(Enter), true), ("up/down", "move", None, true), esc],
                 (_, Mode::Focus) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, true), ("up/down", "move", None, true), esc],
+                (_, Mode::Offline) => vec![("enter", "choose", Some(Enter), true), ("left/right", "change", None, matches!(r, Some(Row::Set(_)))), ("up/down", "move", None, true), esc],
                 (_, Mode::Accounts) => vec![("enter", "choose", Some(Enter), true), esc],
                 (_, Mode::Practice) if matches!(r, Some(Row::Set(SetRow::Loop))) => {
                     let what = match a.practice.part {

@@ -78,6 +78,8 @@ pub struct Settings {
     pub listen: Option<bool>,
     /// The next song comes in on a beat of the playing one. Counts when `fade` isn't 0.
     pub beat: bool,
+    /// When the songs of offline playlists are saved.
+    pub offline: crate::keep::Rules,
 }
 
 /// How the YouTube page is used.
@@ -101,7 +103,7 @@ impl Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), karaoke: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), focus: Default::default(), ambient: String::new(), hearing: Default::default(), tube: Tube::default(), room_name: String::new(), room_late: 0, closed_apple: false, listen: None, beat: true }
+        Settings { theme: "Festival".into(), visualizer: "Bars".into(), visualizer_turns: "never".into(), effects: "full".into(), roomy: false, folded: [false; 2], closed: [false; 3], volume: 100, cubed: true, equalizer: Equalizer::default(), surround: Default::default(), karaoke: Default::default(), youtube: None, saving: Default::default(), fade: 0, switch: 2, endless: true, skip: true, lyrics: true, folders: Vec::new(), focus: Default::default(), ambient: String::new(), hearing: Default::default(), tube: Tube::default(), room_name: String::new(), room_late: 0, closed_apple: false, listen: None, beat: true, offline: Default::default() }
     }
 }
 
@@ -119,6 +121,9 @@ impl Settings {
         }
         if self.fade == kept.fade {
             self.fade = file.fade;
+        }
+        if self.offline == kept.offline {
+            self.offline = file.offline;
         }
         let was = self.hearing.clone();
         if self.hearing == kept.hearing {

@@ -58,13 +58,16 @@ pub struct Saving {
     /// Play the saved file instead of the song on the web.
     #[serde(deserialize_with = "yes")]
     pub play_saved: bool,
+    /// Not a setting: this song is saved by itself, and leaves the connection to the playing one.
+    #[serde(skip)]
+    pub behind: bool,
 }
 
 const NAME: &str = "{artist} - {title}";
 
 impl Default for Saving {
     fn default() -> Self {
-        Saving { dir: None, name: NAME.into(), folders: Folders::None, tags: true, cover: true, lyrics: false, at_once: 2, exists: Exists::Skip, play_saved: true }
+        Saving { dir: None, name: NAME.into(), folders: Folders::None, tags: true, cover: true, lyrics: false, at_once: 2, exists: Exists::Skip, play_saved: true, behind: false }
     }
 }
 
@@ -261,6 +264,8 @@ struct Web {
     /// Address, first and last byte.
     piece: Box<dyn Fn(&str, (u64, u64)) -> Result<Vec<u8>, String> + Send + Sync>,
     cover: Box<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>,
+    /// The playing song needs the connection now.
+    needed: Box<dyn Fn() -> bool + Send + Sync>,
     /// How long to wait after the first answer that went wrong.
     wait: Duration,
 }
@@ -327,6 +332,7 @@ impl Saver {
             forget: Box::new(youtube::forget_link),
             piece: Box::new(|url, (from, to)| youtube::piece(url, from, to)),
             cover: Box::new(|url| net::bytes(url, 4 << 20)),
+            needed: Box::new(|| crate::stream::ASKED.load(Relaxed) > 0),
             wait: Duration::from_secs(1),
         };
         Saver::with(web, f)
@@ -542,7 +548,7 @@ fn fetch(shared: &Shared, job: &Job, part: &Path, note: &Path, stop: &AtomicBool
             None => patiently(open).map_err(|e| disk(&e))?,
         };
         let at = begin(&mut f, note, id, link.len).map_err(|e| disk(&e))?;
-        match pieces(shared, job.n, &link, &mut f, at, stop) {
+        match pieces(shared, job, &link, &mut f, at, stop) {
             Err(e) if e.contains("refused") => {
                 (shared.web.forget)(id);
                 if renewed {
@@ -590,13 +596,17 @@ fn begin(part: &mut File, note: &Path, id: &str, len: u64) -> io::Result<u64> {
     part.seek(SeekFrom::Start(0))
 }
 
-fn pieces(shared: &Shared, n: u64, link: &Link, part: &mut File, mut at: u64, stop: &AtomicBool) -> Result<(), String> {
-    let (mut size, mut wrong) = (PIECE, 0);
+fn pieces(shared: &Shared, job: &Job, link: &Link, part: &mut File, mut at: u64, stop: &AtomicBool) -> Result<(), String> {
+    let (mut size, mut wrong) = (if job.how.behind { SMALL } else { PIECE }, 0);
     // The song was called running just now, so the first number comes with the next piece.
     let mut told = Instant::now();
     while at < link.len {
         if stop.load(Relaxed) {
             return Err(STOPPED.into());
+        }
+        if job.how.behind && (shared.web.needed)() {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
         }
         let to = (at + size - 1).min(link.len - 1);
         let e = match (shared.web.piece)(&link.url, (at, to)) {
@@ -608,7 +618,7 @@ fn pieces(shared: &Shared, n: u64, link: &Link, part: &mut File, mut at: u64, st
                 wrong = 0;
                 if told.elapsed() >= Duration::from_millis(200) {
                     told = Instant::now();
-                    shared.tell(n, State::Running { done: at, all: link.len });
+                    shared.tell(job.n, State::Running { done: at, all: link.len });
                 }
                 continue;
             }
@@ -925,6 +935,7 @@ mod tests {
             forget: Box::new(|_| {}),
             piece: Box::new(move |url, (from, to)| Ok(sound(url, len)[from as usize..=to as usize].to_vec())),
             cover: Box::new(|_| Err("No connection.".into())),
+            needed: Box::new(|| false),
             wait: Duration::from_millis(5),
         }
     }
@@ -944,13 +955,45 @@ mod tests {
         }
     }
 
+    // ---- saved by itself ----
+
+    #[test]
+    fn a_song_that_is_saved_by_itself_leaves_the_connection_to_the_player() {
+        let place = Place::new("behind");
+        let (needed, asked) = (Arc::new(AtomicBool::new(true)), Arc::new(Mutex::new(Vec::new())));
+        let (n, a, w) = (needed.clone(), asked.clone(), web(SMALL * 3 + 5));
+        let (s, rx) = saver(Web {
+            needed: Box::new(move || n.load(Relaxed)),
+            piece: Box::new(move |u, r| {
+                a.lock().unwrap().push(r.1 - r.0 + 1);
+                (w.piece)(u, r)
+            }),
+            ..web(SMALL * 3 + 5)
+        });
+        let how = Saving { behind: true, ..place.saving(Exists::Both) };
+        s.add(1, track("abc", "", "one"), String::new(), how.clone(), None);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(asked.lock().unwrap().is_empty());
+        // One that the user saves doesn't wait, and a waiting one can be stopped.
+        s.add(2, track("def", "", "two"), String::new(), Saving { at_once: 2, ..place.saving(Exists::Both) }, None);
+        assert!(matches!(end(&rx, 2), State::Done(_)));
+        s.stop(1);
+        assert_eq!(end(&rx, 1), State::Stopped);
+        needed.store(false, Relaxed);
+        asked.lock().unwrap().clear();
+        s.add(3, track("abc", "", "one"), String::new(), how, None);
+        assert!(matches!(end(&rx, 3), State::Done(_)));
+        assert_eq!(*asked.lock().unwrap(), [SMALL, SMALL, SMALL, 5], "small pieces, so that the player never waits long");
+        assert_eq!(place.read("one.m4a"), sound("abc", SMALL * 3 + 5));
+    }
+
     // ---- settings ----
 
     #[test]
     fn wrong_settings_fall_back_one_by_one() {
         let read = |t: &str| serde_json::from_str::<Saving>(t).unwrap();
         let usual = Saving::default();
-        assert_eq!(usual, Saving { dir: None, name: "{artist} - {title}".into(), folders: Folders::None, tags: true, cover: true, lyrics: false, at_once: 2, exists: Exists::Skip, play_saved: true });
+        assert_eq!(usual, Saving { dir: None, name: "{artist} - {title}".into(), folders: Folders::None, tags: true, cover: true, lyrics: false, at_once: 2, exists: Exists::Skip, play_saved: true, behind: false });
         assert_eq!(read("{}"), usual);
         assert_eq!(read(r#"{"dir":7,"name":[],"folders":"Moon","tags":"no","cover":null,"lyrics":{},"at_once":"two","exists":3,"play_saved":1.5,"new":true}"#), usual);
         assert_eq!(read(r#"{"folders":"Moon","exists":"Both","tags":false}"#), Saving { exists: Exists::Both, tags: false, ..usual.clone() });
@@ -958,7 +1001,7 @@ mod tests {
             assert_eq!(read(&format!("{{\"at_once\":{n}}}")).at_once, is);
         }
         assert_eq!(read(r#"{"name":"  "}"#), usual);
-        let mine = Saving { dir: Some("D:\\Songs".into()), name: "{title}".into(), folders: Folders::Playlist, tags: false, cover: false, lyrics: true, at_once: 4, exists: Exists::Replace, play_saved: false };
+        let mine = Saving { dir: Some("D:\\Songs".into()), name: "{title}".into(), folders: Folders::Playlist, tags: false, cover: false, lyrics: true, at_once: 4, exists: Exists::Replace, play_saved: false, behind: false };
         assert_eq!(read(&serde_json::to_string(&mine).unwrap()), mine);
     }
 

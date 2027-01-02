@@ -11,6 +11,7 @@ mod focus;
 mod history;
 mod hearing;
 mod karaoke;
+mod keep;
 mod limiter;
 mod link;
 mod local;
@@ -224,6 +225,7 @@ fn run() -> Result<(), String> {
     app.downloads = store::load("downloads.json");
     app.music = store::load("music.json");
     app.linked = [Service::Spotify, Service::YouTube].map(link::linked);
+    app.offline_start(keep::load());
     (app.apple.can, app.apple.kept) = (apple::ready(), apple::has_login());
     app.restore(store::load::<Session>("session.json"));
     let mut rounds = focus::Keeper::new(store::data_dir());
@@ -300,6 +302,9 @@ fn run() -> Result<(), String> {
     mood::mark::all().close();
     main.save_session(true);
     main.engine.out.energy().save();
+    if let Some(o) = main.app.offline_last() {
+        keep::work(o, std::path::Path::new(""));
+    }
     mood::all().save();
     Ok(())
 }
@@ -1095,7 +1100,22 @@ impl Main {
                 };
                 let _ = tx.send(Msg::App(Event::Similar(t, r)));
             }),
-            Cmd::Download(n, t, list) => self.download(n, t, list),
+            Cmd::Download(n, t, list) => self.download(n, t, list, self.app.set.saving.clone()),
+            // A file with the same name may be another song, so it is never taken for this one or replaced.
+            Cmd::Offline(keep::Order::Save(n, t, list)) => self.download(n, t, list, save::Saving { exists: save::Exists::Both, behind: true, ..self.app.set.saving.clone() }),
+            Cmd::Offline(keep::Order::Here(id, file)) => {
+                if self.app.set.saving.play_saved {
+                    self.engine.files.insert(id.to_string(), file.to_path_buf());
+                }
+            }
+            Cmd::Offline(o) => {
+                let folder = save::folder(&self.app.set.saving);
+                self.aside(move |tx| {
+                    if let Some(n) = keep::work(o, &folder) {
+                        let _ = tx.send(Msg::App(Event::Offline(Box::new(n))));
+                    }
+                });
+            }
             Cmd::StopDownload(n) => {
                 self.stopped.lock().unwrap().insert(n);
                 if let Some(s) = &self.saver {
@@ -1203,14 +1223,13 @@ impl Main {
         self.engine.files = self.app.downloads.iter().filter(|d| on && d.1.is_file()).map(|(t, p)| (t.id.to_string(), p.clone())).collect();
     }
 
-    fn download(&mut self, n: u64, t: Track, list: String) {
+    fn download(&mut self, n: u64, t: Track, list: String, how: save::Saving) {
         let tx = Mutex::new(self.tx.clone());
         let saver = self.saver.get_or_insert_with(|| {
             Arc::new(save::Saver::new(move |n, s| {
                 let _ = tx.lock().unwrap().send(Msg::App(Event::Download(n, s)));
             }))
         }).clone();
-        let how = self.app.set.saving.clone();
         if !how.lyrics {
             return saver.add(n, t, list, how, None);
         }

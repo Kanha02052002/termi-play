@@ -235,6 +235,7 @@ impl App {
             }
             o.push(Row::Blank);
         }
+        o.append(&mut self.offline_lists());
         o.push(Row::Head("ON THIS PC".into(), String::new()));
         o.extend(self.shelves.iter().enumerate().filter(|(_, f)| matches!(f.id, ListId::Downloads | ListId::Local | ListId::Saved)).map(|(i, _)| Row::Shelf(i)));
         o.extend([Row::Note("Press d on any YouTube song to save it here.".into()), Row::Blank, Row::Head("FOLDERS WITH YOUR MUSIC".into(), String::new())]);
@@ -272,7 +273,7 @@ impl App {
         o.extend([Fade, Beat, Switch, Endless, Skip, Lyrics].map(Row::Set));
         o.push(press('N', "Focus: work and breaks in turns"));
         o.extend([press('E', "Equalizer"), press('S', "Surround sound"), press('y', if self.set.karaoke.on { "Turn karaoke off" } else { "Karaoke" }), Row::Set(Singer), press('Y', "Speed, pitch and repeating a part"), Row::Blank, head("DOWNLOADS")]);
-        o.extend([Dir, Name, Folders, AtOnce, Exists, PlaySaved, Tags, Cover, Words].map(Row::Set));
+        o.extend([Dir, Name, Folders, AtOnce, Exists, PlaySaved, Tags, Cover, Words, Battery, Metered].map(Row::Set));
         o.extend([Row::Blank, head("LOOK")]);
         o.extend([Density, Effects, Turns, Ambient].map(Row::Set));
         o.extend([press('t', "Themes"), press('v', "Visualizers"), Row::Blank, head("OTHER"), Row::Set(Listen), press('i', "Accounts and memory"), press('C', "Listen together"), press('?', "Every key")]);
@@ -307,6 +308,7 @@ impl App {
             SetRow::Ambient => ("Ambient light", self.ambient_set().into(), "the cover's colours around the edges: off, soft or full"),
             SetRow::Speed | SetRow::Pitch | SetRow::Loop => self.practice_row(r),
             SetRow::Listen => ("Listen ahead", on(s.listen == Some(true)), "listen to the music on this PC in the background, to find songs by a description"),
+            SetRow::Battery | SetRow::Metered => self.offline_setting(r),
         }
     }
 
@@ -356,6 +358,8 @@ impl App {
                 s.listen = Some(s.listen != Some(true));
                 self.cmds.push(Cmd::Learn);
             }
+            SetRow::Battery => s.offline.battery = !s.offline.battery,
+            SetRow::Metered => s.offline.metered = !s.offline.metered,
             SetRow::Dir => {
                 let was = s.saving.dir.as_ref().map_or(String::new(), |p| p.display().to_string());
                 self.ask(Ask::SaveDir);
@@ -598,6 +602,7 @@ impl App {
         for t in tracks {
             let under_way = self.items.iter().any(|i| i.track == t && busy(&i.state));
             if t.service == Service::Local || under_way || (self.set.saving.exists == Exists::Skip && self.downloads.iter().any(|d| d.0 == t && d.1.is_file())) {
+                self.offline_mine(&t);
                 here += 1;
             } else if matches!(t.service, Service::Spotify | Service::Apple) {
                 ask.push(t);
@@ -631,6 +636,9 @@ impl App {
     }
 
     pub(super) fn saved(&mut self, n: u64, s: State) {
+        if self.offline_saved(n, &s) {
+            return;
+        }
         let Some(i) = self.items.iter().position(|i| i.n == n) else { return };
         // The last word of a song that was just stopped.
         if self.items[i].state == State::Stopped && busy(&s) {
@@ -749,6 +757,7 @@ impl App {
             Job::ClearDone => self.items.retain(|i| busy(&i.state)),
             Job::Focus(j) => self.focus_job(j),
             Job::Described(w) => self.described_job(w),
+            Job::Offline(j) => self.offline_job(j),
             _ => {}
         }
     }
@@ -1061,6 +1070,7 @@ impl App {
             }
             Event::Bring(name, tracks, play) => self.bring(name, tracks, play),
             Event::Described(a) => self.answer_described(*a),
+            Event::Offline(n) => self.offline_news(*n),
             _ => {}
         }
     }
